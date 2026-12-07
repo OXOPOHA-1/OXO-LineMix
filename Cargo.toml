@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/engine", "crates/cable", "crates/look", "crates/app", "crates/setup"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.90"
 repository = "https://github.com/OXOPOHA-1/OXO-LineMix"

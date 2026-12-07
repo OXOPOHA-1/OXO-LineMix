@@ -315,6 +315,8 @@ fn build(
         nominal,
         src_rate: src_rate as f64,
         target: target as f64,
+        base_target: target as f64,
+        calm: 0.0,
         fill: target as f64,
         running: false,
         parked: false,
@@ -509,8 +511,15 @@ pub struct FeedRx {
     /// Input frames per output frame when both clocks are exact.
     nominal: f64,
     src_rate: f64,
-    /// Fill level (in source frames) the controller steers towards.
+    /// Fill level (in source frames) the controller steers towards: the
+    /// cushion. It starts at the delay the user set (`base_target`) and grows
+    /// a little each time the line runs dry, up to a limit, so that a system
+    /// that is late now and then stops being heard; after a long calm it
+    /// goes back down, slowly enough not to be heard either.
     target: f64,
+    base_target: f64,
+    /// Seconds of sound played since the line last ran dry.
+    calm: f64,
     /// Smoothed fill level.
     fill: f64,
     /// False while (re)building the cushion after a start or an underrun.
@@ -531,6 +540,14 @@ const DRIFT_GAIN: f64 = 0.1;
 const DRIFT_LIMIT: f64 = 0.005;
 /// Smoothing of the measured fill level per mix call.
 const FILL_SMOOTHING: f64 = 0.02;
+/// How much the cushion grows each time the line runs dry, and by how much
+/// at most beyond the delay set, in seconds.
+const CUSHION_STEP_SECONDS: f64 = 0.005;
+const CUSHION_EXTRA_SECONDS: f64 = 0.03;
+/// After this long without running dry the cushion shrinks back towards the
+/// delay set, by this much per second of sound.
+const CALM_SECONDS: f64 = 60.0;
+const CUSHION_RELAX_PER_SECOND: f64 = 0.0005;
 
 impl FeedRx {
     /// The writing half is gone and everything it wrote has been played.
@@ -634,8 +651,19 @@ impl FeedRx {
             out[produced * CHANNELS..].fill(0.0);
             self.running = false;
             self.resampler.reset();
+            // A little more cushion from now on.
+            self.target = (self.target + self.src_rate * CUSHION_STEP_SECONDS).min(self.base_target + self.src_rate * CUSHION_EXTRA_SECONDS);
+            self.calm = 0.0;
             if self.listen.is_none() {
                 self.link.health.glitch("a cable ran dry: its source did not deliver in time");
+            }
+        }
+        if produced == frames {
+            // Played in full: after a long calm, give back the cushion added.
+            let seconds = frames as f64 * self.nominal / self.src_rate;
+            self.calm += seconds;
+            if self.calm > CALM_SECONDS && self.target > self.base_target {
+                self.target = (self.target - self.src_rate * CUSHION_RELAX_PER_SECOND * seconds).max(self.base_target);
             }
         }
         if produced == 0 {
@@ -746,6 +774,70 @@ mod tests {
             heard = heard.max(peak(&acc));
         }
         assert!((heard - 0.25).abs() < 0.01, "heard {heard}");
+    }
+
+    #[test]
+    fn a_source_late_now_and_then_soon_stops_being_heard() {
+        // Every half second the source is 25 ms late (a busy system), then
+        // catches up: more than the 20 ms cushion. The first times leave a
+        // gap; the cushion grows, and from then on nothing is lost.
+        let source = Arc::new(SourceShared::new());
+        let link = Arc::new(LinkShared::new());
+        let (mut tx, mut rx) = feed(1, 48000, 48000, 20, source, link.clone());
+        let packet = 480;
+        let input = vec![0.25f32; packet * CHANNELS];
+        let mut acc = vec![0.0f32; packet * CHANNELS];
+        let mut scratch = vec![0.0f32; packet * CHANNELS];
+        let mut owed = 0;
+        let mut gaps_late = 0;
+        for tick in 0..3000 {
+            // Ticks 0..2 of each 50 deliver nothing; tick 3 delivers all owed.
+            owed += 1;
+            if tick % 50 >= 3 || tick < 50 {
+                for _ in 0..owed {
+                    tx.push(&input);
+                }
+                owed = 0;
+            }
+            let before = link.health.read().0;
+            acc.fill(0.0);
+            rx.mix_into(&mut acc, &mut scratch);
+            if tick > 1000 && link.health.read().0 > before {
+                gaps_late += 1;
+            }
+        }
+        let (all, ms) = link.health.read();
+        assert!(all <= 6, "{all} gaps in all");
+        assert_eq!(gaps_late, 0, "still gaps after the cushion grew");
+        // The cushion grew by no more than it had to, within its limit.
+        assert!(ms <= 20.0 + 30.0 + 1.0, "{ms} ms");
+    }
+
+    #[test]
+    fn switching_a_line_off_and_on_is_no_glitch() {
+        // A steady source, the line switched off and on every 0.3 s, as a
+        // hotkey clicked again and again does: sound never stops coming, so
+        // nothing may count as lost.
+        for (src_rate, dst_rate) in [(48000u32, 48000u32), (48000, 44100), (44100, 48000)] {
+            let source = Arc::new(SourceShared::new());
+            let link = Arc::new(LinkShared::new());
+            let (mut tx, mut rx) = feed(1, src_rate, dst_rate, 20, source, link.clone());
+            let packet = src_rate as usize / 100;
+            let block = dst_rate as usize / 100;
+            let input = vec![0.25f32; packet * CHANNELS];
+            let mut acc = vec![0.0f32; block * CHANNELS];
+            let mut scratch = vec![0.0f32; block * CHANNELS];
+            for tick in 0..600 {
+                if tick % 30 == 0 && tick > 0 {
+                    link.gain.set(if link.gain.get() > 0.0 { 0.0 } else { 1.0 });
+                }
+                tx.push(&input);
+                acc.fill(0.0);
+                rx.mix_into(&mut acc, &mut scratch);
+            }
+            let (glitches, _) = link.health.read();
+            assert_eq!(glitches, 0, "{src_rate} -> {dst_rate}: {glitches} glitches counted");
+        }
     }
 
     #[test]

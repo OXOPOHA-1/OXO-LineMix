@@ -67,8 +67,18 @@ pub(crate) fn install_bundled_driver(installer: &std::path::Path) {
     }
 }
 
-/// Writes warnings and errors next to the configuration file.
-struct FileLogger(parking_lot::Mutex<Option<std::fs::File>>);
+/// What goes to the thread that writes the log.
+enum LogLine {
+    Text(String),
+    /// Write out everything sent so far, then answer.
+    Flush(crossbeam_channel::Sender<()>),
+}
+
+/// Writes warnings and errors next to the configuration file, on a thread
+/// of its own: whoever logs only hands the line over and goes on. A sound
+/// thread that waited for the disk (busy with something else, a slow drive)
+/// would leave a gap in the sound, which it would then log, and wait again.
+struct FileLogger(crossbeam_channel::Sender<LogLine>);
 
 impl log::Log for FileLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
@@ -85,22 +95,28 @@ impl log::Log for FileLogger {
         // The time of day, to the millisecond: to match what is written here
         // to the moment something was heard.
         let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        if let Some(file) = self.0.lock().as_mut() {
-            let _ = writeln!(
-                file,
-                "{:02}:{:02}:{:02}.{:03} [{}] {}: {}",
-                now.wHour,
-                now.wMinute,
-                now.wSecond,
-                now.wMilliseconds,
-                record.level(),
-                record.target(),
-                record.args()
-            );
-        }
+        let line = format!(
+            "{:02}:{:02}:{:02}.{:03} [{}] {}: {}
+",
+            now.wHour,
+            now.wMinute,
+            now.wSecond,
+            now.wMilliseconds,
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        let _ = self.0.send(LogLine::Text(line));
     }
 
-    fn flush(&self) {}
+    /// Wait (a second at most) until what was logged is on the disk: for the
+    /// last words of a crash.
+    fn flush(&self) {
+        let (done, wait) = crossbeam_channel::bounded(1);
+        if self.0.send(LogLine::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(1));
+        }
+    }
 }
 
 fn init_logging() {
@@ -111,7 +127,26 @@ fn init_logging() {
     // Start a fresh log each run so it can never grow without bound; the
     // previous run's stays beside it, for when that run ended badly.
     let _ = std::fs::rename(&path, path.with_file_name("linemix.previous.log"));
-    let logger = Box::leak(Box::new(FileLogger(parking_lot::Mutex::new(std::fs::File::create(path).ok()))));
+    let mut file = std::fs::File::create(path).ok();
+    let (lines, inbox) = crossbeam_channel::unbounded::<LogLine>();
+    let _ = std::thread::Builder::new().name("log".into()).spawn(move || {
+        for line in inbox {
+            match line {
+                LogLine::Text(text) => {
+                    if let Some(file) = file.as_mut() {
+                        let _ = file.write_all(text.as_bytes());
+                    }
+                }
+                LogLine::Flush(done) => {
+                    if let Some(file) = file.as_mut() {
+                        let _ = file.flush();
+                    }
+                    let _ = done.send(());
+                }
+            }
+        }
+    });
+    let logger = Box::leak(Box::new(FileLogger(lines)));
     if log::set_logger(logger).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }

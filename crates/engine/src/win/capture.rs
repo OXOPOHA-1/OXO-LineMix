@@ -411,6 +411,9 @@ pub(super) unsafe fn open(target: &CaptureTarget) -> Result<Stream, OpenError> {
     }
 }
 
+/// How much recorded sound Windows keeps for us, in units of 100 ns.
+const CAPTURE_ROOM_100NS: i64 = 2_000_000;
+
 unsafe fn open_endpoint(id: &str, extra_flags: u32) -> Result<(IAudioClient, StreamFormat), OpenError> {
     unsafe {
         let device = devices::open_device(id).map_err(|e| OpenError::from_win("open device", &e))?;
@@ -419,10 +422,13 @@ unsafe fn open_endpoint(id: &str, extra_flags: u32) -> Result<(IAudioClient, Str
         let mix = client.GetMixFormat().map_err(|e| OpenError::from_win("mix format", &e))?;
         let parsed = format::parse(mix);
         let result = match parsed {
+            // Room for a fifth of a second: what comes in is still taken as
+            // soon as it is there, so this adds no delay, but a thread that
+            // is late for a moment finds the sound waiting instead of lost.
             Some(_) => client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK | extra_flags,
-                0,
+                CAPTURE_ROOM_100NS,
                 0,
                 mix,
                 None,

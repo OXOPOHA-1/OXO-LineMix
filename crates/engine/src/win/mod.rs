@@ -11,7 +11,7 @@ pub mod render;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent, WaitForMultipleObjects,
+    AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority, CreateEventW, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR, w};
@@ -144,7 +144,13 @@ impl ProAudioPriority {
     pub(crate) fn enter() -> Option<Self> {
         flush_denormals();
         let mut task_index = 0u32;
-        unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index).ok().map(ProAudioPriority) }
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index).ok()? };
+        // High within the task: other programs' threads, however busy, come
+        // after the sound.
+        unsafe {
+            let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH);
+        }
+        Some(ProAudioPriority(handle))
     }
 }
 

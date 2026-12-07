@@ -3223,9 +3223,21 @@ impl App {
         }
         let (output_glitches, output) = self.health.get(&sink).copied().unwrap_or((0, 0.0));
         let glitches = glitches + output_glitches;
-        let text = strings.health_row.replace("{ms}", &format!("{:.0}", cushion + output)).replace("{n}", &glitches.to_string());
+        let text = strings.health_row.replace("{ms}", &format!("{:.0}", cushion + output)).replace("{n}", &short_count(glitches, strings));
         Some((text, glitches > 0))
     }
+}
+
+/// A count kept short however large it grows: 950, 1.2 thousand, 3.4 million.
+fn short_count(n: u32, strings: &Strings) -> String {
+    let (value, unit) = match n {
+        0..1000 => return n.to_string(),
+        1000..1_000_000 => (n as f32 / 1000.0, strings.count_thousand),
+        _ => (n as f32 / 1_000_000.0, strings.count_million),
+    };
+    let number = if value < 10.0 { format!("{value:.1}") } else { format!("{value:.0}") };
+    // A comma where the language writes one.
+    format!("{} {unit}", if strings.decimal_comma { number.replace('.', ",") } else { number })
 }
 
 /// The width of the column naming the settings pages, and the height every

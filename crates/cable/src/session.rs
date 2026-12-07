@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::{
-    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, CreateWaitableTimerExW, INFINITE,
+    AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority, CreateEventW, CreateWaitableTimerExW, INFINITE,
     SetEvent, SetWaitableTimer, WaitForMultipleObjects,
 };
 use windows::core::{PCWSTR, w};
@@ -135,7 +135,13 @@ impl ProAudioPriority {
     fn enter() -> Option<Self> {
         let mut task_index = 0u32;
         match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) } {
-            Ok(handle) => Some(Self(handle)),
+            Ok(handle) => {
+                // High within the task: busy programs come after the cable.
+                unsafe {
+                    let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH);
+                }
+                Some(Self(handle))
+            }
             Err(error) => {
                 log::warn!("cable thread runs at normal priority: {error}");
                 None
