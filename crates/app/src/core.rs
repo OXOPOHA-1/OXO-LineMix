@@ -1,0 +1,1602 @@
+//! The application state shared by the window, the tray and the hotkey
+//! listener: the saved configuration plus the running engine.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use linemix_engine::{
+    BranchSpec, ChainSpec, Engine, GraphSpec, Id, LinkSpec, ListenSpec, ListenTarget, SinkKind, SinkSpec, SourceKind,
+    SourceSpec,
+};
+
+use crate::cables::Cables;
+use crate::config::{
+    Attached, Attachment, Block, Cable, Config, Moving, FxPreset, Hotkey, HotkeyMode, Link, MAX_CABLES, MAX_PRESETS, Sink,
+    Source,
+};
+use crate::hotkeys::Hotkeys;
+use crate::keys::Combo;
+
+pub struct Core {
+    pub config: Config,
+    pub engine: Engine,
+    pub cables: Cables,
+    /// What the hotkeys are holding right now.
+    keys: Hotkeys,
+    /// When the configuration last changed without being saved.
+    unsaved_since: Option<Instant>,
+    /// The id a hotkey is being recorded for, if the user is assigning one.
+    pub recording: Option<Id>,
+    /// The line being listened to. Not saved: the application never starts
+    /// up playing something into your headphones.
+    listen: Option<ListenTarget>,
+    /// What was being listened to in each profile that is not live, to pick
+    /// up again on switching back. Not saved either.
+    listens: HashMap<Id, Id>,
+    /// The devices Windows has now, for lines that fall back to the
+    /// default one while their own is away; `None` until first told.
+    present: Option<Present>,
+    /// Sources and outputs playing on Windows' default device for now, with
+    /// that device's endpoint.
+    pub on_fallback: HashMap<Id, String>,
+    /// Plays the sounds that answer keys, and the pair it has ready.
+    cues: linemix_engine::CuePlayer,
+    cue_sounds: Option<(CueKey, [Arc<linemix_engine::CueSound>; 2])>,
+    /// Writes the config on a thread of its own.
+    saver: Saver,
+}
+
+/// Writes configs to the disk on a thread of its own, the newest only.
+#[derive(Default)]
+struct Saver {
+    sender: Option<crossbeam_channel::Sender<crate::config::Encoded>>,
+}
+
+impl Saver {
+    fn save(&mut self, encoded: crate::config::Encoded) {
+        let encoded = match &self.sender {
+            Some(sender) => match sender.send(encoded) {
+                Ok(()) => return,
+                Err(error) => error.into_inner(),
+            },
+            None => encoded,
+        };
+        let (sender, receiver) = crossbeam_channel::unbounded::<crate::config::Encoded>();
+        let spawned = std::thread::Builder::new().name("linemix-save".into()).spawn(move || {
+            while let Ok(mut encoded) = receiver.recv() {
+                // Only the newest of those waiting is worth writing.
+                while let Ok(newer) = receiver.try_recv() {
+                    encoded = newer;
+                }
+                // A failed write is tried again a little later, unless a
+                // newer config comes meanwhile.
+                while let Err(error) = encoded.write() {
+                    log::error!("could not save config: {error}");
+                    match receiver.recv_timeout(SAVE_RETRY) {
+                        Ok(newer) => encoded = newer,
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => {
+                let _ = sender.send(encoded);
+                self.sender = Some(sender);
+            }
+            // No thread to be had: written here, as before.
+            Err(_) => {
+                if let Err(error) = encoded.write() {
+                    log::error!("could not save config: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// What a pair of hotkey sounds was made from.
+type CueKey = (linemix_engine::CueStyle, Option<String>, Option<String>);
+
+/// The devices there are, by direction, and the default one of each.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Present {
+    capture: std::collections::HashSet<String>,
+    render: std::collections::HashSet<String>,
+    default_capture: Option<String>,
+    default_render: Option<String>,
+}
+
+impl Present {
+    /// From the list Windows gave. A default that is one of LineMix's own
+    /// cables is no fallback: sound would go round in a circle.
+    pub fn of(devices: &[linemix_engine::DeviceInfo], cable_names: &[&str]) -> Self {
+        use linemix_engine::Flow;
+        let is_cable = |device: &linemix_engine::DeviceInfo| cable_names.contains(&device.adapter.as_str());
+        let default = |flow: Flow| devices.iter().find(|d| d.flow == flow && d.is_default && !is_cable(d)).map(|d| d.id.clone());
+        Self {
+            capture: devices.iter().filter(|d| d.flow == Flow::Capture).map(|d| d.id.clone()).collect(),
+            render: devices.iter().filter(|d| d.flow == Flow::Render).map(|d| d.id.clone()).collect(),
+            default_capture: default(Flow::Capture),
+            default_render: default(Flow::Render),
+        }
+    }
+}
+
+/// How long changes settle before they are written to disk.
+const SAVE_DELAY: Duration = Duration::from_millis(600);
+/// How long to wait after a failed save before trying again.
+const SAVE_RETRY: Duration = Duration::from_secs(10);
+
+/// Ids from here up name the effect chains of virtual cables: this plus the
+/// cable's own number. Sources, outputs, blocks and links count up from 1
+/// and never get here.
+pub const CABLE_FX: Id = 1 << 40;
+
+/// Ids from here up name the sources of silence that blocks with a sound
+/// pad and nothing plugged into them run on: this plus the block's id.
+/// Made up for the engine only, never saved (see `graph_spec`).
+pub const SILENCE: Id = 1 << 42;
+
+/// Whether `block` runs on silence of its own: nothing is plugged into it,
+/// and it has a soundboard that has to be heard all the same.
+pub fn runs_on_silence(block: &Block) -> bool {
+    block.source.is_none() && block.fx.slots.iter().any(|slot| matches!(slot.effect, linemix_engine::Effect::Soundboard(_)))
+}
+
+/// Number of colours cables cycle through.
+pub const PALETTE_SIZE: usize = linemix_look::theme::PALETTE_SIZE;
+
+impl Core {
+    pub fn new(config: Config, engine: Engine, cables: Cables) -> Self {
+        let mut core = Self {
+            config,
+            engine,
+            cables,
+            keys: Hotkeys::default(),
+            unsaved_since: None,
+            recording: None,
+            listen: None,
+            listens: HashMap::new(),
+            present: None,
+            on_fallback: HashMap::new(),
+            cues: linemix_engine::CuePlayer::new(),
+            cue_sounds: None,
+            saver: Saver::default(),
+        };
+        core.push_to_engine();
+        core.cables.sync(&core.config.cables);
+        core
+    }
+
+    /// Call after changing `config.cables`: plugs and unplugs as needed.
+    pub fn commit_cables(&mut self) {
+        self.cables.sync(&self.config.cables);
+        self.unsaved_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Remember which default-device roles the user has given to cables.
+    /// Call when Windows reports a change in its audio devices.
+    pub fn note_cable_roles(&mut self) {
+        let mut changed = false;
+        for cable in &mut self.config.cables {
+            if let Some(roles) = self.cables.roles(cable.id)
+                && cable.enabled
+                && roles != cable.default_roles
+            {
+                cable.default_roles = roles;
+                changed = true;
+            }
+        }
+        if changed {
+            self.unsaved_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Create a cable, switched off. Returns `None` at the limit.
+    pub fn add_cable(&mut self) -> Option<u32> {
+        if self.config.cables.len() >= MAX_CABLES {
+            return None;
+        }
+        // The lowest free number, so cables keep familiar names and Windows
+        // recognises a cable that is recreated.
+        let id = (1..).find(|id| !self.config.cables.iter().any(|c| c.id == *id))?;
+        self.config.cables.push(Cable {
+            id,
+            name: format!("LineMix Cable {id}"),
+            quality: Default::default(),
+            enabled: false,
+            default_roles: 0,
+            fx: Default::default(),
+        });
+        self.commit_cables();
+        Some(id)
+    }
+
+    pub fn source_muted(&self, source: &Source) -> bool {
+        self.keys.muted(source.id, source.muted, &source.hotkey)
+    }
+
+    pub fn sink_muted(&self, sink: &Sink) -> bool {
+        self.keys.muted(sink.id, sink.muted, &sink.hotkey)
+    }
+
+    /// Whether a cable is muted right now: by its own switch or key, or
+    /// because it leaves a block that its switch has not selected.
+    pub fn link_muted(&self, link: &Link) -> bool {
+        self.keys.muted(link.id, link.muted, &link.hotkey) || self.config.block_silenced(link.source)
+    }
+
+    /// Whether a block's effects are bypassed right now, taking a held hotkey
+    /// into account (see `Hotkeys::block_bypassed`).
+    pub fn block_bypassed(&self, block: &Block) -> bool {
+        self.keys.block_bypassed(&self.config, block)
+    }
+
+    fn push_to_engine(&mut self) {
+        // The cables' own effects, with keys held right now counted.
+        for cable in &self.config.cables {
+            self.cables.set_fx(cable.id, &held_effects(&cable.fx, &self.keys));
+        }
+        let mut graph = graph_spec(&self.config, &self.keys, self.listen);
+        self.on_fallback = self.present.as_ref().map(|present| use_fallbacks(&self.config, &mut graph, present)).unwrap_or_default();
+        self.engine.apply(&graph);
+    }
+
+    /// Tell what devices Windows has now (at start and on every change):
+    /// lines that fall back to the default device follow.
+    pub fn set_devices(&mut self, devices: &[linemix_engine::DeviceInfo]) {
+        let names: Vec<&str> = self.config.cables.iter().map(|cable| cable.name.as_str()).collect();
+        let present = Present::of(devices, &names);
+        if self.present.as_ref() != Some(&present) {
+            self.present = Some(present);
+            self.push_to_engine();
+        }
+    }
+
+    /// Whether the devices have not been told yet.
+    pub fn devices_unknown(&self) -> bool {
+        self.present.is_none()
+    }
+
+    /// Call after changing `config`: updates the audio and schedules a save.
+    pub fn commit(&mut self) {
+        // Blocks may have been added, removed or moved.
+        self.config.sync_switches();
+        self.push_to_engine();
+        self.unsaved_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Call after changing something in `config` that the sound does not
+    /// depend on (where a window is): schedules a save, nothing more.
+    pub fn touch(&mut self) {
+        self.unsaved_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Save if changes have settled for a moment (or immediately with `force`).
+    pub fn save_if_due(&mut self, force: bool) {
+        let due = self.unsaved_since.is_some_and(|since| force || Instant::now() >= since + SAVE_DELAY);
+        if !due {
+            return;
+        }
+        // A variant heard only while its key is held is not what was
+        // chosen: the file keeps the one the switch goes back to.
+        let encoded = match self.keys.at_rest(&self.config) {
+            Some(settled) => settled.encode(),
+            None => self.config.encode(),
+        };
+        let written = match encoded {
+            Ok(None) => Ok(()),
+            // Forced: the program is about to end, and must not before it is written.
+            Ok(Some(encoded)) if force => encoded.write(),
+            // Otherwise the disk is waited for on a thread of its own: a
+            // slow disk held the window still for a moment at every save.
+            Ok(Some(encoded)) => {
+                self.saver.save(encoded);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        match written {
+            Ok(()) => self.unsaved_since = None,
+            Err(error) => {
+                log::error!("could not save config: {error}");
+                // Try again in a while, not on every frame.
+                self.unsaved_since = Some(Instant::now() + SAVE_RETRY);
+            }
+        }
+    }
+
+    pub fn has_unsaved(&self) -> bool {
+        self.unsaved_since.is_some()
+    }
+
+    pub fn add_source(&mut self, kind: SourceKind, name: String) -> Id {
+        if let Some(existing) = self.config.sources.iter().find(|s| s.kind == kind) {
+            return existing.id;
+        }
+        // The id this device has in other profiles, if any: switching
+        // between them then leaves its stream open.
+        let id = self.config.source_id_elsewhere(&kind).unwrap_or_else(|| self.config.allocate_id());
+        self.config.sources.push(Source {
+            id,
+            kind,
+            name,
+            fallback: false,
+            fallback_to: None,
+            gain: 1.0,
+            muted: false,
+            channels: Default::default(),
+            pair: 0,
+            hotkey: None,
+            fx: Default::default(),
+            legacy_eq: Default::default(),
+            awaiting: None,
+        });
+        self.commit();
+        id
+    }
+
+    pub fn add_sink(&mut self, kind: SinkKind, name: String) -> Id {
+        if let Some(existing) = self.config.sinks.iter().find(|s| s.kind == kind) {
+            return existing.id;
+        }
+        let id = self.config.sink_id_elsewhere(&kind).unwrap_or_else(|| self.config.allocate_id());
+        // Pick the least used colour so neighbouring cables differ.
+        let color = (0..PALETTE_SIZE)
+            .min_by_key(|c| self.config.sinks.iter().filter(|s| s.color == *c).count())
+            .unwrap_or(0);
+        self.config.sinks.push(Sink {
+            id,
+            kind,
+            name,
+            fallback: false,
+            fallback_to: None,
+            gain: 1.0,
+            muted: false,
+            color,
+            hotkey: None,
+            fx: Default::default(),
+            legacy_eq: Default::default(),
+            awaiting: None,
+        });
+        self.commit();
+        id
+    }
+
+    /// Make source `id` take its sound from `kind` instead of where it took
+    /// it from: everything on it (cables, effects, keys, level) stays. With
+    /// `name` it is also called that from now on. Refused if another source
+    /// here is `kind` already.
+    pub fn replace_source(&mut self, id: Id, kind: SourceKind, name: Option<String>) -> bool {
+        if self.config.sources.iter().any(|s| s.kind == kind) {
+            return false;
+        }
+        let Some(source) = self.config.sources.iter_mut().find(|s| s.id == id) else { return false };
+        source.kind = kind;
+        source.awaiting = None;
+        if let Some(name) = name {
+            source.name = name;
+        }
+        self.commit();
+        true
+    }
+
+    /// Make output `id` play into `kind` instead; see `replace_source`.
+    pub fn replace_sink(&mut self, id: Id, kind: SinkKind, name: Option<String>) -> bool {
+        if self.config.sinks.iter().any(|s| s.kind == kind) {
+            return false;
+        }
+        let Some(sink) = self.config.sinks.iter_mut().find(|s| s.id == id) else { return false };
+        sink.kind = kind;
+        sink.awaiting = None;
+        if let Some(name) = name {
+            sink.name = name;
+        }
+        self.commit();
+        true
+    }
+
+    /// Give everything that came in a file and still waits for its device
+    /// (`config::Awaited`) the device it waits for, if it is among `present`
+    /// now. Returns whether anything changed.
+    pub fn adopt_awaited(&mut self, present: &[linemix_engine::DeviceInfo]) -> bool {
+        let changed = crate::share::adopt_awaited(&mut self.config, present);
+        if changed {
+            self.commit();
+        }
+        changed
+    }
+
+    /// The configuration as it is saved: a variant heard only while its key
+    /// is held is not the one that was chosen.
+    pub fn settled(&self) -> Config {
+        self.keys.at_rest(&self.config).unwrap_or_else(|| self.config.clone())
+    }
+
+    /// Put `config` in place of the one in use: a file was opened (see
+    /// `share`). What the two have in common keeps running. The settings as
+    /// they were are kept beside the settings file, as
+    /// `config.before-import.json`, in case the file was a mistake. With
+    /// `show`, that profile is switched to. The caller tells the listener
+    /// that the keys changed.
+    pub fn take_config(&mut self, config: Config, show: Option<Id>) {
+        self.keys.release_all(&mut self.config);
+        self.unsaved_since.get_or_insert_with(Instant::now);
+        self.save_if_due(true);
+        let path = Config::path();
+        if let Err(error) = std::fs::copy(&path, path.with_file_name("config.before-import.json"))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::error!("could not keep the settings as they were before the import: {error}");
+        }
+        self.config = config;
+        self.recording = None;
+        self.listen = None;
+        self.listens.clear();
+        self.commit();
+        self.commit_cables();
+        if let Some(id) = show {
+            self.switch_profile(id);
+        }
+    }
+
+    /// Let the plugin in file `path` run: every place it is in that came in
+    /// a settings file and waited to be allowed (`PluginSpec::blocked`), in
+    /// every profile, cable and preset. A plugin anywhere but on a local
+    /// drive is never allowed.
+    pub fn allow_plugin(&mut self, path: &str) {
+        if !crate::share::is_local_path(path) {
+            return;
+        }
+        let allow = |chain: &mut ChainSpec| {
+            for slot in &mut chain.slots {
+                if let linemix_engine::Effect::Plugin(spec) = &mut slot.effect
+                    && spec.path.eq_ignore_ascii_case(path)
+                {
+                    spec.blocked = false;
+                }
+            }
+        };
+        self.config.chains_mut().for_each(allow);
+        self.config.stored_chains_mut().for_each(allow);
+        self.commit();
+    }
+
+    /// A copy of block `id` beside it; see `Config::duplicate_block`.
+    pub fn duplicate_block(&mut self, id: Id, copy_word: &str) -> Option<Id> {
+        let new = self.config.duplicate_block(id, copy_word)?;
+        self.commit();
+        Some(new)
+    }
+
+    /// Add an empty processing block.
+    pub fn add_block(&mut self, name: String) -> Id {
+        let id = self.config.allocate_id();
+        self.config.blocks.push(Block { id, name, source: None, enabled: true, hotkey: None, fx: Default::default() });
+        self.commit();
+        id
+    }
+
+    pub fn is_block(&self, id: Id) -> bool {
+        self.config.blocks.iter().any(|b| b.id == id)
+    }
+
+    /// Unplug whatever feeds a block.
+    pub fn disconnect_block(&mut self, id: Id) {
+        if let Some(block) = self.config.blocks.iter_mut().find(|b| b.id == id) {
+            block.source = None;
+            self.commit();
+        }
+    }
+
+    /// Connect `source` (a source or a block) to `sink` (a block or a sink):
+    /// source to sink and block to sink make a cable, source to block plugs
+    /// the source into the block. Returns the cable, new or existing, or the
+    /// block that was plugged into.
+    pub fn connect(&mut self, source: Id, sink: Id) -> Option<Id> {
+        let from_source = self.config.sources.iter().any(|s| s.id == source);
+        if from_source && let Some(block) = self.config.blocks.iter_mut().find(|b| b.id == sink) {
+            block.source = Some(source);
+            self.commit();
+            return Some(sink);
+        }
+        if !(from_source || self.is_block(source)) || !self.config.sinks.iter().any(|s| s.id == sink) {
+            return None;
+        }
+        if let Some(existing) = self.config.links.iter().find(|l| l.source == source && l.sink == sink) {
+            return Some(existing.id);
+        }
+        let id = self.config.allocate_id();
+        self.config.links.push(Link {
+            id,
+            source,
+            sink,
+            gain: 1.0,
+            muted: false,
+            hotkey: None,
+            fx: Default::default(),
+            legacy_eq: Default::default(),
+        });
+        self.commit();
+        Some(id)
+    }
+
+    /// Remove a source, sink or cable (and the cables attached to a removed
+    /// source or sink).
+    pub fn remove(&mut self, id: Id) {
+        // A block leaves its switch first, so that the next one takes over.
+        self.config.leave_switch(id);
+        self.config.sources.retain(|s| s.id != id);
+        self.config.sinks.retain(|s| s.id != id);
+        self.config.blocks.retain(|b| b.id != id);
+        for block in &mut self.config.blocks {
+            if block.source == Some(id) {
+                block.source = None;
+            }
+        }
+        self.config.links.retain(|l| l.id != id && l.source != id && l.sink != id);
+        // Whatever followed this source's level follows its own line again.
+        self.config.clear_stale_keys();
+        self.keys.forget(id);
+        if self.recording == Some(id) {
+            self.recording = None;
+        }
+        // Stop listening to something that no longer exists.
+        if let Some(target) = self.listen {
+            let exists = match target {
+                ListenTarget::Source(id) => self.config.sources.iter().any(|s| s.id == id),
+                ListenTarget::Branch(id) => self.is_block(id),
+                ListenTarget::Sink(id) => self.config.sinks.iter().any(|s| s.id == id),
+                ListenTarget::Link(id) => self.config.links.iter().any(|l| l.id == id),
+            };
+            if !exists {
+                self.listen = None;
+            }
+        }
+        self.commit();
+    }
+
+    /// The effect chain of a cable, source or output.
+    pub fn fx_mut(&mut self, id: Id) -> Option<&mut ChainSpec> {
+        let config = &mut self.config;
+        if id >= CABLE_FX {
+            return config.cables.iter_mut().find(|c| c.id as Id == id - CABLE_FX).map(|c| &mut c.fx);
+        }
+        if let Some(link) = config.links.iter_mut().find(|l| l.id == id) {
+            return Some(&mut link.fx);
+        }
+        if let Some(source) = config.sources.iter_mut().find(|s| s.id == id) {
+            return Some(&mut source.fx);
+        }
+        if let Some(block) = config.blocks.iter_mut().find(|b| b.id == id) {
+            return Some(&mut block.fx);
+        }
+        config.sinks.iter_mut().find(|s| s.id == id).map(|s| &mut s.fx)
+    }
+
+    pub fn fx(&self, id: Id) -> Option<&ChainSpec> {
+        let config = &self.config;
+        if id >= CABLE_FX {
+            return config.cables.iter().find(|c| c.id as Id == id - CABLE_FX).map(|c| &c.fx);
+        }
+        config
+            .links
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| &l.fx)
+            .or_else(|| config.sources.iter().find(|s| s.id == id).map(|s| &s.fx))
+            .or_else(|| config.blocks.iter().find(|b| b.id == id).map(|b| &b.fx))
+            .or_else(|| config.sinks.iter().find(|s| s.id == id).map(|s| &s.fx))
+    }
+
+    /// Keep `chain` under `name`, replacing a preset of the same name.
+    /// Returns false if there is no room for another one.
+    pub fn save_preset(&mut self, name: &str, chain: &ChainSpec) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let presets = &mut self.config.presets;
+        if let Some(existing) = presets.iter_mut().find(|preset| preset.name == name) {
+            existing.chain = chain.clone();
+        } else if presets.len() < MAX_PRESETS {
+            presets.push(FxPreset { name: name.to_owned(), chain: chain.clone() });
+        } else {
+            return false;
+        }
+        self.unsaved_since.get_or_insert_with(Instant::now);
+        true
+    }
+
+    pub fn delete_preset(&mut self, index: usize) {
+        if index < self.config.presets.len() {
+            self.config.presets.remove(index);
+            self.unsaved_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// How to listen in on a cable, source or output.
+    pub fn listen_target(&self, id: Id) -> Option<ListenTarget> {
+        let config = &self.config;
+        if config.links.iter().any(|l| l.id == id) {
+            Some(ListenTarget::Link(id))
+        } else if config.sources.iter().any(|s| s.id == id) {
+            Some(ListenTarget::Source(id))
+        } else if config.blocks.iter().any(|b| b.id == id) {
+            Some(ListenTarget::Branch(id))
+        } else if config.sinks.iter().any(|s| s.id == id) {
+            Some(ListenTarget::Sink(id))
+        } else {
+            None
+        }
+    }
+
+    /// The cable, source or output being listened to.
+    pub fn listening_to(&self) -> Option<Id> {
+        self.listen.map(|target| match target {
+            ListenTarget::Source(id) | ListenTarget::Branch(id) | ListenTarget::Link(id) | ListenTarget::Sink(id) => id,
+        })
+    }
+
+    /// Start or stop listening in. Only one line is listened to at a time.
+    pub fn set_listen(&mut self, id: Option<Id>) {
+        self.listen = id.and_then(|id| self.listen_target(id));
+        // Not a change to the saved configuration.
+        self.push_to_engine();
+    }
+
+    /// A plugin reported new settings from its own window; keep them. A
+    /// report that arrives just after its profile was switched away from is
+    /// kept in that profile.
+    pub fn plugin_state_changed(&mut self, instance: u64, state: &str) {
+        let keep = |chain: &mut ChainSpec| {
+            let mut changed = false;
+            for slot in &mut chain.slots {
+                if let linemix_engine::Effect::Plugin(spec) = &mut slot.effect
+                    && spec.instance == instance
+                    && spec.state != state
+                {
+                    spec.state = state.to_owned();
+                    changed = true;
+                }
+            }
+            changed
+        };
+        let live = self.config.chains_mut().fold(false, |changed, chain| keep(chain) | changed);
+        let stored = self.config.stored_chains_mut().fold(false, |changed, chain| keep(chain) | changed);
+        if live {
+            self.commit();
+        } else if stored {
+            self.unsaved_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// A number no plugin in the configuration has yet.
+    pub fn new_plugin_instance(&mut self) -> u64 {
+        self.config.allocate_id()
+    }
+
+    /// Read and reset the gain-reduction meters of the chain of `id`.
+    /// The delay the chain of `id` adds as it runs, plugins included; `None`
+    /// while it is not running.
+    pub fn running_latency_ms(&self, id: Id) -> Option<f32> {
+        if id >= CABLE_FX { self.cables.running_latency_ms((id - CABLE_FX) as u32) } else { self.engine.running_latency_ms(id) }
+    }
+
+    /// The id the on/off key of effect `slot` in the chain of `owner` is
+    /// known by, given one now if it has none yet.
+    pub fn effect_key_id(&mut self, owner: Id, slot: u64) -> Option<Id> {
+        let existing = self.fx(owner)?.slots.iter().find(|s| s.id == slot)?.key_id;
+        if existing != 0 {
+            return Some(existing);
+        }
+        let id = self.config.allocate_id();
+        let target = self.fx_mut(owner)?.slots.iter_mut().find(|s| s.id == slot)?;
+        target.key_id = id;
+        self.touch();
+        Some(id)
+    }
+
+    /// Read and reset how hard each effect of the chain of `id` works.
+    pub fn read_load(&self, id: Id, out: &mut Vec<Option<f32>>) {
+        if id >= CABLE_FX {
+            self.cables.read_load((id - CABLE_FX) as u32, out);
+        } else {
+            self.engine.read_load(id, out);
+        }
+    }
+
+    pub fn read_reduction(&self, id: Id, out: &mut Vec<f32>) {
+        if id >= CABLE_FX {
+            self.cables.read_reduction((id - CABLE_FX) as u32, out);
+        } else {
+            self.engine.read_reduction(id, out);
+        }
+    }
+
+    /// Read and reset what the effect at slot position `index` of the chain
+    /// of `id` has measured for its window: levels in and out, per band.
+    pub fn read_readings(&self, id: Id, index: usize) -> linemix_engine::fx::Readings {
+        if id >= CABLE_FX { self.cables.read_readings((id - CABLE_FX) as u32, index) } else { self.engine.read_readings(id, index) }
+    }
+
+    /// The window of the effect in slot `slot` of the chain of `id` is open
+    /// and draws a live spectrum: keep it measuring for half a second more.
+    pub fn watch_spectrum(&self, id: Id, slot: u64) {
+        if id >= CABLE_FX {
+            self.cables.chain((id - CABLE_FX) as u32).watch_spectrum(slot);
+        } else {
+            self.engine.with_chain(id, |chain| chain.watch_spectrum(slot));
+        }
+    }
+
+    /// The live spectrum of the effect at slot position `index` of the chain
+    /// of `id`, into `out`; false when nothing new has come.
+    pub fn read_spectrum(&self, id: Id, index: usize, out: &mut [f32; linemix_engine::fx::SPECTRUM_BANDS]) -> bool {
+        if id >= CABLE_FX {
+            self.cables.chain((id - CABLE_FX) as u32).take_spectrum(index, out)
+        } else {
+            self.engine.with_chain(id, |chain| chain.take_spectrum(index, out)).unwrap_or(false)
+        }
+    }
+
+    /// What the effects in the chain of `id` have measured on request.
+    pub fn take_findings(&self, id: Id) -> Vec<(u64, Vec<f32>)> {
+        if id >= CABLE_FX { self.cables.take_findings((id - CABLE_FX) as u32) } else { self.engine.take_findings(id) }
+    }
+
+    /// What to call a cable ("source → output"), source or output.
+    pub fn name_of(&self, id: Id) -> String {
+        let config = &self.config;
+        if id >= CABLE_FX {
+            return config.cables.iter().find(|c| c.id as Id == id - CABLE_FX).map(|c| c.name.clone()).unwrap_or_default();
+        }
+        if let Some(profile) = config.profiles.iter().find(|p| p.id == id) {
+            return profile.name.clone();
+        }
+        if let Some((_, _, pad)) = config.live_pads().find(|(_, _, pad)| pad.id == id) {
+            return pad.name.clone();
+        }
+        let node = |id: Id| {
+            config
+                .sources
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.name.clone())
+                .or_else(|| config.sinks.iter().find(|s| s.id == id).map(|s| s.name.clone()))
+                .or_else(|| config.blocks.iter().find(|b| b.id == id).map(|b| b.name.clone()))
+                .unwrap_or_default()
+        };
+        match config.links.iter().find(|l| l.id == id) {
+            Some(link) => format!("{}  →  {}", node(link.source), node(link.sink)),
+            None => node(id),
+        }
+    }
+
+    /// Palette colour of an output, or of the output a cable leads to.
+    pub fn color_index_of(&self, id: Id) -> Option<usize> {
+        let config = &self.config;
+        let sink = config.links.iter().find(|l| l.id == id).map_or(id, |l| l.sink);
+        config.sinks.iter().find(|s| s.id == sink).map(|s| s.color)
+    }
+
+    /// The hotkey of a cable, source, block or output, or the "next"
+    /// (switch id) or "previous" (`SWITCH_BACK` + switch id) key of a switch.
+    pub fn hotkey_of(&self, id: Id) -> Option<Hotkey> {
+        self.config.bindings().find(|(target, _)| *target == id).map(|(_, hotkey)| hotkey)
+    }
+
+    /// Make `block` the one heard in its switch.
+    pub fn select(&mut self, block: Id) {
+        if self.config.select(block) {
+            if let Some(group) = self.config.switch_of(block).map(|g| g.id) {
+                // A key still held on another member must not undo this
+                // when it comes up.
+                self.keys.settle_switch(group);
+            }
+            self.commit();
+        }
+    }
+
+    /// Put `block` into a new switch named `name`, heard. Returns its id.
+    pub fn new_switch(&mut self, block: Id, name: String) -> Id {
+        let id = self.config.new_switch(block, name);
+        self.commit();
+        id
+    }
+
+    /// Put `block` into the switch `group`.
+    pub fn join_switch(&mut self, block: Id, group: Id) {
+        if self.config.join_switch(block, group) {
+            self.commit();
+        }
+    }
+
+    /// Take `block` out of its switch.
+    pub fn leave_switch(&mut self, block: Id) {
+        self.config.leave_switch(block);
+        self.commit();
+    }
+
+    pub fn rename_switch(&mut self, group: Id, name: &str) {
+        let name = name.trim();
+        if let Some(group) = self.config.switches.iter_mut().find(|g| g.id == group)
+            && !name.is_empty()
+        {
+            group.name = name.to_owned();
+            self.unsaved_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Put a cable end that was taken off its dot on the node `target`. The
+    /// cable is edited in place, not removed and added again, so that its
+    /// volume, mute, hotkey and effects survive, and so does listening to it
+    /// (it keeps its id). Returns false, changing nothing, where `connect`
+    /// would have refused.
+    pub fn move_link_end(&mut self, moving: Moving, target: Id) -> bool {
+        let moved = self.config.move_end(moving, target);
+        if moved {
+            self.commit();
+        }
+        moved
+    }
+
+    /// Take away one cable (or feed) found at a dot.
+    pub fn cut_attachment(&mut self, attachment: &Attachment) {
+        match attachment.what {
+            Attached::Link(link) => self.remove(link),
+            Attached::Feed(block) => self.disconnect_block(block),
+        }
+    }
+
+    /// Take away every cable attached at the connection dot of `id` (see
+    /// `Config::cut_at`), the way the menus do. Returns true if anything went.
+    pub fn cut_port(&mut self, id: Id, input_side: bool) -> bool {
+        let cut = self.config.cut_at(id, input_side);
+        for link in &cut.links {
+            // Also stops listening to a cable that goes.
+            self.remove(*link);
+        }
+        for block in &cut.unplug {
+            self.disconnect_block(*block);
+        }
+        !(cut.links.is_empty() && cut.unplug.is_empty())
+    }
+
+    pub fn set_hotkey(&mut self, id: Id, hotkey: Option<Hotkey>) {
+        if self.config.is_effect_key(id) {
+            self.config.set_effect_key(id, hotkey);
+            self.commit();
+            return;
+        }
+        if self.config.is_pad(id) {
+            self.config.set_pad_key(id, hotkey);
+            self.commit();
+            return;
+        }
+        if let Some(slot) = self.config.hotkey_slot(id) {
+            *slot = hotkey;
+            self.keys.forget(id);
+            self.commit();
+        }
+    }
+
+    /// Give the key of `id` to LineMix alone, or give it back to everyone;
+    /// see `Config::set_intercept`. The caller tells the listener.
+    pub fn set_intercept(&mut self, id: Id, on: bool) {
+        if let Some(hotkey) = self.hotkey_of(id) {
+            self.config.set_intercept(hotkey.combo, on);
+            self.commit();
+        }
+    }
+
+    /// A key combination went down. Returns true if anything reacted.
+    pub fn key_down(&mut self, combo: Combo) -> bool {
+        if let Some(target) = self.recording.take() {
+            // Assigning: Esc cancels, anything else becomes the hotkey.
+            if self.config.record(target, combo) {
+                self.keys.forget(target);
+                self.commit();
+            }
+            return true;
+        }
+        // A profile's key switches to it, and that is all it does: what the
+        // key might also work in the profile being left goes with it.
+        if let Some(profile) = self.config.profile_for_key(combo) {
+            return self.switch_profile(profile);
+        }
+        // Sounds on this key play.
+        let pads: Vec<(Id, u64, u64)> = self
+            .config
+            .live_pads()
+            .filter(|(_, _, pad)| pad.key.is_some_and(|key| crate::config::pad_hotkey(key).combo == combo))
+            .map(|(owner, slot, pad)| (owner, slot, pad.id))
+            .collect();
+        for (owner, slot, pad) in &pads {
+            self.pad_action(*owner, *slot, *pad, linemix_engine::fx::PadAction::Press);
+        }
+        // Keys that answer with a sound, and what they work.
+        let cued: Vec<(Id, HotkeyMode)> = self
+            .config
+            .bindings()
+            .filter(|(id, h)| h.cue && h.combo == combo && !self.config.is_pad(*id))
+            .map(|(id, h)| (id, h.mode))
+            .collect();
+        let worked = match self.keys.press(&mut self.config, combo) {
+            None => false,
+            Some(persistent) => {
+                // Holding a key is momentary and not worth a write to disk.
+                if persistent { self.commit() } else { self.push_to_engine() }
+                true
+            }
+        };
+        if let Some((id, mode)) = cued.first().copied() {
+            let back = id >= crate::config::SWITCH_BACK;
+            let on = if back || self.config.switches.iter().any(|g| g.id == id) || self.config.switch_of(id).is_some() {
+                // A switch stepping, or a block chosen in one: something new
+                // is on.
+                true
+            } else {
+                match mode {
+                    HotkeyMode::HoldOn => true,
+                    HotkeyMode::HoldOff => false,
+                    HotkeyMode::Toggle => crate::hotkeys::is_on(&self.config, id),
+                }
+            };
+            self.play_cue(on);
+        }
+        worked || !pads.is_empty()
+    }
+
+    /// Play the sound for `on` (or off) of the hotkey sounds chosen in the
+    /// settings, on the listening device.
+    pub fn play_cue(&mut self, on: bool) {
+        let style = self.config.settings.cue_style;
+        self.preview_cue(style, on);
+    }
+
+    /// Play the sound for `on` (or off) in `style`, at the volume set, on
+    /// the listening device. One's own files that cannot be read leave the
+    /// sound "soft" in their place.
+    pub fn preview_cue(&mut self, style: linemix_engine::CueStyle, on: bool) {
+        let settings = &self.config.settings;
+        let key: CueKey = (style, settings.cue_on_file.clone(), settings.cue_off_file.clone());
+        if self.cue_sounds.as_ref().is_none_or(|(have, _)| *have != key) {
+            let made = |on: bool| {
+                let file = if on { &key.1 } else { &key.2 };
+                let own = (style == linemix_engine::CueStyle::Custom)
+                    .then(|| file.as_deref().map(linemix_engine::load_cue))
+                    .flatten()
+                    .and_then(|loaded| loaded.map_err(|error| log::warn!("hotkey sound: {error}")).ok());
+                own.or_else(|| linemix_engine::cue_sound(style, on))
+                    .or_else(|| linemix_engine::cue_sound(linemix_engine::CueStyle::Soft, on))
+                    .expect("the soft pair is always made")
+            };
+            let pair = [made(false), made(true)];
+            self.cue_sounds = Some((key, pair));
+        }
+        let Some((_, pair)) = &self.cue_sounds else { return };
+        let sound = pair[usize::from(on)].clone();
+        let gain = self.config.settings.cue_gain;
+        let endpoint = self.config.settings.listen_device.clone();
+        self.cues.play(endpoint.as_deref(), &sound, gain);
+    }
+
+    /// Ask the soundboard in slot `slot` of the chain of `owner` to do
+    /// `action` with its sound `pad`.
+    pub fn pad_action(&self, owner: Id, slot: u64, pad: u64, action: linemix_engine::fx::PadAction) {
+        if (CABLE_FX..SILENCE).contains(&owner) {
+            self.cables.chain((owner - CABLE_FX) as u32).pad(slot, pad, action);
+        } else {
+            self.engine.with_chain(owner, |chain| chain.pad(slot, pad, action));
+        }
+    }
+
+    /// What the soundboard in slot `slot` of the chain of `owner` is playing:
+    /// sound, how far through, paused.
+    pub fn pad_playing(&self, owner: Id, slot: u64) -> Vec<(u64, f32, bool)> {
+        if (CABLE_FX..SILENCE).contains(&owner) {
+            self.cables.chain((owner - CABLE_FX) as u32).pad_playing(slot)
+        } else {
+            self.engine.with_chain(owner, |chain| chain.pad_playing(slot)).unwrap_or_default()
+        }
+    }
+
+    /// A main key went up, whatever the modifiers are by now.
+    pub fn key_up(&mut self, key: u16) -> bool {
+        // Sounds that play while their key is held stop.
+        let pads: Vec<(Id, u64, u64)> = self
+            .config
+            .live_pads()
+            .filter(|(_, _, pad)| pad.key.is_some_and(|pad_key| pad_key.key == key))
+            .map(|(owner, slot, pad)| (owner, slot, pad.id))
+            .collect();
+        for (owner, slot, pad) in &pads {
+            self.pad_action(*owner, *slot, *pad, linemix_engine::fx::PadAction::Release);
+        }
+        // Hold-type keys with a sound answer being let go of too.
+        let cued: Option<HotkeyMode> = self
+            .config
+            .bindings()
+            .find(|(id, h)| h.cue && h.combo.key == key && h.mode != HotkeyMode::Toggle && self.keys.holding(*id))
+            .map(|(_, h)| h.mode);
+        if !self.keys.release(&mut self.config, key) {
+            return !pads.is_empty();
+        }
+        if let Some(mode) = cued {
+            self.play_cue(mode == HotkeyMode::HoldOff);
+        }
+        // Held state is not saved, so this only needs to reach the engine.
+        self.push_to_engine();
+        true
+    }
+
+    /// Make profile `id` the live one, and the engine with it: what only the
+    /// profile being left used closes (streams, effects, plugins), what both
+    /// use keeps running, what only the new one uses opens. Keys being held
+    /// are let go of first, so that nothing is left held open; a key being
+    /// recorded for something of the old profile is given up. Returns false
+    /// if `id` is live already or no profile. The caller tells the listener
+    /// that the keys changed.
+    pub fn switch_profile(&mut self, id: Id) -> bool {
+        let left = self.config.active_profile;
+        let listened = self.listening_to();
+        if !switch_profile(&mut self.config, &mut self.keys, id) {
+            return false;
+        }
+        if self.recording.is_some_and(|target| !self.config.is_profile(target)) {
+            self.recording = None;
+        }
+        if let Some(listened) = listened {
+            self.listens.insert(left, listened);
+        }
+        // Listening goes on where it was left in this profile, if that is
+        // still there.
+        self.listen = self.listens.remove(&id).and_then(|listened| self.listen_target(listened));
+        self.commit();
+        true
+    }
+
+    /// Start an empty profile named `name` and switch to it. Returns its id.
+    pub fn new_profile(&mut self, name: String) -> Id {
+        let id = self.config.new_profile(name);
+        self.switch_profile(id);
+        id
+    }
+
+    /// Copy the live profile under `name` and switch to the copy. Returns
+    /// its id.
+    pub fn copy_profile(&mut self, name: String) -> Option<Id> {
+        let id = self.config.copy_profile(self.config.active_profile, name)?;
+        self.switch_profile(id);
+        Some(id)
+    }
+
+    /// Delete profile `id`; the live one hands over to its neighbour first.
+    /// The last profile stays. Returns false if nothing was deleted.
+    pub fn delete_profile(&mut self, id: Id) -> bool {
+        if self.config.profiles.len() < 2 || !self.config.is_profile(id) {
+            return false;
+        }
+        if id == self.config.active_profile {
+            let index = self.config.profiles.iter().position(|p| p.id == id).unwrap_or(0);
+            let neighbour = self.config.profiles.get(index + 1).unwrap_or_else(|| &self.config.profiles[index - 1]).id;
+            self.switch_profile(neighbour);
+        }
+        self.listens.remove(&id);
+        if self.recording == Some(id) {
+            self.recording = None;
+        }
+        let deleted = self.config.delete_profile(id);
+        self.unsaved_since.get_or_insert_with(Instant::now);
+        deleted
+    }
+
+    pub fn rename_profile(&mut self, id: Id, name: &str) {
+        if self.config.rename_profile(id, name) {
+            self.unsaved_since.get_or_insert_with(Instant::now);
+        }
+    }
+}
+
+/// The part of switching profiles that concerns the configuration and the
+/// keys: every key being held is let go of, then profile `id` becomes live.
+/// Kept apart from the engine so that it can be tried out. Returns false,
+/// changing nothing, if `id` is live already or no profile.
+fn switch_profile(config: &mut Config, keys: &mut Hotkeys, id: Id) -> bool {
+    if id == config.active_profile || !config.is_profile(id) {
+        return false;
+    }
+    keys.release_all(config);
+    config.switch_profile(id)
+}
+
+/// What the engine should run, all things considered: the saved settings,
+/// the keys held right now, and what is being listened to.
+///
+/// A block becomes a branch of its source. A bypassed block is not muted:
+/// its branch runs with every effect switched off, and the sound goes on
+/// clean. A block in a switch that is not the selected one is silent: every
+/// cable leaving it is muted, and with nothing to hear the engine does not
+/// run its effects at all.
+/// For every source and output that falls back (`fallback`) and whose own
+/// device is not here, put Windows' default device for its direction in its
+/// place in `graph`. Returns which ones, with the device they use now.
+pub fn use_fallbacks(config: &Config, graph: &mut GraphSpec, present: &Present) -> HashMap<Id, String> {
+    let mut used = HashMap::new();
+    // `None` when `id` does not fall back; else the device chosen for it.
+    let falls_back = |id: Id| {
+        let source = config.sources.iter().find(|s| s.id == id && s.fallback).map(|s| s.fallback_to.clone());
+        source.or_else(|| config.sinks.iter().find(|s| s.id == id && s.fallback).map(|s| s.fallback_to.clone()))
+    };
+    // The device chosen, if it is here; else the default one.
+    let pick = |chosen: Option<String>, here: &std::collections::HashSet<String>, default: &Option<String>| {
+        chosen.filter(|endpoint| here.contains(endpoint)).or_else(|| default.clone())
+    };
+    for source in &mut graph.sources {
+        let Some(chosen) = falls_back(source.id) else { continue };
+        let instead = match &source.kind {
+            SourceKind::Device { endpoint } if !present.capture.contains(endpoint) => {
+                pick(chosen, &present.capture, &present.default_capture).map(|endpoint| SourceKind::Device { endpoint })
+            }
+            _ => None,
+        };
+        if let Some(kind) = instead {
+            if let SourceKind::Device { endpoint } | SourceKind::Loopback { endpoint } = &kind {
+                used.insert(source.id, endpoint.clone());
+            }
+            source.kind = kind;
+        }
+    }
+    used
+}
+
+/// `chain` as it is to sound right now: an effect whose key works while
+/// held is on (or off) only while that key is down.
+pub fn held_effects(chain: &ChainSpec, keys: &Hotkeys) -> ChainSpec {
+    let mut chain = chain.clone();
+    for slot in &mut chain.slots {
+        if slot.key_id == 0 || slot.key.is_none() {
+            continue;
+        }
+        match slot.key_mode {
+            linemix_engine::SlotKeyMode::Toggle => {}
+            linemix_engine::SlotKeyMode::HoldOn => slot.enabled = keys.holding(slot.key_id),
+            linemix_engine::SlotKeyMode::HoldOff => slot.enabled = !keys.holding(slot.key_id),
+        }
+    }
+    chain
+}
+
+pub fn graph_spec(config: &Config, keys: &Hotkeys, listen: Option<ListenTarget>) -> GraphSpec {
+    GraphSpec {
+        sources: config
+            .sources
+            .iter()
+            .map(|s| SourceSpec {
+                id: s.id,
+                kind: s.kind.clone(),
+                gain: s.gain,
+                muted: keys.muted(s.id, s.muted, &s.hotkey),
+                channels: s.channels,
+                pair: s.pair,
+                fx: held_effects(&s.fx, keys),
+                // The blocks this source feeds.
+                branches: config
+                    .blocks
+                    .iter()
+                    .filter(|b| b.source == Some(s.id))
+                    .map(|b| BranchSpec { id: b.id, fx: held_effects(&b.chain_for_engine(keys.block_bypassed(config, b)), keys) })
+                    .collect(),
+            })
+            // A block with a soundboard and nothing plugged into it runs on
+            // silence of its own, for its sounds to be heard.
+            .chain(config.blocks.iter().filter(|b| runs_on_silence(b)).map(|b| SourceSpec {
+                id: SILENCE + b.id,
+                kind: SourceKind::Silence,
+                gain: 1.0,
+                muted: false,
+                channels: Default::default(),
+                pair: 0,
+                fx: ChainSpec::default(),
+                branches: vec![BranchSpec { id: b.id, fx: held_effects(&b.chain_for_engine(keys.block_bypassed(config, b)), keys) }],
+            }))
+            .collect(),
+        sinks: config
+            .sinks
+            .iter()
+            .map(|s| SinkSpec {
+                id: s.id,
+                kind: s.kind.clone(),
+                gain: s.gain,
+                muted: keys.muted(s.id, s.muted, &s.hotkey),
+                fx: held_effects(&s.fx, keys),
+            })
+            .collect(),
+        links: config
+            .links
+            .iter()
+            .filter_map(|l| {
+                // A cable that starts at a block carries that block's branch
+                // of the block's source; a block with nothing connected to
+                // it carries nothing.
+                let (source, branch) = match config.blocks.iter().find(|b| b.id == l.source) {
+                    Some(block) if runs_on_silence(block) => (SILENCE + block.id, Some(block.id)),
+                    Some(block) => (block.source?, Some(block.id)),
+                    None => (l.source, None),
+                };
+                Some(LinkSpec {
+                    id: l.id,
+                    source,
+                    sink: l.sink,
+                    gain: l.gain,
+                    muted: keys.muted(l.id, l.muted, &l.hotkey) || config.block_silenced(l.source),
+                    fx: held_effects(&l.fx, keys),
+                    branch,
+                })
+            })
+            .collect(),
+        latency_ms: config.settings.latency_ms,
+        listen: listen.map(|target| ListenSpec {
+            target,
+            endpoint: config.settings.listen_device.clone(),
+            gain: config.settings.listen_gain,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use linemix_engine::fx::GateSpec;
+    use linemix_engine::{Effect, Slot};
+
+    fn device(id: &str, flow: linemix_engine::Flow, adapter: &str, default: bool) -> linemix_engine::DeviceInfo {
+        linemix_engine::DeviceInfo {
+            id: id.into(),
+            flow,
+            name: id.into(),
+            description: id.into(),
+            adapter: adapter.into(),
+            form: linemix_engine::FormFactor::Speakers,
+            is_default: default,
+        }
+    }
+
+    #[test]
+    fn a_microphone_falls_back_to_the_one_chosen_while_it_is_away() {
+        use linemix_engine::Flow;
+        let text = r#"{
+            "sources": [{"id": 1, "kind": {"type": "device", "endpoint": "usb-mic"}, "name": "Mic", "fallback": true, "fallback_to": "backup-mic"},
+                        {"id": 2, "kind": {"type": "device", "endpoint": "other-mic"}, "name": "Other"}],
+            "sinks": [{"id": 3, "kind": {"type": "device", "endpoint": "headset"}, "name": "Headset", "fallback": true}],
+            "links": [{"id": 4, "source": 1, "sink": 3}, {"id": 5, "source": 2, "sink": 3}]
+        }"#;
+        let config: Config = serde_json::from_str(text).unwrap();
+        // Neither the microphone nor the headset is here; the backup is.
+        let devices = [
+            device("built-in-mic", Flow::Capture, "Realtek", true),
+            device("backup-mic", Flow::Capture, "USB", false),
+            device("speakers", Flow::Render, "Realtek", true),
+        ];
+        let mut graph = graph_spec(&config, &Hotkeys::default(), None);
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&devices, &[]));
+        assert_eq!(used.get(&1).map(String::as_str), Some("backup-mic"));
+        // Outputs do not fall back; one that does not fall back stays where it is, waiting.
+        assert!(!used.contains_key(&3) && !used.contains_key(&2));
+        let kind = |graph: &GraphSpec, id| graph.sources.iter().find(|s| s.id == id).map(|s| s.kind.clone());
+        assert_eq!(kind(&graph, 2), Some(SourceKind::Device { endpoint: "other-mic".into() }));
+        // The backup away too: Windows' default microphone.
+        let without_backup = [device("built-in-mic", Flow::Capture, "Realtek", true)];
+        let mut graph = graph_spec(&config, &Hotkeys::default(), None);
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&without_backup, &[]));
+        assert_eq!(used.get(&1).map(String::as_str), Some("built-in-mic"));
+        // Back again: its own device.
+        let back = [device("usb-mic", Flow::Capture, "USB", false), device("backup-mic", Flow::Capture, "USB", false)];
+        let mut graph = graph_spec(&config, &Hotkeys::default(), None);
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&back, &[]));
+        assert!(!used.contains_key(&1));
+        // A LineMix cable as Windows' default is never a fallback.
+        let cable_default = [device("cable-mic", Flow::Capture, "Stream", true)];
+        let mut graph = graph_spec(&config, &Hotkeys::default(), None);
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&cable_default, &["Stream"]));
+        assert!(!used.contains_key(&1));
+    }
+
+    /// A microphone, an output, three blocks on the microphone all into the
+    /// output: 10 and 11 in a switch (10 heard), 12 on its own.
+    fn voices() -> Config {
+        let text = r#"{
+            "sources": [{"id": 1, "kind": {"type": "device", "endpoint": "mic"}, "name": "Mic"}],
+            "sinks": [{"id": 2, "kind": {"type": "device", "endpoint": "cable"}, "name": "Cable"}],
+            "blocks": [{"id": 10, "name": "Normal", "source": 1}, {"id": 11, "name": "Clown", "source": 1},
+                       {"id": 12, "name": "Alone", "source": 1}],
+            "links": [{"id": 20, "source": 10, "sink": 2}, {"id": 21, "source": 11, "sink": 2},
+                      {"id": 22, "source": 12, "sink": 2}, {"id": 23, "source": 1, "sink": 2}]
+        }"#;
+        let mut config: Config = serde_json::from_str(text).unwrap();
+        config.repair();
+        let gate = Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec::default()), key_id: 0, key: None, key_mode: Default::default() };
+        for block in &mut config.blocks {
+            block.fx = ChainSpec { slots: vec![gate.clone()] };
+        }
+        let group = config.new_switch(10, "Voices".into());
+        config.join_switch(11, group);
+        config
+    }
+
+    /// A soundboard with one sound on F13, in slot 5.
+    fn pad_chain(id: u64, key: Option<linemix_engine::fx::PadKey>) -> ChainSpec {
+        use linemix_engine::fx::{Pad, SoundboardSpec};
+        let pad = Pad { id, name: "Дудка".into(), path: r"C:\x.mp3".into(), key, ..Pad::default() };
+        ChainSpec { slots: vec![Slot { id: 5, enabled: true, effect: Effect::Soundboard(SoundboardSpec { pads: vec![pad], ..SoundboardSpec::default() }), key_id: 0, key: None, key_mode: Default::default() }] }
+    }
+
+    fn f13() -> linemix_engine::fx::PadKey {
+        linemix_engine::fx::PadKey { key: 0x7C, ..Default::default() }
+    }
+
+    #[test]
+    fn a_block_with_a_soundboard_and_nothing_plugged_in_runs_on_silence() {
+        let mut config = voices();
+        let block = config.blocks[2].id;
+        config.blocks[2].source = None;
+        config.blocks[2].fx = pad_chain(100, None);
+        config.repair();
+        let graph = graph_spec(&config, &Hotkeys::default(), None);
+        let silent = graph.sources.iter().find(|s| s.id == SILENCE + block).expect("a source of silence");
+        assert_eq!(silent.kind, SourceKind::Silence);
+        assert_eq!(silent.branches[0].id, block);
+        let link = graph.links.iter().find(|l| l.id == 22).unwrap();
+        assert_eq!((link.source, link.branch), (SILENCE + block, Some(block)));
+        // Plugged into the microphone, it runs on the microphone instead.
+        config.blocks[2].source = Some(1);
+        let graph = graph_spec(&config, &Hotkeys::default(), None);
+        assert!(graph.sources.iter().all(|s| s.id < SILENCE));
+        // And a block without a soundboard and nothing plugged in carries nothing.
+        config.blocks[2].source = None;
+        config.blocks[2].fx = ChainSpec::default();
+        let graph = graph_spec(&config, &Hotkeys::default(), None);
+        assert!(graph.links.iter().all(|l| l.id != 22));
+    }
+
+    #[test]
+    fn the_keys_of_sounds_are_keys_like_any_other() {
+        let mut config = voices();
+        config.blocks[0].fx = pad_chain(100, Some(f13()));
+        let combo = crate::config::pad_hotkey(f13()).combo;
+        // Seen, named and recorded like every key.
+        assert!(config.is_pad(100));
+        assert!(config.bindings().any(|(id, h)| id == 100 && h.combo == combo));
+        let f14 = Combo { key: 0x7D, ..Combo::default() };
+        assert!(config.record(100, f14));
+        assert_eq!(config.live_pads().next().unwrap().2.key.map(|k| k.key), Some(0x7D));
+        // Kept to LineMix together with whatever else is on the key.
+        config.blocks[2].hotkey = Some(Hotkey { combo: f14, mode: crate::config::HotkeyMode::Toggle, block: false, cue: false });
+        config.set_intercept(f14, true);
+        assert!(config.live_pads().next().unwrap().2.key.is_some_and(|k| k.block));
+        assert!(config.intercepts(f14));
+        // A press does not count as a toggle of anything: only the block's key works the block.
+        let mut keys = Hotkeys::default();
+        let before = config.blocks[2].enabled;
+        assert_eq!(keys.press(&mut config, f14), Some(true));
+        assert_ne!(config.blocks[2].enabled, before);
+        config.blocks[2].hotkey = None;
+        assert_eq!(keys.press(&mut config, f14), None);
+        // A soundboard switched off has no keys working.
+        if let Some(slot) = config.blocks[0].fx.slots.first_mut() {
+            slot.enabled = false;
+        }
+        assert!(!config.is_pad(100));
+    }
+
+    fn link_muted(graph: &GraphSpec, id: Id) -> bool {
+        graph.links.iter().find(|l| l.id == id).unwrap().muted
+    }
+
+    fn effects_on(graph: &GraphSpec, block: Id) -> bool {
+        let branch = graph.sources[0].branches.iter().find(|b| b.id == block).unwrap();
+        branch.fx.slots.iter().all(|slot| slot.enabled)
+    }
+
+    #[test]
+    fn only_the_selected_member_of_a_switch_is_heard() {
+        let mut config = voices();
+        let keys = Hotkeys::default();
+        let graph = graph_spec(&config, &keys, None);
+        // The selected one: as any block, effects on, cable open.
+        assert!(!link_muted(&graph, 20) && effects_on(&graph, 10));
+        // The other: its cable muted (so the engine leaves its effects idle),
+        // its settings untouched.
+        assert!(link_muted(&graph, 21) && effects_on(&graph, 11));
+        // Outside the switch, nothing changes: the lone block and the direct cable.
+        assert!(!link_muted(&graph, 22) && !link_muted(&graph, 23));
+        // Every block still has its branch, so switching is just a gain.
+        assert_eq!(graph.sources[0].branches.len(), 3);
+
+        // Switching over.
+        config.select(11);
+        let graph = graph_spec(&config, &keys, None);
+        assert!(link_muted(&graph, 20) && !link_muted(&graph, 21));
+    }
+
+    #[test]
+    fn the_selected_member_can_still_be_bypassed() {
+        let mut config = voices();
+        let keys = Hotkeys::default();
+        config.blocks[0].enabled = false;
+        let graph = graph_spec(&config, &keys, None);
+        // Bypassed: clean sound, not silence.
+        assert!(!link_muted(&graph, 20) && !effects_on(&graph, 10));
+        // A bypassed member that is not selected is still silent.
+        config.select(11);
+        let graph = graph_spec(&config, &keys, None);
+        assert!(link_muted(&graph, 20));
+        // A muted cable from the selected member stays muted.
+        config.links[1].muted = true;
+        let graph = graph_spec(&config, &keys, None);
+        assert!(link_muted(&graph, 21));
+    }
+
+    // ---- Profiles -----------------------------------------------------
+
+    /// A profile on its own: a game's sound and the microphone into
+    /// headphones, through a block with a gate.
+    fn games() -> Config {
+        let text = r#"{
+            "sources": [{"id": 1, "kind": {"type": "device", "endpoint": "mic"}, "name": "Mic", "gain": 0.5},
+                        {"id": 50, "kind": {"type": "app", "exe_path": "C:\\game.exe"}, "name": "Game"}],
+            "sinks": [{"id": 51, "kind": {"type": "device", "endpoint": "phones"}, "name": "Phones"}],
+            "blocks": [{"id": 52, "name": "Clean", "source": 1}],
+            "links": [{"id": 53, "source": 50, "sink": 51}, {"id": 54, "source": 52, "sink": 51, "muted": true}]
+        }"#;
+        let mut config: Config = serde_json::from_str(text).unwrap();
+        config.repair();
+        config.blocks[0].fx = ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec::default()), key_id: 0, key: None, key_mode: Default::default() }] };
+        config
+    }
+
+    /// `voices` as the first profile and `games` as a second one, the first live.
+    fn two_profiles() -> (Config, Id, Id) {
+        let mut config = voices();
+        let first = config.active_profile;
+        config.next_id = 100;
+        let second = config.new_profile("Игры".into());
+        config.switch_profile(second);
+        let alone = games();
+        (config.sources, config.sinks, config.blocks, config.links) = (alone.sources, alone.sinks, alone.blocks, alone.links);
+        config.switch_profile(first);
+        (config, first, second)
+    }
+
+    #[test]
+    fn after_switching_the_engine_is_given_exactly_the_other_profiles_graph() {
+        let (mut config, first, second) = two_profiles();
+        let mut keys = Hotkeys::default();
+        let before = graph_spec(&config, &keys, None);
+        assert!(switch_profile(&mut config, &mut keys, second));
+        assert_eq!(graph_spec(&config, &keys, None), graph_spec(&games(), &Hotkeys::default(), None));
+        assert!(switch_profile(&mut config, &mut keys, first));
+        assert_eq!(graph_spec(&config, &keys, None), before);
+        assert!(!switch_profile(&mut config, &mut keys, first), "already live");
+    }
+
+    #[test]
+    fn a_device_in_both_profiles_keeps_its_id_and_kind_so_its_stream_stays_open() {
+        let (mut config, _, second) = two_profiles();
+        let mut keys = Hotkeys::default();
+        let streams = |graph: &GraphSpec| -> Vec<(Id, SourceKind)> { graph.sources.iter().map(|s| (s.id, s.kind.clone())).collect() };
+        let before = streams(&graph_spec(&config, &keys, None));
+        switch_profile(&mut config, &mut keys, second);
+        let after = streams(&graph_spec(&config, &keys, None));
+        // The engine keys a capture by the source's id and what it captures:
+        // the microphone is the same entry before and after, so it stays
+        // open; the game is new, and what only the first had is gone.
+        let mic = (1, SourceKind::Device { endpoint: "mic".into() });
+        assert!(before.contains(&mic) && after.contains(&mic));
+        assert_eq!(before.len(), 1);
+        assert_eq!(after.len(), 2);
+        // A copy keeps every device's id, and a device added to a profile
+        // that lacks it takes the id it has elsewhere.
+        let copy = config.copy_profile(second, "Копия".into()).unwrap();
+        switch_profile(&mut config, &mut keys, copy);
+        assert_eq!(streams(&graph_spec(&config, &keys, None)), after);
+        let fresh = config.new_profile("Пустой".into());
+        switch_profile(&mut config, &mut keys, fresh);
+        assert_eq!(config.source_id_elsewhere(&mic.1), Some(1));
+        assert_eq!(config.sink_id_elsewhere(&SinkKind::Device { endpoint: "phones".into() }), Some(51));
+    }
+
+    #[test]
+    fn between_a_profile_and_its_copy_nothing_is_rebuilt_but_the_plugins() {
+        let mut config = voices();
+        let plugin = linemix_engine::PluginSpec { instance: 90, path: "x.vst3".into(), name: "X".into(), state: String::new(), blocked: false, at_48k: false };
+        config.blocks[0].fx.slots.push(Slot { id: 2, enabled: true, effect: Effect::Plugin(plugin), key_id: 0, key: None, key_mode: Default::default() });
+        config.next_id = 100;
+        let first = config.active_profile;
+        let copy = config.copy_profile(first, "Копия".into()).unwrap();
+        // The copy differs a little: one cable quieter, one voice selected.
+        let mut keys = Hotkeys::default();
+        switch_profile(&mut config, &mut keys, copy);
+        config.links[3].gain = 0.5;
+        config.select(11);
+        switch_profile(&mut config, &mut keys, first);
+
+        // What the engine keys its streams, feeds and branches by.
+        let shape = |graph: &GraphSpec| {
+            let sources: Vec<(Id, SourceKind, Vec<Id>)> =
+                graph.sources.iter().map(|s| (s.id, s.kind.clone(), s.branches.iter().map(|b| b.id).collect())).collect();
+            let sinks: Vec<(Id, SinkKind)> = graph.sinks.iter().map(|s| (s.id, s.kind.clone())).collect();
+            let links: Vec<(Id, Id, Id, Option<Id>)> = graph.links.iter().map(|l| (l.id, l.source, l.sink, l.branch)).collect();
+            (sources, sinks, links)
+        };
+        let before = graph_spec(&config, &keys, None);
+        switch_profile(&mut config, &mut keys, copy);
+        let after = graph_spec(&config, &keys, None);
+        assert_eq!(shape(&before), shape(&after), "a stream, feed or branch would be rebuilt");
+        // Only what differs differs: the gain, the voice heard, and the plugin
+        // instance, which is the copy's own.
+        assert_eq!(after.links[3].gain, 0.5);
+        assert!(link_muted(&after, 20) && !link_muted(&after, 21));
+        let instance = |graph: &GraphSpec| match &graph.sources[0].branches[0].fx.slots[1].effect {
+            Effect::Plugin(spec) => spec.instance,
+            _ => unreachable!(),
+        };
+        assert_eq!(instance(&before), 90);
+        assert_ne!(instance(&after), 90);
+    }
+
+    #[test]
+    fn held_keys_are_let_go_of_on_switching() {
+        use crate::config::{Hotkey, HotkeyMode};
+        use crate::keys::Combo;
+        let (mut config, first, second) = two_profiles();
+        // Push-to-talk on the microphone, and the second voice held on its key.
+        let hold = |vk| Some(Hotkey { combo: Combo::plain(vk), mode: HotkeyMode::HoldOn, block: false, cue: false });
+        config.sources[0].hotkey = hold(0x41);
+        config.blocks.iter_mut().find(|b| b.id == 11).unwrap().hotkey = hold(0x42);
+        let mut keys = Hotkeys::default();
+        keys.press(&mut config, Combo::plain(0x41));
+        keys.press(&mut config, Combo::plain(0x42));
+        let source = config.sources[0].clone();
+        assert!(!keys.muted(source.id, source.muted, &source.hotkey), "talking");
+        assert_eq!(config.switches[0].active, Some(11), "held on the second voice");
+
+        switch_profile(&mut config, &mut keys, second);
+        // Nothing is held any more, and the profile left keeps the voice it
+        // goes back to, not the one that was only held.
+        assert!(keys.muted(source.id, source.muted, &source.hotkey), "push-to-talk left open");
+        let kept = config.profiles.iter().find(|p| p.id == first).unwrap().setup.as_ref().unwrap();
+        assert_eq!(kept.switches[0].active, Some(10));
+        // Letting go of the keys now changes nothing in the profile that is live.
+        assert!(!keys.release(&mut config, 0x41));
+        assert!(!keys.release(&mut config, 0x42));
+        // Back: the microphone waits for its key again.
+        switch_profile(&mut config, &mut keys, first);
+        let graph = graph_spec(&config, &keys, None);
+        assert!(graph.sources[0].muted);
+        assert!(!link_muted(&graph, 20) && link_muted(&graph, 21));
+    }
+
+    #[test]
+    fn only_profile_keys_and_the_live_profiles_keys_work() {
+        use crate::config::{Hotkey, HotkeyMode};
+        use crate::keys::Combo;
+        let (mut config, first, second) = two_profiles();
+        let toggle = |vk| Some(Hotkey { combo: Combo::plain(vk), mode: HotkeyMode::Toggle, block: false, cue: false });
+        config.links[0].hotkey = toggle(0x75);
+        config.profiles.iter_mut().find(|p| p.id == second).unwrap().hotkey = toggle(0x7C);
+        let mut keys = Hotkeys::default();
+        // A profile's key is not worked as a mute or a switch.
+        assert_eq!(keys.press(&mut config, Combo::plain(0x7C)), None);
+        assert_eq!(config.profile_for_key(Combo::plain(0x7C)), Some(second));
+        switch_profile(&mut config, &mut keys, second);
+        // The first profile's cable key sleeps with it.
+        assert_eq!(keys.press(&mut config, Combo::plain(0x75)), None);
+        switch_profile(&mut config, &mut keys, first);
+        assert_eq!(keys.press(&mut config, Combo::plain(0x75)), Some(true));
+        assert!(config.links[0].muted);
+    }
+}

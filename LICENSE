@@ -1,0 +1,116 @@
+OXO LineMix License
+Version 1.0
+
+Copyright (c) 2026 OXOPOHA
+https://github.com/OXOPOHA-1/OXO-LineMix
+
+"The Software" means OXO LineMix: its source code, its compiled program and
+installer, and the files that come with them. "A derived work" means any
+program, library or other work that contains the Software or any part of its
+source code, changed or not, or that is translated or rewritten from it.
+
+1. Use. Anyone may run and use the Software for any purpose, including in
+   work that earns money, for example streaming, recording, broadcasting or
+   studio work.
+
+2. Study, change and share. Anyone may read, copy, change and share the
+   Software and make derived works (forks, new versions, other programs built
+   from its code), free of charge, under the conditions below.
+
+3. No selling. Nobody may sell the Software or a derived work, or make money
+   from offering it. This includes, but is not limited to:
+   a) selling copies, licences, keys or downloads of it;
+   b) charging for it by subscription, membership or in-app payments;
+   c) offering it, for a fee, as a hosted or online service;
+   d) including it in a product or service that is sold, where it is part of
+      what is paid for;
+   e) charging for access to its source code or to its builds.
+   Using the Software as in point 1 is not selling it. A derived work that is
+   given away free under this licence may accept voluntary donations, as long
+   as nothing is withheld from those who do not donate.
+
+4. Same licence. Whoever shares the Software or a derived work must share it
+   under this licence, with its full text, and must make the complete source
+   code of what they share available free of charge to everyone who receives
+   it.
+
+5. Credit. Every copy and every derived work must keep this licence and the
+   notice "OXO LineMix by OXOPOHA - https://github.com/OXOPOHA-1/OXO-LineMix",
+   and must name OXOPOHA as the author of the original wherever its own
+   authors or credits are listed.
+
+6. Other parts. Parts made by others that come with the Software (the
+   libraries listed in THIRD-PARTY.md and the usbip-win2 driver) stay under
+   their own licences; this licence does not change them.
+
+7. Ending. Anyone who breaks these conditions loses the rights this licence
+   gives them, for every version of the Software.
+
+8. No warranty. The Software is provided "as is", without warranty of any
+   kind. The author is not liable for any damage or loss that comes from its
+   use.
+
+9. Other uses. Anyone who wants to use the Software in a way this licence
+   does not allow may ask the author for permission.
+
+
+--------------------------------------------------------------------------------
+Перевод на русский язык (для удобства; при расхождении действует английский
+текст выше)
+--------------------------------------------------------------------------------
+
+Лицензия OXO LineMix
+Версия 1.0
+
+Copyright (c) 2026 OXOPOHA
+https://github.com/OXOPOHA-1/OXO-LineMix
+
+«Программа» — это OXO LineMix: её исходный код, собранная программа и
+установщик, а также файлы, которые идут вместе с ними. «Производная работа» —
+любая программа, библиотека или иная работа, которая содержит Программу или
+любую часть её исходного кода, изменённую или нет, либо переведена или
+переписана с неё.
+
+1. Использование. Кто угодно может запускать Программу и пользоваться ею для
+   любых целей, в том числе в работе, которая приносит деньги: например, на
+   стримах, в записи, в эфире или в студии.
+
+2. Изучение, изменение и распространение. Кто угодно может читать,
+   копировать, изменять и распространять Программу и создавать производные
+   работы (форки, новые версии, другие программы на её коде) бесплатно, на
+   условиях ниже.
+
+3. Запрет продажи. Никто не может продавать Программу или производную работу
+   или зарабатывать на её предоставлении. В том числе, но не только:
+   а) продавать её копии, лицензии, ключи или загрузки;
+   б) брать за неё плату по подписке, за членство или за покупки внутри неё;
+   в) предоставлять её за плату как размещённый или онлайн-сервис;
+   г) включать её в продаваемый продукт или услугу, если она входит в то, за
+      что платят;
+   д) брать плату за доступ к её исходному коду или к её сборкам.
+   Использование Программы по пункту 1 продажей не является. Производная
+   работа, которая раздаётся бесплатно под этой лицензией, может принимать
+   добровольные пожертвования, если тем, кто не жертвует, ничего не урезано.
+
+4. Та же лицензия. Тот, кто распространяет Программу или производную работу,
+   должен распространять её под этой лицензией, с её полным текстом, и
+   бесплатно открывать полный исходный код распространяемого всем, кто его
+   получает.
+
+5. Указание автора. Каждая копия и каждая производная работа должны сохранять
+   эту лицензию и надпись «OXO LineMix by OXOPOHA -
+   https://github.com/OXOPOHA-1/OXO-LineMix» и указывать OXOPOHA автором
+   оригинала везде, где перечислены её собственные авторы или титры.
+
+6. Чужие части. Части, сделанные другими и идущие вместе с Программой
+   (библиотеки из THIRD-PARTY.md и драйвер usbip-win2), остаются под своими
+   лицензиями; эта лицензия их не меняет.
+
+7. Прекращение. Тот, кто нарушает эти условия, теряет права, которые даёт эта
+   лицензия, на все версии Программы.
+
+8. Без гарантий. Программа предоставляется «как есть», без каких-либо
+   гарантий. Автор не отвечает за ущерб или потери от её использования.
+
+9. Иное использование. Тот, кто хочет использовать Программу так, как эта
+   лицензия не разрешает, может попросить разрешения у автора.

@@ -1,0 +1,18 @@
+OXO LineMix
+Copyright (c) 2026 OXOPOHA
+https://github.com/OXOPOHA-1/OXO-LineMix
+
+OXO LineMix is under the OXO LineMix License (see LICENSE). Anyone may use it
+for any purpose and may change and share its code; nobody may sell it or a
+work derived from it, and every copy must credit the author, OXOPOHA.
+
+Third-party parts
+-----------------
+
+The libraries built into the program are listed, with their licences, in THIRD-PARTY.md.
+
+Virtual cables run on the usbip-win2 driver (https://github.com/vadimgrn/usbip-win2),
+Copyright (c) 2021-2026 Vadym Hrynchyshyn, under the BSD 2-Clause License. The installer of
+OXO LineMix carries its official signed installer, unchanged, and runs it only if the user
+agrees; its licence is in packaging/usbip-win2-LICENSE.txt and is installed next to the
+program as usbip-win2-LICENSE.txt. The driver is a separate program, not part of LineMix.

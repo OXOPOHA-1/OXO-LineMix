@@ -1,0 +1,16 @@
+[package]
+name = "linemix-cable"
+description = "Virtual audio cables for OXO LineMix: USB Audio Class devices emulated in user mode and served over USB/IP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+log.workspace = true
+parking_lot.workspace = true
+windows.workspace = true
+windows-core = "0.101"
+
+[lints]
+workspace = true

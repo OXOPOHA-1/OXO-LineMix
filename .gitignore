@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.pdb
+.claude/
+# Third-party installers kept locally for testing; not part of the source.
+/redist/
+/preview/
+# Settings files exported while trying the program: personal, not part of the source.
+/*.linemix

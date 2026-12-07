@@ -1,0 +1,31 @@
+//! OXO LineMix audio engine.
+//!
+//! Routes audio between Windows endpoints and applications: any number of
+//! sources (microphones, applications, "what is playing on a device") can be
+//! connected to any number of sinks (speakers, headphones, virtual cables),
+//! each connection with its own gain and mute.
+
+pub mod dsp;
+pub mod cue;
+mod engine;
+mod keys;
+pub mod fx;
+pub mod model;
+pub mod pipe;
+pub mod plugin;
+pub mod tap;
+mod win;
+
+pub use engine::{Engine, EngineEvent, Levels};
+pub use fx::{ChainShared, ChainState};
+pub use plugin::{PluginEvent, PluginSpec, PluginStatus};
+pub use fx::{
+    Band, BandKind, ChainSpec, CompressorSpec, ConvolveSpec, DeclickSpec, DenoiseSpec, EchoSpec, Effect, EqSpec, GateSpec, LevellerSpec,
+    LimiterSpec, MultibandSpec, PitchSpec, ScriptSpec, SlotKeyMode, VoiceCharacter, VoiceSpec, Slot, SpectralSpec, SplitBand, StereoSpec, DelaySpec,
+};
+pub use model::*;
+pub use win::apps::{self, AppInfo};
+pub use win::devices::{DeviceInfo, Flow, FormFactor, list_devices};
+pub use cue::{CueSound, CueStyle, cue_sound, load_cue};
+pub use win::cue::CuePlayer;
+pub use win::measure::{Measured, Recorded, record_both, round_trip};

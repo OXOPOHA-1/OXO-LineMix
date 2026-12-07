@@ -1,0 +1,14 @@
+[package]
+name = "linemix-look"
+description = "The look of OXO LineMix: colours, fonts, the controls it draws, and its hand-drawn logo. Shared by the program and its installer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+egui = "0.38"
+
+[lints]
+workspace = true

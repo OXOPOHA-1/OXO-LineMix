@@ -1,0 +1,26 @@
+[package]
+name = "linemix-engine"
+description = "Audio routing engine for OXO LineMix: WASAPI capture/render, per-application loopback, drift-compensated mixing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+rtrb.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+realfft.workspace = true
+windows.workspace = true
+windows-core = "0.101"
+
+[features]
+# A recording of the sound at several points of its way, for the developer
+# (see src/tap.rs). Not in an ordinary build: there it costs nothing at all.
+tap = []
+
+[lints]
+workspace = true
