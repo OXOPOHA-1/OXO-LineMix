@@ -60,7 +60,7 @@ pub use denoise::{DenoiseSpec, PRINT_POINTS, PRINT_SECONDS, PRINT_STEP_HZ};
 pub use dynamics::{CompressorSpec, GateSpec, LimiterSpec, MAX_LOOKAHEAD_MS, MAX_PRECOMP_MS};
 pub use level::{EchoSpec, LevellerSpec, MAX_ECHO_MS, MAX_FEEDBACK, MAX_TAPS, Tap};
 pub use multiband::{MAX_SPLIT_BANDS, MIN_SPLIT_BANDS, MultibandSpec, SplitBand};
-pub use script::{MAX_SLIDERS, ScriptInfo, ScriptSpec, SliderInfo, script_info};
+pub use script::{MAX_SLIDERS, ScriptInfo, ScriptSpec, SliderInfo, script_info, script_problem};
 pub use soundboard::{
     MAX_PADS, MAX_SOUND_SECONDS, Pad, PadAction, PadKey, PadMode, PadPlaying, SoundboardSpec, SoundStatus, is_local_file, sound_status,
 };

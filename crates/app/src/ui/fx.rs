@@ -2834,6 +2834,12 @@ impl App {
                             ui.add(egui::Label::new(egui::RichText::new(text).font(theme::text(12.5)).color(theme::col().warning)).wrap());
                         }
                         Ok(info) => {
+                            // The file was saved again with a mistake: what
+                            // plays is the version before it, and why.
+                            if let Some(problem) = linemix_engine::fx::script_problem(&spec.path) {
+                                let text = format!("{} {}", strings.script_saved_broken, script_reason(&problem, strings));
+                                ui.add(egui::Label::new(egui::RichText::new(text).font(theme::text(12.5)).color(theme::col().warning)).wrap());
+                            }
                             // One value for each slider the file has.
                             if spec.values.len() != info.sliders.len() {
                                 let mut values: Vec<f32> = info.sliders.iter().map(|slider| slider.default).collect();

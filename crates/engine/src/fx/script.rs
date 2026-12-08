@@ -93,19 +93,49 @@ struct Compiled {
 /// A file once read: its code, or why it has none.
 type Known = Result<Arc<Compiled>, String>;
 
-static CACHE: LazyLock<Mutex<HashMap<String, Known>>> = LazyLock::new(Default::default);
+/// When a file was last written and how long it is: a file saved again
+/// shows a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
 
-fn compiled(path: &str) -> Known {
-    if let Some(known) = CACHE.lock().get(path) {
-        return known.clone();
-    }
+fn stamp(path: &str) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(Stamp { modified: metadata.modified().ok(), len: metadata.len() })
+}
+
+/// What is known of one file.
+struct Entry {
+    /// The file as it was read last.
+    stamp: Option<Stamp>,
+    /// The code that runs: the newest that compiled, or why none did.
+    known: Known,
+    /// Why the file as it is now cannot be run, while an older version of
+    /// it still does.
+    problem: Option<String>,
+}
+
+static CACHE: LazyLock<Mutex<HashMap<String, Entry>>> = LazyLock::new(Default::default);
+
+fn compile_file(path: &str) -> Known {
     let data = data_root(Path::new(path));
     let result = std::fs::read(path).map_err(|error| error.to_string()).and_then(|bytes| compile_with(&decode(&bytes), data.as_deref())).map(Arc::new);
     if let Err(reason) = &result {
         log::warn!("JS effect {path} cannot be run: {reason}");
     }
-    CACHE.lock().insert(path.to_owned(), result.clone());
     result
+}
+
+fn compiled(path: &str) -> Known {
+    if let Some(entry) = CACHE.lock().get(path) {
+        return entry.known.clone();
+    }
+    let stamped = stamp(path);
+    let known = compile_file(path);
+    CACHE.lock().insert(path.to_owned(), Entry { stamp: stamped, known: known.clone(), problem: None });
+    known
 }
 
 /// What the file at `path` calls itself and which sliders it has, or why it
@@ -113,6 +143,46 @@ fn compiled(path: &str) -> Known {
 pub fn script_info(path: &str) -> Result<Arc<ScriptInfo>, String> {
     compiled(path).map(|compiled| compiled.info.clone())
 }
+
+/// Why the file at `path`, saved again, cannot be run, while the version
+/// read before it goes on playing; `None` when there is nothing wrong.
+pub fn script_problem(path: &str) -> Option<String> {
+    CACHE.lock().get(path).and_then(|entry| entry.problem.clone())
+}
+
+/// Read again every file that was saved since it was last read. Gives the
+/// files whose new code compiled, to be put into the lines that run them.
+/// A file that no longer compiles keeps its older code running and says
+/// why in [`script_problem`].
+fn recheck() -> Vec<(String, Arc<Compiled>)> {
+    let paths: Vec<(String, Option<Stamp>)> = CACHE.lock().iter().map(|(path, entry)| (path.clone(), entry.stamp)).collect();
+    let mut renewed = Vec::new();
+    for (path, before) in paths {
+        let now = stamp(&path);
+        // A file that went away (being saved over, say) is left as it was.
+        if now.is_none() || now == before {
+            continue;
+        }
+        let result = compile_file(&path);
+        let mut cache = CACHE.lock();
+        let Some(entry) = cache.get_mut(&path) else { continue };
+        entry.stamp = now;
+        match result {
+            Ok(code) => {
+                log::info!("JS effect {path} was saved again and is running anew");
+                entry.known = Ok(code.clone());
+                entry.problem = None;
+                renewed.push((path, code));
+            }
+            Err(reason) if entry.known.is_ok() => entry.problem = Some(reason),
+            Err(reason) => entry.known = Err(reason),
+        }
+    }
+    renewed
+}
+
+/// How often the files of running effects are looked at for a new save.
+const RECHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// These files are older than the habit of UTF-8: a byte that is not valid
 /// UTF-8 is taken as the Latin-1 character of the same number.
@@ -429,6 +499,9 @@ impl Instance {
 
 type Mailbox = Arc<Mutex<Option<Box<Instance>>>>;
 
+/// A line that runs a file: the file, the line's rate, where its code goes.
+type Running = (String, u32, std::sync::Weak<Mutex<Option<Box<Instance>>>>);
+
 struct Request {
     path: String,
     rate: u32,
@@ -448,6 +521,8 @@ static LOADER: LazyLock<Loader> = LazyLock::new(|| {
     let (requests, wanted) = unbounded::<Request>();
     let (graveyard, buried) = bounded::<Box<Instance>>(16);
     let _ = std::thread::Builder::new().name("linemix-script".into()).spawn(move || {
+        // Every line that runs a file, to hand a new version of it to.
+        let mut running: Vec<Running> = Vec::new();
         loop {
             select! {
                 recv(wanted) -> request => {
@@ -455,11 +530,26 @@ static LOADER: LazyLock<Loader> = LazyLock::new(|| {
                     if let Ok(compiled) = compiled(&request.path) {
                         *request.mailbox.lock() = Some(Box::new(Instance::new(compiled, request.rate)));
                     }
+                    running.push((request.path, request.rate, Arc::downgrade(&request.mailbox)));
                 }
                 // Only to be dropped, here.
                 recv(buried) -> instance => {
                     if instance.is_err() {
                         return;
+                    }
+                }
+                default(RECHECK_EVERY) => {
+                    running.retain(|(_, _, mailbox)| mailbox.strong_count() > 0);
+                    if running.is_empty() {
+                        continue;
+                    }
+                    for (path, code) in recheck() {
+                        for (_, rate, mailbox) in running.iter().filter(|(of, _, _)| *of == path) {
+                            if let Some(mailbox) = mailbox.upgrade() {
+                                let old = mailbox.lock().replace(Box::new(Instance::new(code.clone(), *rate)));
+                                drop(old);
+                            }
+                        }
                     }
                 }
             }
@@ -485,6 +575,13 @@ pub(crate) struct ScriptUnit {
     mailbox: Mailbox,
     /// The code looped without end and was taken out of the line.
     stuck: bool,
+    /// The version that ran before a new save, fading out over
+    /// `fade_frames` while the new one fades in, so that the switch does
+    /// not click; and what came in, for it to run on.
+    previous: Option<Box<Instance>>,
+    fade_left: u32,
+    fade_frames: u32,
+    before: Vec<f32>,
 }
 
 impl ScriptUnit {
@@ -498,6 +595,12 @@ impl ScriptUnit {
             instance: None,
             mailbox: Mailbox::default(),
             stuck: false,
+            previous: None,
+            fade_left: 0,
+            fade_frames: ((sample_rate as f32 * crate::dsp::RAMP_SECONDS) as u32).max(1),
+            // Room for any block a device asks for, so that the audio
+            // thread never has to ask for memory.
+            before: Vec::with_capacity(sample_rate as usize * CHANNELS),
         }
     }
 
@@ -524,6 +627,9 @@ impl Drop for ScriptUnit {
         if let Some(instance) = self.instance.take() {
             bury(instance);
         }
+        if let Some(instance) = self.previous.take() {
+            bury(instance);
+        }
     }
 }
 
@@ -537,13 +643,61 @@ impl Processor for ScriptUnit {
     }
 
     fn run(&mut self, stereo: &mut [f32]) {
-        if self.instance.is_none()
-            && !self.stuck
-            && let Some(mut mailbox) = self.mailbox.try_lock()
+        // The code, at first, or anew after its file was saved again: the
+        // version that ran fades out as the new one comes in.
+        if let Some(mut mailbox) = self.mailbox.try_lock()
             && let Some(instance) = mailbox.take()
         {
-            self.instance = Some(instance);
+            if let Some(old) = self.instance.replace(instance) {
+                if let Some(older) = self.previous.replace(old) {
+                    bury(older);
+                }
+                self.fade_left = self.fade_frames;
+            }
+            self.stuck = false;
             self.moved = true;
+        }
+        let fading = self.previous.is_some() && self.before.capacity() >= stereo.len();
+        if fading {
+            self.before.clear();
+            self.before.extend_from_slice(stereo);
+        }
+        self.run_current(stereo);
+        if fading
+            && let Some(previous) = &mut self.previous
+        {
+            if !previous.state.stuck {
+                previous.run(&mut self.before);
+            }
+            for (frame, old) in stereo.chunks_exact_mut(CHANNELS).zip(self.before.chunks_exact(CHANNELS)) {
+                if self.fade_left == 0 {
+                    break;
+                }
+                let new = 1.0 - self.fade_left as f32 / self.fade_frames as f32;
+                frame[0] = old[0] + (frame[0] - old[0]) * new;
+                frame[1] = old[1] + (frame[1] - old[1]) * new;
+                self.fade_left -= 1;
+            }
+        }
+        if self.fade_left == 0
+            && let Some(previous) = self.previous.take()
+        {
+            bury(previous);
+        }
+    }
+
+    fn clear(&mut self) {}
+
+    fn latency(&self) -> usize {
+        self.instance.as_ref().map_or(0, |instance| instance.latency())
+    }
+}
+
+impl ScriptUnit {
+    /// Run the code that is in the line now over `stereo`.
+    fn run_current(&mut self, stereo: &mut [f32]) {
+        if self.stuck {
+            return;
         }
         let Some(instance) = &mut self.instance else { return };
         // Its start-up code may have run away already, before any sound came.
@@ -564,12 +718,6 @@ impl Processor for ScriptUnit {
                 bury(instance);
             }
         }
-    }
-
-    fn clear(&mut self) {}
-
-    fn latency(&self) -> usize {
-        self.instance.as_ref().map_or(0, |instance| instance.latency())
     }
 }
 
@@ -1065,4 +1213,55 @@ spl0 = spl0;
         assert!((kept + 20.0).abs() < 0.1);
         assert!(cut < -70.0);
     }
+
+    #[test]
+    fn an_effect_saved_again_plays_its_new_code_and_a_broken_save_changes_nothing() {
+        let path = std::env::temp_dir().join(format!("linemix-live-{}.jsfx", std::process::id()));
+        let write = |gain: &str| std::fs::write(&path, format!("desc: Live\n@sample\nspl0 *= {gain};\nspl1 *= {gain};\n")).unwrap();
+        write("0.5");
+        let spec = ScriptSpec { path: path.display().to_string(), values: Vec::new() };
+        let mut unit = ScriptUnit::new(48000);
+        unit.apply(&Effect::Script(spec.clone()));
+        // Run blocks of a steady 1.0 until the output settles at `wanted`,
+        // for up to five seconds; give every sample that came out on the way.
+        let mut heard = Vec::new();
+        let settle = |unit: &mut ScriptUnit, wanted: f32, heard: &mut Vec<f32>| -> bool {
+            for _ in 0..500 {
+                let mut block = vec![1.0f32; 480 * CHANNELS];
+                unit.run(&mut block);
+                heard.extend_from_slice(&block);
+                if block.iter().all(|v| (v - wanted).abs() < 1e-6) {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(settle(&mut unit, 0.5, &mut heard), "the first version never ran");
+        heard.clear();
+        write("0.25");
+        assert!(settle(&mut unit, 0.25, &mut heard), "the file saved again was not taken up");
+        // From one version to the other without a jump.
+        let steepest = heard.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(steepest < 0.01, "the switch jumped by {steepest}");
+        assert!(script_problem(&spec.path).is_none());
+        // A save that does not compile: the last good version plays on, and
+        // the window can say why.
+        std::fs::write(&path, "desc: Live\n@sample\nspl0 *= (;\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while script_problem(&spec.path).is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(script_problem(&spec.path).is_some(), "the broken save was not noticed");
+        let mut block = vec![1.0f32; 480 * CHANNELS];
+        unit.run(&mut block);
+        assert!(block.iter().all(|v| (v - 0.25).abs() < 1e-6), "the broken save stopped the effect");
+        assert!(script_info(&spec.path).is_ok());
+        // Put right, it runs again.
+        write("0.125");
+        assert!(settle(&mut unit, 0.125, &mut heard), "the corrected file was not taken up");
+        assert!(script_problem(&spec.path).is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
 }
