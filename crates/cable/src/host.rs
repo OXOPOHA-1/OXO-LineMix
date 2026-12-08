@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use parking_lot::Mutex;
 
-use crate::session::{InsertFactory, Session};
+use crate::session::{InsertFactory, RecordingWatch, Session};
 use crate::uac1::{self, CableSpec};
 use crate::uac2;
 use crate::usbip::{self, DeviceSummary};
@@ -32,6 +32,8 @@ struct Slot {
     session: Option<Arc<Session>>,
     /// Makes the processing the cable applies to what passes through it.
     insert: Option<InsertFactory>,
+    /// Told when a program starts or stops recording from the cable.
+    watch: Option<RecordingWatch>,
 }
 
 struct Shared {
@@ -117,7 +119,7 @@ impl CableHost {
                 slot.spec = spec;
             }
             None => {
-                cables.insert(id, Slot { spec, session: None, insert: None });
+                cables.insert(id, Slot { spec, session: None, insert: None, watch: None });
             }
         }
         busid(id)
@@ -129,6 +131,24 @@ impl CableHost {
     pub fn set_insert(&self, id: u32, insert: Option<InsertFactory>) {
         if let Some(slot) = self.shared.cables.lock().get_mut(&id) {
             slot.insert = insert;
+        }
+    }
+
+    /// Have `watch` told whenever a program starts or stops recording from
+    /// the cable; it is told the state right away too. Takes effect for the
+    /// connection that is open and every one after it.
+    pub fn set_watch(&self, id: u32, watch: Option<RecordingWatch>) {
+        let session = {
+            let mut cables = self.shared.cables.lock();
+            let Some(slot) = cables.get_mut(&id) else { return };
+            slot.watch = watch.clone();
+            slot.session.clone()
+        };
+        match (session, watch) {
+            // Told by the session, in turn with what it tells as it happens.
+            (Some(session), watch) => session.set_watch(watch),
+            (None, Some(watch)) => watch(false),
+            (None, None) => {}
         }
     }
 
@@ -201,13 +221,13 @@ fn serve(shared: &Shared, mut stream: TcpStream) {
                 cables.values_mut().find(|slot| busid(slot.spec.id) == wanted && slot.session.is_none()).and_then(
                     |slot| {
                         let insert = slot.insert.as_ref().map(|make| make(slot.spec.quality.rate()));
-                        let session = Session::new(slot.spec.clone(), &stream, insert).ok()?;
+                        let session = Session::new(slot.spec.clone(), &stream, insert, slot.watch.clone()).ok()?;
                         slot.session = Some(session.clone());
-                        Some((session, slot.spec.clone()))
+                        Some((session, slot.spec.clone(), slot.watch.clone()))
                     },
                 )
             };
-            let Some((session, spec)) = claimed else {
+            let Some((session, spec, watch)) = claimed else {
                 let _ = stream.write_all(&usbip::import_reply(None));
                 return;
             };
@@ -215,6 +235,13 @@ fn serve(shared: &Shared, mut stream: TcpStream) {
                 log::info!("cable {} attached", spec.id);
                 session.run(stream);
                 log::info!("cable {} detached", spec.id);
+            }
+            // Unplugged: nothing records from it any more.
+            if session.is_recorded() {
+                session.set_watch(None);
+                if let Some(watch) = watch {
+                    watch(false);
+                }
             }
             // Release the claim, unless the cable was redefined meanwhile.
             let mut cables = shared.cables.lock();

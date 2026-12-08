@@ -135,6 +135,8 @@ pub(super) struct Stream {
     pub(super) capture: IAudioCaptureClient,
     pub(super) format: StreamFormat,
     pub(super) event: Event,
+    /// Nothing has been read from it yet.
+    pub(super) fresh: std::cell::Cell<bool>,
 }
 
 /// Returns true if the loop ended because the owner asked it to.
@@ -173,13 +175,32 @@ fn run(
     // have been given sound (the device's or silence made here).
     let mut last_real = Instant::now();
     let mut covered = last_real;
+    // Sleeping: every output this stream feeds sleeps (see `pipe::Demand`),
+    // so the stream is closed, and Windows stops recording the device (and
+    // running its processing) until one wakes.
+    let Ok(wake) = Event::new().map(Arc::new) else {
+        unsafe {
+            let _ = stream.client.Stop();
+        }
+        return false;
+    };
+    feeds.wake_with({
+        let wake = wake.clone();
+        Arc::new(move || wake.set())
+    });
+    let mut stream = Some(stream);
+    // When it last woke, until its first sound came.
+    let mut woke_at: Option<Instant> = None;
 
     let stopped_by_owner = loop {
         // A source whose effects make sound of their own (a soundboard) has
         // to keep moving while nothing arrives.
         chain.state.update(&shared.chain);
         let generating = chain.state.has_generator() || feeds.has_generator();
-        let woke = wait_audio_or_stop(&stream.event, stop, if generating { GENERATOR_TICK_MS } else { 100 });
+        let woke = match &stream {
+            Some(stream) => wait_audio_or_stop(&stream.event, stop, if generating { GENERATOR_TICK_MS } else { 100 }),
+            None => wait_audio_or_stop(&wake, stop, 100),
+        };
         if let Wake::Stop = woke {
             break true;
         }
@@ -191,9 +212,55 @@ fn run(
         }
         feeds.drop_abandoned();
 
+        // An effect on another line that follows this source's level keeps
+        // it awake.
+        let sleepy = feeds.may_rest() && !key.is_followed() && !shared.stay_awake.load(Ordering::Acquire);
+        if sleepy && let Some(open) = stream.take() {
+            unsafe {
+                let _ = open.client.Stop();
+            }
+            drop(open);
+            key.publish(0.0);
+            log::info!("capture {target:?} sleeps: nothing it feeds is recorded");
+            continue;
+        }
+        let stream = match &mut stream {
+            Some(stream) => &*stream,
+            None if sleepy => continue,
+            None => {
+                let began = Instant::now();
+                let woken = match unsafe { open(target) } {
+                    Ok(woken) if woken.format.rate == rate => woken,
+                    // Set to another rate meanwhile: everything it feeds
+                    // has to be built anew.
+                    Ok(_) => break false,
+                    Err(error) => {
+                        log::info!("capture {target:?} could not wake: {error:?}");
+                        break false;
+                    }
+                };
+                let opening = began.elapsed();
+                if let Err(error) = unsafe { woken.client.Start() } {
+                    log::info!("capture {target:?} could not wake: {}", error.message());
+                    break false;
+                }
+                shared.device_channels.store(woken.format.channels.min(u8::MAX as usize) as u8, std::sync::atomic::Ordering::Relaxed);
+                last_real = Instant::now();
+                covered = last_real;
+                log::info!(
+                    "capture {target:?} woke in {} ms (opening {} ms)",
+                    began.elapsed().as_millis(),
+                    opening.as_millis()
+                );
+                woke_at = Some(began);
+                let _ = stream.insert(woken);
+                continue;
+            }
+        };
+
         // Even on a timeout: the device's packets come every 10 ms, as the
         // ticks do, and a packet can arrive just as the wait gives up.
-        match unsafe { drain(&stream, shared, key, &mut feeds, &mut block, &mut chain) } {
+        match unsafe { drain(stream, shared, key, &mut feeds, &mut block, &mut chain) } {
             Err(error) => {
                 log::info!("capture {target:?} ended: {}", error.message());
                 break false;
@@ -201,6 +268,9 @@ fn run(
             Ok(true) => {
                 last_real = Instant::now();
                 covered = last_real;
+                if let Some(began) = woke_at.take() {
+                    log::info!("capture {target:?}: first sound {} ms after waking", began.elapsed().as_millis());
+                }
                 continue;
             }
             Ok(false) => {}
@@ -248,8 +318,10 @@ fn run(
         feeds.push(&block);
     };
 
-    unsafe {
-        let _ = stream.client.Stop();
+    if let Some(stream) = stream {
+        unsafe {
+            let _ = stream.client.Stop();
+        }
     }
     stopped_by_owner
 }
@@ -357,8 +429,11 @@ unsafe fn drain(
             let mut frames = 0u32;
             let mut flags = 0u32;
             stream.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-            // Windows lost some of what was recorded before this packet.
-            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 {
+            // Windows lost some of what was recorded before this packet
+            // (the first packet of a stream says so too: nothing came
+            // before it).
+            let first = stream.fresh.replace(false);
+            if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && !first {
                 shared.health.glitch("Windows lost recorded sound: the capture was not read in time");
             }
             shared.health.flowing();
@@ -407,7 +482,7 @@ pub(super) unsafe fn open(target: &CaptureTarget) -> Result<Stream, OpenError> {
         client.SetEventHandle(event.handle()).map_err(|e| OpenError::from_win("event handle", &e))?;
         let capture: IAudioCaptureClient =
             client.GetService().map_err(|e| OpenError::from_win("capture service", &e))?;
-        Ok(Stream { client, capture, format, event })
+        Ok(Stream { client, capture, format, event, fresh: std::cell::Cell::new(true) })
     }
 }
 

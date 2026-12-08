@@ -843,6 +843,78 @@ pub fn segmented(ui: &mut Ui, labels: &[&str], selected: usize) -> Option<usize>
     chosen
 }
 
+/// A choice of one from a list, shown as a field with the choice in it that
+/// opens the list when clicked. `shown` is what the field says (the choice,
+/// or what stands in for none); `selected` marks one of `options` in the
+/// list, and `notes`, if given, say a word about each in the list. Returns
+/// the index picked, if one was.
+pub fn select(ui: &mut Ui, id: egui::Id, width: f32, shown: &str, options: &[&str], notes: &[&str], selected: Option<usize>) -> Option<usize> {
+    let c = theme::col();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
+    let fill = if response.hovered() || open { c.raised_hover } else { c.raised };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    if open {
+        ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, c.control), egui::StrokeKind::Inside);
+    }
+    let text = elided(ui, shown, theme::text(12.5), c.text, rect.width() - 40.0);
+    ui.painter().galley(Pos2::new(rect.left() + 12.0, rect.center().y - text.size().y / 2.0), text, c.text);
+    // A chevron, pointing up while the list is open.
+    let tip = Pos2::new(rect.right() - 16.0, rect.center().y);
+    let (rise, wing) = (if open { -2.5 } else { 2.5 }, 4.0);
+    let stroke = Stroke::new(1.5, c.text_dim);
+    ui.painter().line_segment([Pos2::new(tip.x - wing, tip.y - rise), Pos2::new(tip.x, tip.y + rise)], stroke);
+    ui.painter().line_segment([Pos2::new(tip.x, tip.y + rise), Pos2::new(tip.x + wing, tip.y - rise)], stroke);
+
+    let mut picked = None;
+    // A list with a word about each choice is given room for it.
+    let list_width = if notes.is_empty() { width } else { width.max(300.0) };
+    egui::Popup::menu(&response)
+        .width(list_width)
+        .gap(4.0)
+        .align(egui::RectAlign::BOTTOM_START)
+        .frame(
+            egui::Frame::new()
+                .fill(c.card)
+                .stroke(Stroke::new(1.0, c.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(4))
+                .shadow(egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(110) }),
+        )
+        .show(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
+                for (index, option) in options.iter().enumerate() {
+                    let (row, row_response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+                    let row_response = row_response.on_hover_cursor(CursorIcon::PointingHand);
+                    let chosen = selected == Some(index);
+                    if row_response.hovered() {
+                        ui.painter().rect_filled(row, CornerRadius::same(7), c.raised_hover);
+                    }
+                    let ink = if chosen || row_response.hovered() { c.text } else { c.text_dim };
+                    let label = elided(ui, option, theme::text(12.5), ink, row.width() - 40.0);
+                    let after = row.left() + 10.0 + label.size().x;
+                    ui.painter().galley(Pos2::new(row.left() + 10.0, row.center().y - label.size().y / 2.0), label, ink);
+                    if let Some(note) = notes.get(index).filter(|note| !note.is_empty()) {
+                        let room = row.right() - 28.0 - after - 10.0;
+                        if room > 30.0 {
+                            let note = elided(ui, note, theme::text(11.5), c.text_faint, room);
+                            ui.painter().galley(Pos2::new(after + 10.0, row.center().y - note.size().y / 2.0), note, c.text_faint);
+                        }
+                    }
+                    if chosen {
+                        ui.painter().circle_filled(Pos2::new(row.right() - 14.0, row.center().y), 3.5, c.control);
+                    }
+                    if row_response.clicked() {
+                        picked = Some(index);
+                    }
+                }
+            });
+        });
+    picked
+}
+
 /// A key cap showing a hotkey.
 pub fn key_cap(ui: &Ui, center_left: Pos2, label: &str, color: Color32) -> Rect {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), theme::strong(11.5), color);

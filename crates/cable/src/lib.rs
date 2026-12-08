@@ -24,5 +24,5 @@ pub mod uac2;
 pub mod usbip;
 
 pub use host::{CableHost, CableInfo};
-pub use session::{Insert, InsertFactory};
+pub use session::{Insert, InsertFactory, RecordingWatch};
 pub use uac1::{CableSpec, Quality};

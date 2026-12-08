@@ -67,6 +67,10 @@ struct Registry {
     /// Volume of the listening output.
     listen: Arc<SinkShared>,
     structure: Option<Structure>,
+    /// The cables a program records from now, by cable number.
+    recorded: HashSet<u32>,
+    /// The outputs that sleep while their cable is not recorded from.
+    sleepers: HashMap<Id, u32>,
 }
 
 /// The parts of a graph that decide which streams exist.
@@ -146,15 +150,19 @@ impl Engine {
             shared.set_channel_mode(source.channels);
             shared.set_pair(source.pair);
             shared.chain.set(&source.fx);
+            shared.stay_awake.store(graph.sources_stay_awake, std::sync::atomic::Ordering::Release);
             for branch in &source.branches {
                 registry.branches.entry(branch.id).or_default().chain.set(&branch.fx);
             }
         }
+        registry.sleepers = graph.sinks.iter().filter_map(|sink| sink.sleeps_with.map(|cable| (sink.id, cable))).collect();
         for sink in &graph.sinks {
+            let recorded = sink.sleeps_with.is_some_and(|cable| registry.recorded.contains(&cable));
             let shared = registry.sinks.entry(sink.id).or_default();
             shared.gain.set(effective_gain(sink.gain, sink.muted));
             shared.volume.set(effective_gain(sink.gain, false));
             shared.chain.set(&sink.fx);
+            shared.demand.set(sink.sleeps_with.is_some(), recorded);
         }
         for link in &graph.links {
             let shared = registry.links.entry(link.id).or_default();
@@ -190,11 +198,44 @@ impl Engine {
         let _ = self.control.send(Message::Apply(Box::new(plan)));
     }
 
+    /// Say whether a program records from LineMix cable `cable` now. The
+    /// outputs into it that may sleep (`SinkSpec::sleeps_with`) sleep while
+    /// none does, and wake the moment one starts. Quick: may be called from
+    /// the cable's own thread.
+    pub fn cable_recording(&self, cable: u32, recording: bool) {
+        self.shared.cable_recording(cable, recording);
+    }
+
+    /// [`Engine::cable_recording`] as something the cables can keep and
+    /// call from their own threads.
+    pub fn cable_watch(&self) -> Arc<dyn Fn(u32, bool) + Send + Sync> {
+        let shared = self.shared.clone();
+        Arc::new(move |cable, recording| shared.cable_recording(cable, recording))
+    }
+
     /// Whether listening in is working, and if not, why.
     pub fn listen_status(&self) -> ListenStatus {
         *self.shared.listen_status.lock()
     }
+}
 
+impl Shared {
+    fn cable_recording(&self, cable: u32, recording: bool) {
+        let mut registry = self.registry.lock();
+        let changed = if recording { registry.recorded.insert(cable) } else { registry.recorded.remove(&cable) };
+        if !changed {
+            return;
+        }
+        let registry = &*registry;
+        for (sink, _) in registry.sleepers.iter().filter(|(_, of)| **of == cable) {
+            if let Some(shared) = registry.sinks.get(sink) {
+                shared.demand.set(true, recording);
+            }
+        }
+    }
+}
+
+impl Engine {
     /// The delay the chain of `id` adds as it runs, plugins included; `None`
     /// while it has not run.
     pub fn running_latency_ms(&self, id: Id) -> Option<f32> {
@@ -674,6 +715,10 @@ impl Control {
             );
             let tx = match self.plan.structure.branch_of_link(key.1).and_then(|branch| self.plan.branches.get(&branch)) {
                 Some(branch) => tx.on_branch(branch.clone()),
+                None => tx,
+            };
+            let tx = match self.plan.sinks.get(&sink_id) {
+                Some(shared) => tx.into_sink(shared.clone()),
                 None => tx,
             };
             // Reader first, so the writer never sees an abandoned ring.

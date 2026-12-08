@@ -925,6 +925,13 @@ pub struct Settings {
     pub cue_gain: f32,
     pub cue_on_file: Option<String>,
     pub cue_off_file: Option<String>,
+    /// Outputs into LineMix's own cables go on while no program records
+    /// from the cable; normally they sleep then, and wake the moment one does.
+    pub keep_cables_awake: bool,
+    /// Microphones and other sources go on while everything they feed
+    /// sleeps; normally they sleep too, and their first sound comes a moment
+    /// after a cable wakes.
+    pub keep_sources_awake: bool,
 }
 
 /// How many configs have been made ready to write (see `Config::encode`).
@@ -1022,6 +1029,8 @@ impl Default for Settings {
             cue_gain: 1.0,
             cue_on_file: None,
             cue_off_file: None,
+            keep_cables_awake: false,
+            keep_sources_awake: false,
         }
     }
 }

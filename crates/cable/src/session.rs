@@ -261,6 +261,10 @@ pub trait Insert: Send {
 /// cable's sample rate.
 pub type InsertFactory = Arc<dyn Fn(u32) -> Box<dyn Insert> + Send + Sync>;
 
+/// Told, from the cable's own thread, whenever a program starts (`true`) or
+/// stops (`false`) recording from the cable. Must return quickly.
+pub type RecordingWatch = Arc<dyn Fn(bool) + Send + Sync>;
+
 /// One playback packet entering the cable: whole sample frames only,
 /// whatever the host sent, and through the insert if it is active. Marks
 /// the packet transferred, or failed if it points outside the transfer.
@@ -439,10 +443,18 @@ pub(crate) struct Session {
     /// Gaps in prompt mode: spans the recording side had to fill with
     /// silence because playback audio came too late.
     gaps: AtomicU32,
+    /// Told when recording starts or stops. Held while it is told, so that
+    /// what it is told comes in the order it happened.
+    watch: Mutex<Option<RecordingWatch>>,
 }
 
 impl Session {
-    pub(crate) fn new(spec: CableSpec, stream: &TcpStream, insert: Option<Box<dyn Insert>>) -> std::io::Result<Arc<Self>> {
+    pub(crate) fn new(
+        spec: CableSpec,
+        stream: &TcpStream,
+        insert: Option<Box<dyn Insert>>,
+        watch: Option<RecordingWatch>,
+    ) -> std::io::Result<Arc<Self>> {
         let packets_per_ms = spec.quality.packets_per_ms();
         Ok(Arc::new(Self {
             clock: FrameClock::new(packets_per_ms),
@@ -463,7 +475,31 @@ impl Session {
             waiter: Waiter::new().map_err(std::io::Error::other)?,
             stop: AtomicBool::new(false),
             gaps: AtomicU32::new(0),
+            watch: Mutex::new(watch),
         }))
+    }
+
+    /// Tell the watch that recording started or stopped.
+    fn recording(&self, on: bool) {
+        log::info!("cable {}: {}", self.spec.id, if on { "a program records from it" } else { "nothing records from it" });
+        if let Some(watch) = &*self.watch.lock() {
+            watch(on);
+        }
+    }
+
+    /// Give the cable another watch, told at once whether a program records
+    /// from the cable now; or none.
+    pub(crate) fn set_watch(&self, watch: Option<RecordingWatch>) {
+        let mut held = self.watch.lock();
+        *held = watch;
+        if let Some(watch) = &*held {
+            watch(self.is_recorded());
+        }
+    }
+
+    /// Whether a program records from the cable now.
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.state.lock().capture_alt == 1
     }
 
     /// How many gaps prompt mode has had so far (see [`Early`]).
@@ -479,8 +515,10 @@ impl Session {
     }
 
     fn send(&self, bytes: &[u8]) {
-        if self.writer.lock().write_all(bytes).is_err() {
-            self.stop.store(true, Ordering::Release);
+        if let Err(error) = self.writer.lock().write_all(bytes)
+            && !self.stop.swap(true, Ordering::AcqRel)
+        {
+            log::warn!("cable {}: could not answer the driver: {error}", self.spec.id);
         }
     }
 
@@ -499,7 +537,15 @@ impl Session {
             match usbip::read_command(&mut stream) {
                 Ok(Command::Submit(submit)) => self.submit(submit),
                 Ok(Command::Unlink { seqnum, devid, target }) => self.unlink(seqnum, devid, target),
-                Err(_) => break,
+                Err(error) => {
+                    // Why the cable went, for the log: the driver let go of
+                    // it (Windows took the device away, or found it too slow
+                    // to answer), or the connection broke.
+                    if !self.stop.load(Ordering::Acquire) {
+                        log::warn!("cable {}: the driver closed the connection: {error}", self.spec.id);
+                    }
+                    break;
+                }
             }
         }
         self.disconnect();
@@ -634,9 +680,13 @@ impl Session {
                 let mut state = self.state.lock();
                 state.configuration = value as u8;
                 state.playback_alt = 0;
-                state.capture_alt = 0;
+                let was_recording = std::mem::take(&mut state.capture_alt) == 1;
                 state.ring.clear();
                 state.early.clear();
+                drop(state);
+                if was_recording {
+                    self.recording(false);
+                }
                 Ok(Vec::new())
             }
             // GET_INTERFACE / SET_INTERFACE
@@ -653,6 +703,9 @@ impl Session {
                 let mut state = self.state.lock();
                 match (index as u8, value) {
                     (IF_PLAYBACK, 0 | 1) => {
+                        if state.playback_alt != value as u8 {
+                            log::info!("cable {}: Windows {} playing into it", self.spec.id, if value == 1 { "started" } else { "stopped" });
+                        }
                         state.playback_alt = value as u8;
                         if value == 0 {
                             // Playback stopped; nothing stale may be heard
@@ -661,7 +714,16 @@ impl Session {
                             state.early.clear();
                         }
                     }
-                    (IF_CAPTURE, 0 | 1) => state.capture_alt = value as u8,
+                    (IF_CAPTURE, 0 | 1) => {
+                        // Windows opens the recording side when a program
+                        // starts recording from the cable and closes it
+                        // when the last one stops.
+                        let before = std::mem::replace(&mut state.capture_alt, value as u8);
+                        if before != value as u8 {
+                            drop(state);
+                            self.recording(value == 1);
+                        }
+                    }
                     (uac1::IF_CONTROL, 0) => {}
                     _ => return Err(()),
                 }

@@ -7,8 +7,10 @@
 //! the ring stays at its target fill level no matter how the two device
 //! clocks drift.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
+
+use parking_lot::Mutex;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -125,6 +127,10 @@ pub struct SourceShared {
     pub device_channels: AtomicU8,
     /// Gaps Windows reported in what was recorded.
     pub health: Health,
+    /// Never closed while what it feeds sleeps (see [`Demand`]): its first
+    /// sound is there the moment a cable wakes, at the price of the device
+    /// running all the time.
+    pub stay_awake: AtomicBool,
 }
 
 impl SourceShared {
@@ -138,6 +144,7 @@ impl SourceShared {
             pair: AtomicU8::new(0),
             device_channels: AtomicU8::new(0),
             health: Health::default(),
+            stay_awake: AtomicBool::new(false),
         }
     }
 
@@ -208,6 +215,8 @@ pub struct SinkShared {
     pub volume: AtomicF32,
     /// Times the device's buffer ran dry, and how much it holds.
     pub health: Health,
+    /// Whether anybody takes what it plays (see [`Demand`]).
+    pub demand: Demand,
 }
 
 impl SinkShared {
@@ -218,6 +227,72 @@ impl SinkShared {
             chain: ChainShared::new(),
             volume: AtomicF32::new(1.0),
             health: Health::default(),
+            demand: Demand::default(),
+        }
+    }
+}
+
+/// Something to call to wake a waiting audio thread.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Whether what a sink plays is wanted. An output into one of LineMix's
+/// own cables may sleep while no program records from the cable: its
+/// stream stops, and so do the lines into it, their effects, and the
+/// sources that have nothing else to feed. A program that starts recording
+/// wakes it at once.
+#[derive(Default)]
+pub struct Demand {
+    /// The sink is allowed to sleep.
+    may_sleep: AtomicBool,
+    /// A program records what it plays.
+    recorded: AtomicBool,
+    /// Its stream is stopped: nothing need be sent to it.
+    asleep: AtomicBool,
+    /// The threads waiting for a change here.
+    wakers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
+}
+
+impl Demand {
+    /// Whether the sink may sleep, and whether a program records from it.
+    pub fn set(&self, may_sleep: bool, recorded: bool) {
+        let before = self.may_sleep.swap(may_sleep, Ordering::AcqRel);
+        let was = self.recorded.swap(recorded, Ordering::AcqRel);
+        if before != may_sleep || was != recorded {
+            self.wake();
+        }
+    }
+
+    /// Nobody wants the sound: the sink should sleep.
+    pub fn unwanted(&self) -> bool {
+        self.may_sleep.load(Ordering::Acquire) && !self.recorded.load(Ordering::Acquire)
+    }
+
+    /// The sink's stream is stopped.
+    pub fn is_asleep(&self) -> bool {
+        self.asleep.load(Ordering::Acquire)
+    }
+
+    /// Said by the sink's own thread when its stream stops or starts.
+    pub fn set_asleep(&self, asleep: bool) {
+        if self.asleep.swap(asleep, Ordering::AcqRel) != asleep {
+            self.wake();
+        }
+    }
+
+    /// Have `waker` called on every change.
+    pub fn subscribe(&self, waker: &Waker) {
+        let mut wakers = self.wakers.lock();
+        wakers.retain(|known| known.strong_count() > 0);
+        if !wakers.iter().any(|known| known.upgrade().is_some_and(|known| Arc::ptr_eq(&known, waker))) {
+            wakers.push(Arc::downgrade(waker));
+        }
+    }
+
+    fn wake(&self) {
+        // Called outside the lock: a waker may take locks of its own.
+        let wakers: Vec<Waker> = self.wakers.lock().iter().filter_map(Weak::upgrade).collect();
+        for waker in wakers {
+            waker();
         }
     }
 }
@@ -303,7 +378,7 @@ fn build(
     let nominal = src_rate as f64 / dst_rate as f64;
     // A listening feed is wanted whatever the mute switches say.
     let switches = listen.is_none().then(|| (source.clone(), link.clone()));
-    let tx = FeedTx { id, producer, branch: None, switches };
+    let tx = FeedTx { id, producer, branch: None, switches, sink: None };
     let mut chain = ChainState::new(dst_rate);
     chain.prepare(&link.chain);
     let rx = FeedRx {
@@ -336,6 +411,8 @@ pub struct FeedTx {
     branch: Option<Arc<BranchShared>>,
     /// The gains that silence this feed when either is zero.
     switches: Option<(Arc<SourceShared>, Arc<LinkShared>)>,
+    /// The sink it ends in, which may be asleep.
+    sink: Option<Arc<SinkShared>>,
 }
 
 impl FeedTx {
@@ -343,6 +420,22 @@ impl FeedTx {
     pub fn on_branch(mut self, branch: Arc<BranchShared>) -> Self {
         self.branch = Some(branch);
         self
+    }
+
+    /// Say which sink this feed ends in: while it sleeps, nothing is sent.
+    pub fn into_sink(mut self, sink: Arc<SinkShared>) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// Its sink sleeps: nothing need be sent.
+    fn is_asleep(&self) -> bool {
+        self.sink.as_ref().is_some_and(|sink| sink.demand.is_asleep())
+    }
+
+    /// Nothing sent here is heard: muted, or its sink asleep.
+    fn is_idle(&self) -> bool {
+        self.is_silenced() || self.is_asleep()
     }
 
     /// Nobody can hear this feed right now: its source or its cable is muted.
@@ -404,14 +497,40 @@ pub struct FanOut {
     capacity: usize,
     feeds: Vec<FeedTx>,
     branches: Vec<BranchRun>,
+    /// Wakes the stream's thread when a sink it feeds falls asleep or wakes.
+    waker: Option<Waker>,
 }
 
 impl FanOut {
     pub fn new(sample_rate: u32, capacity: usize) -> Self {
-        Self { sample_rate, capacity, feeds: Vec::with_capacity(16), branches: Vec::with_capacity(4) }
+        Self { sample_rate, capacity, feeds: Vec::with_capacity(16), branches: Vec::with_capacity(4), waker: None }
+    }
+
+    /// Have `waker` called whenever a sink fed from here sleeps or wakes.
+    pub fn wake_with(&mut self, waker: Waker) {
+        for sink in self.feeds.iter().filter_map(|feed| feed.sink.as_ref()) {
+            sink.demand.subscribe(&waker);
+        }
+        self.waker = Some(waker);
+    }
+
+    /// Every sink fed from here sleeps: the stream itself can stop until
+    /// one wakes.
+    pub fn is_asleep(&self) -> bool {
+        !self.feeds.is_empty() && self.feeds.iter().all(FeedTx::is_asleep)
+    }
+
+    /// Every sink fed from here sleeps and is to go on sleeping. The stream
+    /// wakes the moment one of them is wanted again, together with it rather
+    /// than after it: a device takes far longer to start than an output.
+    pub fn may_rest(&self) -> bool {
+        self.is_asleep() && self.feeds.iter().all(|feed| feed.sink.as_ref().is_some_and(|sink| sink.demand.unwanted()))
     }
 
     pub fn add(&mut self, feed: FeedTx) {
+        if let (Some(sink), Some(waker)) = (&feed.sink, &self.waker) {
+            sink.demand.subscribe(waker);
+        }
         if let Some(branch) = &feed.branch
             && !self.branches.iter().any(|run| Arc::ptr_eq(&run.shared, branch))
         {
@@ -462,7 +581,7 @@ impl FanOut {
     /// Whether anything this stream feeds can be heard right now. While
     /// nothing can, the source's effects need not run.
     pub fn is_heard(&self) -> bool {
-        self.feeds.iter().any(|feed| !feed.is_silenced())
+        self.feeds.iter().any(|feed| !feed.is_idle())
     }
 
     /// Send a block of the source (after its own effects) on its way.
@@ -472,11 +591,11 @@ impl FanOut {
     /// of a few milliseconds). Its feeds are kept moving with silence, so
     /// that they start cleanly, with a fade-in, when it is.
     pub fn push(&mut self, block: &[f32]) {
-        for feed in self.feeds.iter_mut().filter(|feed| feed.branch.is_none()) {
+        for feed in self.feeds.iter_mut().filter(|feed| feed.branch.is_none() && !feed.is_asleep()) {
             feed.push(block);
         }
         for run in &mut self.branches {
-            let heard = self.feeds.iter().any(|feed| feed.is_on(&run.shared) && !feed.is_silenced());
+            let heard = self.feeds.iter().any(|feed| feed.is_on(&run.shared) && !feed.is_idle());
             run.fade.set(if heard { 1.0 } else { 0.0 });
             run.buffer.clear();
             if heard || !run.fade.is_settled() {
@@ -492,7 +611,7 @@ impl FanOut {
                 run.resting = true;
                 run.buffer.resize(block.len(), 0.0);
             }
-            for feed in self.feeds.iter_mut().filter(|feed| feed.is_on(&run.shared)) {
+            for feed in self.feeds.iter_mut().filter(|feed| feed.is_on(&run.shared) && !feed.is_asleep()) {
                 feed.push(&run.buffer);
             }
         }
@@ -564,6 +683,18 @@ impl FeedRx {
         if let Ok(chunk) = self.consumer.read_chunk(count) {
             chunk.commit_all();
         }
+    }
+
+    /// Start over after the sink slept: what is queued is old, the cushion
+    /// is built anew, the effects start from nothing and the sound fades in.
+    pub fn restart(&mut self) {
+        let queued = self.consumer.slots() / CHANNELS;
+        self.discard(queued);
+        self.resampler.reset();
+        self.running = false;
+        self.fill = self.target;
+        self.chain.clear();
+        self.gain.jump(0.0);
     }
 
     /// Add this feed's contribution to `acc` (interleaved stereo at the
@@ -1061,5 +1192,85 @@ mod tests {
         assert!((heard - 0.25).abs() < 0.005, "heard {heard}");
         // The cable's own meter shows what the cable carries: nothing.
         assert_eq!(link.meter.take(), 0.0);
+    }
+
+    #[test]
+    fn a_sleeping_output_takes_nothing_and_starts_clean_when_it_wakes() {
+        use std::sync::atomic::AtomicUsize;
+        let source = Arc::new(SourceShared::new());
+        let link = Arc::new(LinkShared::new());
+        let sink = Arc::new(SinkShared::new());
+        let (tx, mut rx) = feed(1, 48000, 48000, 20, source, link.clone());
+        let mut fan = FanOut::new(48000, 48000 * CHANNELS);
+        fan.add(tx.into_sink(sink.clone()));
+        let woken = Arc::new(AtomicUsize::new(0));
+        fan.wake_with({
+            let woken = woken.clone();
+            Arc::new(move || {
+                woken.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        let block = vec![0.5f32; 480 * CHANNELS];
+        let mut acc = vec![0.0f32; 480 * CHANNELS];
+        let mut scratch = vec![0.0f32; 480 * CHANNELS];
+
+        // Allowed to sleep but recorded from: awake, the sound goes through.
+        sink.demand.set(true, true);
+        assert!(!sink.demand.unwanted());
+        for _ in 0..10 {
+            fan.push(&block);
+            rx.mix_into(&mut acc, &mut scratch);
+        }
+        assert!(peak(&acc) > 0.4);
+        assert!(fan.is_heard() && !fan.is_asleep());
+
+        // Nothing records: the output falls asleep and the line stops.
+        sink.demand.set(true, false);
+        assert!(sink.demand.unwanted());
+        let before = woken.load(Ordering::Relaxed);
+        sink.demand.set_asleep(true);
+        assert!(woken.load(Ordering::Relaxed) > before, "the source's thread was not woken");
+        assert!(fan.is_asleep() && fan.may_rest() && !fan.is_heard());
+        let queued = rx.consumer.slots();
+        for _ in 0..50 {
+            fan.push(&block);
+        }
+        assert_eq!(rx.consumer.slots(), queued, "sound was sent to a sleeping output");
+
+        // A program records again: the line starts from nothing and fades in.
+        sink.demand.set(true, true);
+        // The source wakes at once, before the output has.
+        assert!(fan.is_asleep() && !fan.may_rest());
+        rx.restart();
+        sink.demand.set_asleep(false);
+        assert!(!fan.is_asleep());
+        assert_eq!(rx.consumer.slots(), 0, "old sound was kept");
+        let mut first = None;
+        let mut heard_all = Vec::new();
+        for tick in 0..20 {
+            fan.push(&block);
+            acc.fill(0.0);
+            rx.mix_into(&mut acc, &mut scratch);
+            if first.is_none() && peak(&acc) > 0.0 {
+                first = Some(tick);
+                // The first sound after waking starts from silence.
+                assert!(acc[0].abs() < 0.01, "no fade-in: {}", acc[0]);
+            }
+            heard_all.extend_from_slice(&acc);
+        }
+        // Back within the cushion (20 ms = two blocks), plus a block.
+        assert!(first.is_some_and(|tick| tick <= 3), "woke after {first:?} blocks");
+        let (glitches, _) = link.health.read();
+        assert_eq!(glitches, 0, "a sleep counted as a glitch");
+    }
+
+    #[test]
+    fn an_output_that_may_not_sleep_never_wants_to() {
+        let sink = SinkShared::new();
+        assert!(!sink.demand.unwanted());
+        sink.demand.set(false, false);
+        assert!(!sink.demand.unwanted());
+        sink.demand.set(true, false);
+        assert!(sink.demand.unwanted());
     }
 }

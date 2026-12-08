@@ -45,6 +45,8 @@ pub(crate) struct KeyCell {
     /// Linear, 1.0 = full scale, as the bits of an `f32`.
     level: AtomicU32,
     stamp: AtomicU64,
+    /// Effects that follow this level (see [`Follow`]).
+    followers: AtomicU32,
 }
 
 impl KeyCell {
@@ -83,6 +85,38 @@ impl KeyCell {
     }
 }
 
+/// An effect's hold on the level of the source it follows. While there is
+/// one, the source keeps running even when nothing it feeds is heard: the
+/// effect needs its level.
+pub(crate) struct Follow(Arc<KeyCell>);
+
+impl Follow {
+    /// The level now (see [`KeyCell::read`]).
+    pub(crate) fn read(&self) -> f32 {
+        self.0.read()
+    }
+}
+
+impl Drop for Follow {
+    fn drop(&mut self) {
+        self.0.followers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Follow the level of source `id`. Takes a lock, as [`level_of`] does.
+pub(crate) fn follow(id: Id) -> Follow {
+    let cell = level_of(id);
+    cell.followers.fetch_add(1, Ordering::Relaxed);
+    Follow(cell)
+}
+
+impl KeyCell {
+    /// Whether an effect follows this level.
+    pub(crate) fn is_followed(&self) -> bool {
+        self.followers.load(Ordering::Relaxed) > 0
+    }
+}
+
 /// The cell of source `id`. The same one for everybody who asks, whoever
 /// asks first. Asking takes a lock: do it when setting up, not per block.
 pub(crate) fn level_of(id: Id) -> Arc<KeyCell> {
@@ -94,6 +128,19 @@ pub(crate) fn level_of(id: Id) -> Arc<KeyCell> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_is_followed_while_an_effect_follows_it() {
+        let id = 9_000_777;
+        assert!(!level_of(id).is_followed());
+        let one = follow(id);
+        let two = follow(id);
+        assert!(level_of(id).is_followed());
+        drop(one);
+        assert!(level_of(id).is_followed());
+        drop(two);
+        assert!(!level_of(id).is_followed());
+    }
 
     #[test]
     fn a_quiet_writer_does_not_flicker_over_a_loud_one() {

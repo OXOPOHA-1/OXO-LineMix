@@ -190,7 +190,8 @@ fn main() {
             signals.repaint();
         }
     });
-    let shared = Arc::new(Shared::new(Core::new(config, engine, cables::Cables::new(signals.clone())), signals.clone()));
+    let watch = engine.cable_watch();
+    let shared = Arc::new(Shared::new(Core::new(config, engine, cables::Cables::new(signals.clone(), watch)), signals.clone()));
     // Plugins report from their own thread: new settings to save, and
     // loading finished or failed.
     linemix_engine::plugin::set_listener({

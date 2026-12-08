@@ -61,8 +61,9 @@ pub fn attach(port: u16, busid: &str) -> Result<u32, String> {
 /// the default device (except for the roles in `keep`, see [`defaults`]),
 /// and make Windows use the cable's own sample format.
 ///
-/// `name` is the cable's name. Returns the hub port, as [`attach`] does.
-pub fn plug(port: u16, busid: &str, name: &str, quality: Quality, keep: u8) -> Result<u32, String> {
+/// `serial` is the cable's USB serial number (`CableSpec::serial`). Returns
+/// the hub port, as [`attach`] does.
+pub fn plug(port: u16, busid: &str, serial: &str, quality: Quality, keep: u8) -> Result<u32, String> {
     let before = defaults::snapshot();
     let hub_port = attach(port, busid)?;
 
@@ -82,7 +83,7 @@ pub fn plug(port: u16, busid: &str, name: &str, quality: Quality, keep: u8) -> R
     }
     // Windows may remember this device with another format (the cable's
     // quality was changed since); a stale one would make it unusable.
-    if defaults::set_format_of_cable(name, quality.rate(), quality.sample_bytes()) > 0 {
+    if defaults::set_format_of_cable(serial, quality.rate(), quality.sample_bytes()) > 0 {
         // Changing the format restarts the endpoints, which can reshuffle
         // defaults once more.
         std::thread::sleep(Duration::from_millis(200));
@@ -91,11 +92,12 @@ pub fn plug(port: u16, busid: &str, name: &str, quality: Quality, keep: u8) -> R
     Ok(hub_port)
 }
 
-/// Wait until Windows has let go of the endpoints of the cable called
-/// `name` after it was unplugged, so that plugging it in again starts clean.
-pub fn wait_gone(name: &str) {
+/// Wait until Windows has let go of the endpoints of the cable whose serial
+/// is `serial` after it was unplugged, so that plugging it in again starts
+/// clean.
+pub fn wait_gone(serial: &str) {
     let give_up = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < give_up && defaults::live_endpoints(name) > 0 {
+    while Instant::now() < give_up && defaults::live_endpoints(serial) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
 }

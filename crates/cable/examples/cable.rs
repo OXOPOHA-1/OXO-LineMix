@@ -27,12 +27,14 @@ fn main() {
     let mut plugged = Vec::new();
     for id in 1..=count {
         let name = format!("LineMix Cable {id}");
-        let busid = host.add(CableSpec { id, name: name.clone(), quality, prompt });
+        let spec = CableSpec { id, name: name.clone(), quality, prompt };
+        let serial = spec.serial();
+        let busid = host.add(spec);
         if !attach::is_available() {
             println!("cable {id}: bus id {busid} (usbip-win2 is not installed, not attaching)");
             continue;
         }
-        match attach::plug(host.port(), &busid, &name, quality, 0) {
+        match attach::plug(host.port(), &busid, &serial, quality, 0) {
             Ok(port) => {
                 println!("cable {id}: plugged into hub port {port}");
                 plugged.push(port);

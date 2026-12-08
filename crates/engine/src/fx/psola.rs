@@ -22,8 +22,11 @@ use std::f32::consts::PI;
 
 use crate::dsp::CHANNELS;
 
-/// The lowest and highest pitch a voice is followed at, Hz.
-const LOWEST_HZ: f32 = 80.0;
+/// The lowest and highest pitch a voice is followed at, Hz. A man's voice
+/// often falls below 80 Hz at the end of a phrase: followed no lower than
+/// that, it would be taken there for a hiss and cut into grains that know
+/// nothing of its pulses, which chews the sound.
+const LOWEST_HZ: f32 = 60.0;
 const HIGHEST_HZ: f32 = 500.0;
 /// The spacing of grains where no period is heard, s.
 const UNVOICED_SECONDS: f32 = 0.005;
@@ -31,8 +34,19 @@ const UNVOICED_SECONDS: f32 = 0.005;
 const TRACK_SECONDS: f32 = 0.005;
 /// The rate the period is looked for at.
 const TRACK_RATE: f32 = 12_000.0;
+/// The longest period looked for, in samples of the copy it is looked for on.
+const LONGEST_LAG: usize = (TRACK_RATE / LOWEST_HZ) as usize;
 /// How alike the voice must be to itself one period on to count as voiced.
 const VOICED: f32 = 0.55;
+/// How little a lag may differ (by the measure in `find_period`) to be the
+/// period: the first that differs this little is taken, not the one that
+/// differs least. A lag of two periods is nearly as alike as one, sometimes
+/// more so; taken for the period, it cuts grains of two pulses each, laid
+/// down wrongly, which chews the voice.
+const PERIOD_DIP: f32 = 0.2;
+/// Where no dip is that deep: how much shallower than the deepest the dip
+/// taken may be.
+const NEARLY_AS_DEEP: f32 = 0.1;
 /// Frames kept clear past the end of a grain: the four-point curve that
 /// reads between samples reaches two beyond the last.
 const MARGIN: usize = 4;
@@ -217,7 +231,7 @@ impl Psola {
         let len = self.track.len();
         let step = self.track_step as f32;
         let shortest = ((TRACK_RATE / HIGHEST_HZ) as usize).max(2);
-        let longest = (TRACK_RATE / LOWEST_HZ) as usize;
+        let longest = LONGEST_LAG;
         let window = longest;
         // The newest `window + longest` samples, oldest first.
         let start = (self.track_at + len - window - longest) % len;
@@ -226,9 +240,16 @@ impl Psola {
         if recent < 1e-7 * window as f32 {
             return 0.0;
         }
-        let mut scores = [0.0f32; 160];
+        // For every lag: how alike the voice is to itself that far back
+        // (whether it is a voice at all), and how much it differs, as a share
+        // of how much it differs on average at shorter lags: the measure the
+        // period is found by, with a dip at the period, one as deep or deeper
+        // at its multiples, and nothing like it at its fractions.
+        let mut scores = [0.0f32; LONGEST_LAG + 2];
+        let mut dips = [1.0f32; LONGEST_LAG + 2];
         let mut best = 0.0f32;
-        for lag in shortest..=longest.min(scores.len() - 1) {
+        let mut differs = 0.0f32;
+        for lag in 1..=longest {
             let (mut cross, mut earlier) = (0.0f32, 0.0f32);
             for i in longest..longest + window {
                 let a = sample(i);
@@ -236,19 +257,46 @@ impl Psola {
                 cross += a * b;
                 earlier += b * b;
             }
-            let score = cross / (recent * earlier).sqrt().max(1e-12);
-            scores[lag] = score;
-            best = best.max(score);
+            let difference = (recent + earlier - 2.0 * cross).max(0.0);
+            differs += difference;
+            dips[lag] = difference * lag as f32 / differs.max(1e-12);
+            if lag >= shortest {
+                let score = cross / (recent * earlier).sqrt().max(1e-12);
+                scores[lag] = score;
+                best = best.max(score);
+            }
         }
         if best < VOICED {
             return 0.0;
         }
-        // The shortest lag nearly as good as the best: not a period twice over.
-        let Some(lag) = (shortest..=longest.min(scores.len() - 1)).find(|lag| scores[*lag] >= 0.88 * best && is_peak(&scores, *lag)) else {
+        // The first dip deep enough, followed to its bottom. Where none is
+        // (a voice changing as it goes, a rough one), the first dip nearly as
+        // deep as the deepest: the deepest itself is often two periods.
+        let bottom = |mut lag: usize| {
+            while lag < longest && dips[lag + 1] < dips[lag] {
+                lag += 1;
+            }
+            lag
+        };
+        let deepest = (shortest..=longest).map(|lag| dips[lag]).fold(f32::MAX, f32::min);
+        let threshold = if deepest < PERIOD_DIP { PERIOD_DIP } else { deepest + NEARLY_AS_DEEP };
+        let Some(mut lag) = (shortest..=longest).find(|lag| dips[*lag] <= threshold).map(bottom) else {
             return 0.0;
         };
+        // Half a period passes for one when a voice rings strongly at twice
+        // its pitch; the voice is then far more alike to itself a lag twice
+        // as long.
+        if lag * 2 <= longest && scores[lag] < 0.7 {
+            let double = (lag * 2 - 2..=(lag * 2 + 2).min(longest)).max_by(|a, b| scores[*a].total_cmp(&scores[*b])).unwrap_or(lag * 2);
+            if scores[double] > scores[lag] + 0.2 {
+                lag = double;
+            }
+        }
+        if scores[lag] < VOICED {
+            return 0.0;
+        }
         // Refined between neighbours.
-        let (a, b, c) = (scores[lag - 1], scores[lag], scores[(lag + 1).min(scores.len() - 1)]);
+        let (a, b, c) = (dips[lag - 1], dips[lag], dips[(lag + 1).min(longest)]);
         let shift = if (a - 2.0 * b + c).abs() > 1e-9 { 0.5 * (a - c) / (a - 2.0 * b + c) } else { 0.0 };
         (lag as f32 + shift.clamp(-0.5, 0.5)) * step
     }
@@ -386,13 +434,6 @@ impl Psola {
         }
         self.mark += f64::from(period);
     }
-}
-
-/// Whether `scores[lag]` is no lower than its neighbours.
-fn is_peak(scores: &[f32], lag: usize) -> bool {
-    let left = if lag > 0 { scores[lag - 1] } else { f32::MIN };
-    let right = scores.get(lag + 1).copied().unwrap_or(f32::MIN);
-    scores[lag] >= left && scores[lag] >= right
 }
 
 /// The period to use from the last three found: the middle of those that
@@ -673,5 +714,34 @@ mod tests {
         let change = 10.0 * (power(&out[rate as usize / 4..]) / input_power).log10();
         assert!(change.abs() < 4.0, "noise level changed by {change:.1} dB");
     }
-}
 
+    /// Not a check: a look into a recording, given as a 32-bit float stereo
+    /// 48 kHz WAV in LINEMIX_VOICE_WAV, moved by LINEMIX_VOICE_PITCH
+    /// semitones with the formants by LINEMIX_VOICE_FORMANT. Writes next to
+    /// it the result and the period heard at every look, frames.
+    #[test]
+    #[ignore]
+    fn study_a_voice() {
+        let Ok(path) = std::env::var("LINEMIX_VOICE_WAV") else { return };
+        let number = |name: &str, default: f32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let (semitones, formant) = (number("LINEMIX_VOICE_PITCH", 10.0), number("LINEMIX_VOICE_FORMANT", 1.22));
+        let bytes = std::fs::read(&path).unwrap();
+        let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let mut audio: Vec<f32> = bytes[data..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let mut psola = Psola::new(48_000);
+        psola.set(2f32.powf(semitones / 12.0), formant, 0.0);
+        let mut periods = String::new();
+        let mut looked = 0u64;
+        for frame in audio.chunks_mut(CHANNELS) {
+            psola.run(frame);
+            if psola.tracked_at != looked {
+                looked = psola.tracked_at;
+                periods.push_str(&format!("{} {} {}\n", psola.tracked_at, psola.period, psola.found[2]));
+            }
+        }
+        let mut wav = bytes[..data].to_vec();
+        wav.extend(audio.iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(format!("{path}.out.wav"), wav).unwrap();
+        std::fs::write(format!("{path}.periods.txt"), periods).unwrap();
+    }
+}

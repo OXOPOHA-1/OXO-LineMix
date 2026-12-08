@@ -416,8 +416,8 @@ pub struct App {
     /// A file being picked for a hotkey sound of one's own: for "on" (true)
     /// or "off", and where the answer comes.
     cue_dialog: Option<(bool, crossbeam_channel::Receiver<Option<std::path::PathBuf>>)>,
-    /// Whether the list of listening devices in the settings is unfolded.
-    listen_devices_open: bool,
+    /// Whether the part of the sound settings for developers is unfolded.
+    developer_open: bool,
     /// The page of the settings on show.
     settings_page: usize,
     /// What is chosen in the window that saves settings to a file.
@@ -447,6 +447,11 @@ pub struct App {
     icon: Option<([u8; 3], Arc<egui::IconData>)>,
     /// The main window is going to the tray this frame: its windows go too.
     hiding: bool,
+    /// Started for the tray (`--hidden`): 2 until the first frame is drawn,
+    /// then 1 until the window is put away. The toolkit shows the window
+    /// after its first frame whatever it was told, so it is hidden again
+    /// straight after, or it would sit on the screen and keep drawing.
+    start_hidden: u8,
     /// Sound is moving somewhere, so meters move.
     any_active: bool,
     /// The count of outside changes (`Signals::changes`) last seen.
@@ -592,7 +597,7 @@ impl App {
             popup_seen: None,
             node_fold: None,
             cue_dialog: None,
-            listen_devices_open: false,
+            developer_open: false,
             // `settings:2` opens the settings at their third page.
             settings_page: show_parts()
                 .iter()
@@ -612,6 +617,7 @@ impl App {
             serial: 0,
             icon: None,
             hiding: false,
+            start_hidden: if std::env::args().any(|arg| arg == "--hidden") { 2 } else { 0 },
             any_active: false,
             changes_seen: 0,
             window: Rect::NOTHING,
@@ -678,8 +684,34 @@ impl App {
 impl App {
     /// Runs even while the window is hidden in the tray.
     fn logic(&mut self, ctx: &egui::Context) {
+        if self.start_hidden == 1 {
+            self.start_hidden = 0;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hiding = true;
+        }
         self.handle_close(ctx);
-        let mut core = self.shared.core.lock();
+        // Devices come and go while the window is in the tray too: a cable
+        // plugged in, a headset connected. The sound follows them at once.
+        let devices_changed = self.signals.devices_dirty.swap(false, Ordering::AcqRel);
+        if devices_changed {
+            self.refresh_devices();
+        }
+        let shared = self.shared.clone();
+        let mut core = shared.core.lock();
+        if devices_changed {
+            core.cables.refresh();
+            self.adopt_due = true;
+        }
+        if std::mem::take(&mut self.adopt_due) {
+            // A cable plugged in, a headset connected: what came in a file
+            // and waited for it takes it.
+            core.adopt_awaited(&self.devices);
+        }
+        core.note_cable_roles();
+        // The devices there are, for lines that fall back to the default.
+        if devices_changed || core.devices_unknown() {
+            core.set_devices(&self.devices);
+        }
         core.save_if_due(false);
         if core.has_unsaved() {
             ctx.request_repaint_after(Duration::from_millis(700));
@@ -697,6 +729,10 @@ impl App {
     fn main_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         frame_census(&ctx, "main");
+        if self.start_hidden == 2 {
+            self.start_hidden = 1;
+            ctx.request_repaint();
+        }
         // Something changed outside the window (the engine, the tray, a
         // hotkey): every window may show it.
         let changes = self.signals.changes.load(Ordering::Acquire);
@@ -704,27 +740,9 @@ impl App {
             self.changes_seen = changes;
             self.repaint_windows(&ctx, Some(egui::ViewportId::ROOT));
         }
-        let devices_changed = self.signals.devices_dirty.swap(false, Ordering::AcqRel);
-        if devices_changed {
-            self.refresh_devices();
-        }
 
         let shared = self.shared.clone();
         let mut core = shared.core.lock();
-        if devices_changed {
-            core.cables.refresh();
-            self.adopt_due = true;
-        }
-        if std::mem::take(&mut self.adopt_due) {
-            // A cable plugged in, a headset connected: what came in a file
-            // and waited for it takes it.
-            core.adopt_awaited(&self.devices);
-        }
-        core.note_cable_roles();
-        // The devices there are, for lines that fall back to the default.
-        if devices_changed || core.devices_unknown() {
-            core.set_devices(&self.devices);
-        }
         if self.fallback != core.on_fallback {
             self.fallback = core.on_fallback.clone();
         }
@@ -2914,7 +2932,6 @@ impl App {
                     for (index, (glyph, name)) in pages.iter().enumerate() {
                         if settings_menu_item(ui, glyph, name, app.settings_page == index).clicked() {
                             app.settings_page = index;
-                            app.listen_devices_open = false;
                         }
                     }
                 });
@@ -2941,72 +2958,83 @@ impl App {
         });
     }
 
-    /// The sound page: the buffer, and where and how loud lines are heard.
+    /// The sound page: the lines' delay, where and how loud they are
+    /// listened to, the key sounds, whether things may sleep, and, folded
+    /// away, what a developer looks at.
     fn settings_sound(&mut self, ui: &mut Ui, core: &mut Core, strings: &Strings) {
-        let latency = core.config.settings.latency_ms;
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(strings.latency).font(theme::text(13.5)));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(format!("{latency} {}", strings.ms)).font(theme::text(12.5)).color(theme::col().text_dim));
-            });
-        });
+        // The delay the lines keep.
         let presets = [10u32, 20, 40, 80];
+        let latency = core.config.settings.latency_ms;
+        let control = setting_row(ui, strings.latency, strings.latency_hint);
         let labels: Vec<String> = presets.iter().map(|p| format!("{p} {}", strings.ms)).collect();
         let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
         let selected = presets.iter().position(|p| *p == latency).unwrap_or(usize::MAX);
-        if let Some(choice) = widgets::segmented(ui, &labels, selected) {
+        let picked = ui.scope_builder(UiBuilder::new().max_rect(control), |ui| widgets::segmented(ui, &labels, selected)).inner;
+        if let Some(choice) = picked {
             core.config.settings.latency_ms = presets[choice].clamp(MIN_LATENCY_MS, MAX_LATENCY_MS);
             core.commit();
         }
-        ui.add(egui::Label::new(egui::RichText::new(strings.latency_hint).font(theme::text(11.5)).color(theme::col().text_dim)).wrap());
-        settings_divider(ui);
 
-        ui.label(egui::RichText::new(strings.listen_device).font(theme::text(13.5)));
+        // Where the lines are listened to, and how loud.
+        settings_heading(ui, strings.listen_device, "");
         let outputs: Vec<(String, String)> =
             self.devices.iter().filter(|d| d.flow == Flow::Render).map(|d| (d.id.clone(), d.name.clone())).collect();
         let chosen = core.config.settings.listen_device.clone();
-        let chosen_name = match &chosen {
+        let shown = match &chosen {
             None => strings.listen_default.to_owned(),
             Some(id) => outputs.iter().find(|(other, _)| other == id).map_or_else(|| strings.status_missing_device.to_owned(), |(_, name)| name.clone()),
         };
-        let fold = if self.listen_devices_open { icon::UP } else { icon::DOWN };
-        if widgets::menu_row(ui, fold, &chosen_name, "", theme::col().text).clicked() {
-            self.listen_devices_open = !self.listen_devices_open;
+        let options: Vec<&str> = std::iter::once(strings.listen_default).chain(outputs.iter().map(|(_, name)| name.as_str())).collect();
+        let selected = match &chosen {
+            None => Some(0),
+            Some(id) => outputs.iter().position(|(other, _)| other == id).map(|index| index + 1),
+        };
+        let control = setting_row(ui, strings.listen_output, "");
+        let id = ui.scope_id().with("listen-device");
+        let picked = ui.scope_builder(UiBuilder::new().max_rect(control), |ui| widgets::select(ui, id, control.width(), &shown, &options, &[], selected)).inner;
+        if let Some(pick) = picked {
+            core.config.settings.listen_device = pick.checked_sub(1).and_then(|index| outputs.get(index)).map(|(id, _)| id.clone());
+            core.commit();
         }
-        if self.listen_devices_open {
-            let choices = std::iter::once((None, strings.listen_default.to_owned())).chain(outputs.into_iter().map(|(id, name)| (Some(id), name)));
-            for (id, name) in choices {
-                let active = id == chosen;
-                let color = if active { theme::col().text } else { theme::col().text_dim };
-                if widgets::menu_row(ui, "", &name, if active { "●" } else { "" }, color).clicked() {
-                    core.config.settings.listen_device = id;
-                    self.listen_devices_open = false;
-                    core.commit();
-                }
-            }
-        }
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-        ui.painter().text(row.left_center(), Align2::LEFT_CENTER, strings.listen_volume, theme::text(13.0), theme::col().text);
-        let slider = Rect::from_min_max(pos2(row.left() + 170.0, row.top() + 5.0), pos2(row.right() - 46.0, row.bottom() - 5.0));
+        let control = setting_row(ui, strings.listen_volume, "");
         let mut gain = core.config.settings.listen_gain;
-        if widgets::volume_slider(ui, slider, ui.scope_id().with("listen-volume"), &mut gain, theme::col().control, false) {
+        if volume_control(ui, control, ui.scope_id().with("listen-volume"), &mut gain) {
             core.config.settings.listen_gain = gain;
             core.commit();
         }
-        let percent = format!("{:.0}%", widgets::gain_to_volume(gain) * 100.0);
-        ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, percent, theme::text(12.0), theme::col().text_dim);
 
         // What the keys sound like.
-        settings_divider(ui);
+        settings_heading(ui, strings.cue_title, strings.cue_hint);
         self.settings_cues(ui, core, strings);
-
-        // The real delay: a click out, heard back in.
         settings_divider(ui);
-        self.settings_measure(ui, strings);
 
-        // How each cable is doing.
+        // Whether microphones and cables may sleep while nothing records.
+        let mut sources = core.config.settings.keep_sources_awake;
+        if widgets::toggle(ui, &mut sources, strings.keep_sources_awake, strings.keep_sources_awake_hint) {
+            core.config.settings.keep_sources_awake = sources;
+            core.commit();
+        }
+        let mut cables = core.config.settings.keep_cables_awake;
+        if widgets::toggle(ui, &mut cables, strings.keep_cables_awake, strings.keep_cables_awake_hint) {
+            core.config.settings.keep_cables_awake = cables;
+            core.commit();
+        }
         settings_divider(ui);
-        ui.label(egui::RichText::new(strings.health_title).font(theme::text(13.5))).on_hover_text(strings.health_hint);
+
+        // For developers: how each line is doing, and a measured round trip.
+        let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        if response.clicked() {
+            self.developer_open = !self.developer_open;
+        }
+        let ink = if response.hovered() { theme::col().text } else { theme::col().text_dim };
+        let glyph = if self.developer_open { icon::UP } else { icon::DOWN };
+        ui.painter().text(row.left_center(), Align2::LEFT_CENTER, strings.developer, theme::text(13.0), ink);
+        ui.painter().text(pos2(row.right() - 8.0, row.center().y), Align2::RIGHT_CENTER, glyph, theme::icons(11.0), ink);
+        if !self.developer_open {
+            return;
+        }
+        ui.label(egui::RichText::new(strings.health_title).font(theme::text(13.0))).on_hover_text(strings.health_hint);
         let rows: Vec<(String, (String, bool))> = core
             .config
             .links
@@ -3025,55 +3053,52 @@ impl App {
             ui.painter().galley(pos2(row.left(), row.center().y - left.size().y / 2.0), left, theme::col().text);
             ui.painter().galley(pos2(row.right() - right.size().x, row.center().y - right.size().y / 2.0), right, ink);
         }
+        settings_divider(ui);
+        self.settings_measure(ui, strings);
         // Read twice a second; looked at again as often.
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 
-    /// The sounds hotkeys answer with: which pair, each to be heard before
-    /// it is chosen, how loud, and one's own files.
+    /// The sound keys answer with: one of the sets, to be heard before it is
+    /// chosen, or one's own files; and how loud.
     fn settings_cues(&mut self, ui: &mut Ui, core: &mut Core, strings: &Strings) {
         use linemix_engine::CueStyle;
-        ui.label(egui::RichText::new(strings.cue_title).font(theme::text(13.5)));
-        ui.add(egui::Label::new(egui::RichText::new(strings.cue_hint).font(theme::text(11.5)).color(theme::col().text_dim)).wrap());
-        ui.add_space(2.0);
+        let name_of = |style: CueStyle| match style {
+            CueStyle::Tick => strings.cue_tick,
+            CueStyle::Soft => strings.cue_soft,
+            CueStyle::Drop => strings.cue_drop,
+            CueStyle::Bubble => strings.cue_bubble,
+            CueStyle::Custom => strings.cue_custom,
+        };
         let chosen = core.config.settings.cue_style;
-        for style in CueStyle::ALL {
-            let (name, note) = match style {
-                CueStyle::Tick => (strings.cue_tick, strings.cue_tick_note),
-                CueStyle::Soft => (strings.cue_soft, strings.cue_soft_note),
-                CueStyle::Drop => (strings.cue_drop, strings.cue_drop_note),
-                CueStyle::Bubble => (strings.cue_bubble, strings.cue_bubble_note),
-                CueStyle::Classic => (strings.cue_classic, strings.cue_classic_note),
-                CueStyle::Custom => (strings.cue_custom, strings.cue_custom_note),
-            };
-            let active = style == chosen;
-            let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.hovered() || active {
-                let fill = if active { theme::col().raised } else { theme::col().raised_hover };
-                ui.painter().rect_filled(row, egui::CornerRadius::same(7), fill);
-            }
-            let ink = if active { theme::col().text } else { theme::col().text_dim };
-            let dot = if active { "●" } else { "○" };
-            ui.painter().text(pos2(row.left() + 12.0, row.center().y), Align2::CENTER_CENTER, dot, theme::text(10.0), if active { theme::col().accent } else { theme::col().text_faint });
-            let title = ui.painter().text(pos2(row.left() + 26.0, row.center().y), Align2::LEFT_CENTER, name, theme::text(13.0), ink);
-            let room = (row.right() - 70.0 - title.right() - 10.0).max(0.0);
-            let faint = widgets::elided(ui, note, theme::text(11.5), theme::col().text_faint, room);
-            ui.painter().galley(pos2(title.right() + 10.0, row.center().y - faint.size().y / 2.0), faint, theme::col().text_faint);
-            // To be heard first: the "on" sound and the "off" one.
-            let mut heard = None;
-            for (index, (glyph, on, hint)) in [(icon::UP, true, strings.cue_play_on), (icon::DOWN, false, strings.cue_play_off)].into_iter().enumerate() {
-                let spot = Rect::from_center_size(pos2(row.right() - 50.0 + index as f32 * 28.0, row.center().y), vec2(24.0, 24.0));
-                if widgets::icon_button(ui, spot, ui.scope_id().with(("cue-play", style as u8, on)), glyph, 13.0, theme::col().text_dim).on_hover_text(hint).clicked() {
-                    heard = Some(on);
-                }
-            }
-            if let Some(on) = heard {
-                core.preview_cue(style, on);
-            } else if response.clicked() && !active {
-                core.config.settings.cue_style = style;
-                core.touch();
-                core.preview_cue(style, true);
+        let control = setting_row(ui, strings.cue_sound, "");
+        // The list, and beside it the "on" sound and the "off" one to hear.
+        let field = Rect::from_min_max(control.min, pos2(control.right() - 64.0, control.bottom()));
+        let options: Vec<&str> = CueStyle::ALL.iter().map(|style| name_of(*style)).collect();
+        let notes: Vec<&str> = CueStyle::ALL
+            .iter()
+            .map(|style| match style {
+                CueStyle::Tick => strings.cue_tick_note,
+                CueStyle::Soft => strings.cue_soft_note,
+                CueStyle::Drop => strings.cue_drop_note,
+                CueStyle::Bubble => strings.cue_bubble_note,
+                CueStyle::Custom => strings.cue_custom_note,
+            })
+            .collect();
+        let selected = CueStyle::ALL.iter().position(|style| *style == chosen);
+        let id = ui.scope_id().with("cue-style");
+        let picked = ui.scope_builder(UiBuilder::new().max_rect(field), |ui| widgets::select(ui, id, field.width(), name_of(chosen), &options, &notes, selected)).inner;
+        if let Some(index) = picked
+            && CueStyle::ALL[index] != chosen
+        {
+            core.config.settings.cue_style = CueStyle::ALL[index];
+            core.touch();
+            core.preview_cue(CueStyle::ALL[index], true);
+        }
+        for (index, (glyph, on, hint)) in [(icon::UP, true, strings.cue_play_on), (icon::DOWN, false, strings.cue_play_off)].into_iter().enumerate() {
+            let spot = Rect::from_center_size(pos2(control.right() - 46.0 + index as f32 * 30.0, control.center().y), vec2(26.0, 26.0));
+            if widgets::icon_button(ui, spot, ui.scope_id().with(("cue-play", on)), glyph, 13.0, theme::col().text_dim).on_hover_text(hint).clicked() {
+                core.preview_cue(core.config.settings.cue_style, on);
             }
         }
 
@@ -3104,12 +3129,10 @@ impl App {
                     .as_deref()
                     .and_then(|path| std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| strings.cue_file_pick.to_owned());
-                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-                ui.painter().text(pos2(row.left() + 26.0, row.center().y), Align2::LEFT_CENTER, label, theme::text(12.5), theme::col().text_dim);
-                let room = (row.width() - 26.0 - 110.0 - 34.0).max(40.0);
-                let name = widgets::elided(ui, &shown, theme::text(12.0), theme::col().text, room);
-                ui.painter().galley(pos2(row.left() + 136.0, row.center().y - name.size().y / 2.0), name, theme::col().text);
-                let spot = Rect::from_center_size(pos2(row.right() - 22.0, row.center().y), vec2(24.0, 24.0));
+                let control = setting_row(ui, label, strings.cue_file_note);
+                let name = widgets::elided(ui, &shown, theme::text(12.5), theme::col().text_dim, control.width() - 40.0);
+                ui.painter().galley(pos2(control.left() + 12.0, control.center().y - name.size().y / 2.0), name, theme::col().text_dim);
+                let spot = Rect::from_center_size(pos2(control.right() - 16.0, control.center().y), vec2(26.0, 26.0));
                 if widgets::icon_button(ui, spot, ui.scope_id().with(("cue-file", on)), icon::FOLDER, 13.0, theme::col().text_dim).on_hover_text(strings.cue_file_pick).clicked()
                     && self.cue_dialog.is_none()
                 {
@@ -3117,27 +3140,21 @@ impl App {
                     self.cue_dialog = Some((on, crate::import::pick_file(window, crate::import::FileKind::Sound)));
                 }
             }
-            ui.add(egui::Label::new(egui::RichText::new(strings.cue_file_note).font(theme::text(11.5)).color(theme::col().text_faint)).wrap());
         }
 
         // How loud: the slider's middle and a little past it is as made.
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-        ui.painter().text(row.left_center(), Align2::LEFT_CENTER, strings.cue_volume, theme::text(13.0), theme::col().text);
-        let slider = Rect::from_min_max(pos2(row.left() + 170.0, row.top() + 5.0), pos2(row.right() - 46.0, row.bottom() - 5.0));
+        let control = setting_row(ui, strings.cue_volume, "");
         let max = crate::config::CUE_GAIN_MAX;
         let mut gain = core.config.settings.cue_gain / max;
-        let response_id = ui.scope_id().with("cue-volume");
-        if widgets::volume_slider(ui, slider, response_id, &mut gain, theme::col().control, false) {
+        let id = ui.scope_id().with("cue-volume");
+        if volume_control(ui, control, id, &mut gain) {
             core.config.settings.cue_gain = (gain * max).clamp(0.0, max);
             core.touch();
         }
         // Heard once the slider is let go of, at the new loudness.
-        if ui.ctx().read_response(response_id).is_some_and(|response| response.drag_stopped() || response.clicked()) {
-            let style = core.config.settings.cue_style;
-            core.preview_cue(style, true);
+        if ui.ctx().read_response(id).is_some_and(|response| response.drag_stopped() || response.clicked()) {
+            core.preview_cue(core.config.settings.cue_style, true);
         }
-        let percent = format!("{:.0}%", widgets::gain_to_volume(gain) * 100.0);
-        ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, percent, theme::text(12.0), theme::col().text_dim);
     }
 
     /// Measure the round trip from an output to an input (see
@@ -3156,17 +3173,15 @@ impl App {
             self.measure_pair.1 = default(Flow::Capture);
         }
         let pick = |ui: &mut Ui, label: &str, list: &[(String, String)], chosen: &mut Option<String>, salt: &str| {
-            ui.horizontal(|ui| {
-                ui.add_sized(vec2(70.0, 22.0), egui::Label::new(egui::RichText::new(label).font(theme::text(12.5)).color(theme::col().text_dim)));
-                let shown = chosen.as_ref().and_then(|id| list.iter().find(|(other, _)| other == id)).map_or("—", |(_, name)| name.as_str()).to_owned();
-                egui::ComboBox::from_id_salt(salt).width(ui.available_width() - 8.0).selected_text(shown).show_ui(ui, |ui| {
-                    for (id, name) in list {
-                        if ui.selectable_label(chosen.as_deref() == Some(id.as_str()), name).clicked() {
-                            *chosen = Some(id.clone());
-                        }
-                    }
-                });
-            });
+            let control = setting_row(ui, label, "");
+            let shown = chosen.as_ref().and_then(|id| list.iter().find(|(other, _)| other == id)).map_or("—", |(_, name)| name.as_str()).to_owned();
+            let names: Vec<&str> = list.iter().map(|(_, name)| name.as_str()).collect();
+            let selected = chosen.as_ref().and_then(|id| list.iter().position(|(other, _)| other == id));
+            let id = ui.scope_id().with(salt);
+            let picked = ui.scope_builder(UiBuilder::new().max_rect(control), |ui| widgets::select(ui, id, control.width(), &shown, &names, &[], selected)).inner;
+            if let Some(index) = picked {
+                *chosen = Some(list[index].0.clone());
+            }
         };
         pick(ui, strings.measure_out, &outputs, &mut self.measure_pair.0, "measure-out");
         pick(ui, strings.measure_in, &inputs, &mut self.measure_pair.1, "measure-in");
@@ -3394,6 +3409,45 @@ fn settings_menu_item(ui: &mut Ui, glyph: &str, name: &str, chosen: bool) -> egu
 const AUTHOR_URL: &str = "https://t.me/OXOPOHA_1";
 /// Where the program's source is.
 const REPOSITORY_URL: &str = "https://github.com/OXOPOHA-1/OXO-LineMix";
+
+/// Where the controls of a settings row begin, from its left edge.
+const SETTING_LABEL_WIDTH: f32 = 160.0;
+
+/// A row of the settings: what it is on the left, and what it does when the
+/// pointer rests on that, if `hint` says; returns the room for its control
+/// on the right.
+fn setting_row(ui: &mut Ui, label: &str, hint: &str) -> Rect {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let width = SETTING_LABEL_WIDTH - 12.0;
+    let galley = widgets::elided(ui, label, theme::text(13.5), theme::col().text, width);
+    let at = pos2(row.left(), row.center().y - galley.size().y / 2.0);
+    let label_rect = Rect::from_min_size(at, galley.size());
+    ui.painter().galley(at, galley, theme::col().text);
+    if !hint.is_empty() {
+        ui.interact(label_rect, ui.scope_id().with(("setting-hint", label)), Sense::hover()).on_hover_text(hint);
+    }
+    Rect::from_min_max(pos2(row.left() + SETTING_LABEL_WIDTH, row.top()), row.max)
+}
+
+/// A volume slider filling `rect`, with the percentage at its end.
+fn volume_control(ui: &mut Ui, rect: Rect, id: egui::Id, gain: &mut f32) -> bool {
+    let slider = Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 7.0), pos2(rect.right() - 48.0, rect.bottom() - 7.0));
+    let changed = widgets::volume_slider(ui, slider, id, gain, theme::col().control, false);
+    let percent = format!("{:.0}%", widgets::gain_to_volume(*gain) * 100.0);
+    ui.painter().text(rect.right_center(), Align2::RIGHT_CENTER, percent, theme::text(12.5), theme::col().text_dim);
+    changed
+}
+
+/// The name of a group of settings rows, with what the group is for when the
+/// pointer rests on it, if `hint` says.
+fn settings_heading(ui: &mut Ui, title: &str, hint: &str) {
+    ui.add_space(4.0);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+    let label = ui.painter().text(row.left_center(), Align2::LEFT_CENTER, title.to_uppercase(), theme::strong(10.5), theme::col().text_faint);
+    if !hint.is_empty() {
+        ui.interact(label, ui.scope_id().with(("heading-hint", title)), Sense::hover()).on_hover_text(hint);
+    }
+}
 
 /// A thin line between two rows of a settings group.
 fn settings_divider(ui: &mut Ui) {

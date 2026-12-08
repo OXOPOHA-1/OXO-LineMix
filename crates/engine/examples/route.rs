@@ -184,7 +184,7 @@ fn run(seconds: u64, routes: &[String]) {
             Some(existing) => existing.id,
             None => {
                 let sink_id = id(sink, &mut names);
-                graph.sinks.push(SinkSpec { id: sink_id, kind, gain: 1.0, muted: false, fx: Default::default() });
+                graph.sinks.push(SinkSpec { id: sink_id, kind, gain: 1.0, muted: false, fx: Default::default(), sleeps_with: None });
                 sink_id
             }
         };

@@ -3,9 +3,8 @@
 //! heard many times a day, so they are short, quiet and soft: a rise for
 //! "on" and a fall for "off" is all they say.
 //!
-//! The sounds are made here, except "classic" (a pair made earlier, kept
-//! as it was) and the user's own files. `CuePlayer` plays them on the
-//! device where lines are listened to, never into a line.
+//! The sounds are made here, except the user's own files. `CuePlayer` plays
+//! them on the device where lines are listened to, never into a line.
 
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
@@ -22,18 +21,18 @@ pub enum CueStyle {
     Soft,
     /// A drop of water: one note gliding up or down.
     Drop,
-    /// A low, round bubble.
-    Bubble,
-    /// An earlier pair, kept as it was: the one heard unless another is chosen.
+    /// A low, round bubble: the one heard unless another is chosen. An
+    /// earlier recorded pair, since dropped, is read as this.
     #[default]
-    Classic,
+    #[serde(alias = "classic")]
+    Bubble,
     /// The user's own two files.
     Custom,
 }
 
 impl CueStyle {
     /// The styles made here, in the order they are offered.
-    pub const ALL: [CueStyle; 6] = [CueStyle::Tick, CueStyle::Soft, CueStyle::Drop, CueStyle::Bubble, CueStyle::Classic, CueStyle::Custom];
+    pub const ALL: [CueStyle; 5] = [CueStyle::Tick, CueStyle::Soft, CueStyle::Drop, CueStyle::Bubble, CueStyle::Custom];
 }
 
 /// A sound ready to play: mono, at its own rate.
@@ -58,7 +57,6 @@ pub fn cue_sound(style: CueStyle, on: bool) -> Option<Arc<CueSound>> {
         CueStyle::Soft => soft(on),
         CueStyle::Drop => drop_note(on),
         CueStyle::Bubble => bubble(on),
-        CueStyle::Classic => classic(on),
         CueStyle::Custom => return None,
     };
     Some(Arc::new(CueSound { rate: RATE, samples }))
@@ -203,13 +201,6 @@ fn bubble(on: bool) -> Vec<f32> {
     to_peak(out).into_iter().map(|value| value * 1.4).collect()
 }
 
-/// The earlier pair, as 16-bit mono at 48 kHz.
-fn classic(on: bool) -> Vec<f32> {
-    let bytes: &[u8] = if on { include_bytes!("../assets/cue/classic-on.pcm") } else { include_bytes!("../assets/cue/classic-off.pcm") };
-    let samples = bytes.chunks_exact(2).map(|pair| i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0).collect();
-    trimmed(samples)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,18 +226,15 @@ mod tests {
 
     #[test]
     fn on_and_off_differ() {
-        for style in [CueStyle::Tick, CueStyle::Soft, CueStyle::Drop, CueStyle::Bubble, CueStyle::Classic] {
+        for style in [CueStyle::Tick, CueStyle::Soft, CueStyle::Drop, CueStyle::Bubble] {
             assert_ne!(cue_sound(style, true), cue_sound(style, false), "{style:?}");
         }
     }
 
     #[test]
-    fn the_classic_pair_answers_at_once() {
-        // The files began with a pause of an encoder's; it is cut away.
-        for on in [true, false] {
-            let sound = cue_sound(CueStyle::Classic, on).unwrap();
-            let first = sound.samples.iter().position(|value| value.abs() > 0.003).unwrap();
-            assert!(first < 100, "starts after {first} samples");
-        }
+    fn the_dropped_pair_is_read_as_the_bubble() {
+        let style: CueStyle = serde_json::from_str("\"classic\"").unwrap();
+        assert_eq!(style, CueStyle::Bubble);
+        assert_eq!(CueStyle::default(), CueStyle::Bubble);
     }
 }

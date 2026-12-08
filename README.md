@@ -18,7 +18,7 @@ An audio router for Windows: microphones, programs and devices into any outputs 
 ## ✦ What it does
 
 - **Any source.** A microphone, a single program, or everything playing on a device.
-- **Virtual cables.** Up to 16, up to 192 kHz and 24 bits. Other programs see them as an ordinary mic and speakers.
+- **Virtual cables.** Up to 16, up to 192 kHz and 24 bits. Other programs see them as an ordinary mic and speakers. A cable nothing uses puts no load on the system.
 - **Effects.** Noise suppression, EQ, Equaliser+ (EQ, gate, compressor and noise reduction on the spectrum in one), compressor, limiter, de-esser, gate, echo, reverb, voice and pitch changes and more, plus VST2/VST3 plugins.
 - **Processing.** Sound is processed once and goes to several places at the same time. Switch between different versions of the processing with a key.
 - **Soundboard.** Sounds on keys straight into a line, five ways of playing.
@@ -36,7 +36,7 @@ An audio router for Windows: microphones, programs and devices into any outputs 
 
 Windows 10 (2004 or newer) or 11, 64-bit.
 
-1. Download **`OXO-LineMix-Setup-1.0.1.exe`** from the [latest release](../../releases/latest) and run it.
+1. Download **`OXO-LineMix-Setup-1.0.2.exe`** from the [latest release](../../releases/latest) and run it.
 2. Pick a folder. *Program Files* by default.
 3. Install the cable driver now, or later from the **Cables** window.
 
@@ -46,7 +46,7 @@ Windows 10 (2004 or newer) or 11, 64-bit.
 > [!NOTE]
 > Windows may show SmartScreen because the installer is not code-signed: *More info → Run anyway*.
 
-Without installing: `OXO-LineMix-1.0.1-portable.zip` from the same release. To remove: *Settings → Apps → OXO LineMix*.
+Without installing: `OXO-LineMix-1.0.2-portable.zip` from the same release. To remove: *Settings → Apps → OXO LineMix*.
 
 ## ⌁ Getting started
 

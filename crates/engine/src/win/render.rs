@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use windows::Win32::Media::Audio::{
@@ -17,7 +17,7 @@ use super::format::{self, StreamFormat};
 use super::{ComGuard, Event, OpenError, ProAudioPriority, Wake, devices, wait_audio_or_stop};
 use crate::dsp::{CHANNELS, Guard, OverloadNote, Ramp};
 use crate::fx::ChainState;
-use crate::pipe::{FeedRx, FeedTx, SinkShared};
+use crate::pipe::{FeedRx, FeedTx, SinkShared, Waker};
 
 pub(crate) enum RenderCmd {
     AddFeed(Box<FeedRx>),
@@ -162,6 +162,7 @@ fn run(
     log::info!("render {endpoint} started: {} Hz, {} channels", stream.format.rate, stream.format.channels);
 
     let _priority = ProAudioPriority::enter();
+    let rate = stream.format.rate;
     let capacity = stream.buffer_frames as usize * CHANNELS;
     let mut mix = vec![0.0f32; capacity];
     let mut scratch = vec![0.0f32; capacity];
@@ -172,11 +173,32 @@ fn run(
     let mut guard = Guard::new(stream.format.rate);
     let mut overload = OverloadNote::new(format!("output {endpoint}"));
     let mut tap: Option<FeedTx> = None;
+    // Sleeping: the stream is closed because nobody records what it plays
+    // (see `pipe::Demand`), so that Windows stops sending sound to the
+    // device altogether; a program that starts recording wakes it here.
+    let Ok(wake) = Event::new().map(Arc::new) else {
+        unsafe {
+            let _ = stream.client.Stop();
+        }
+        return false;
+    };
+    let waker: Waker = {
+        let wake = wake.clone();
+        Arc::new(move || wake.set())
+    };
+    shared.demand.subscribe(&waker);
+    let mut stream = Some(stream);
+    let mut unwanted_since: Option<Instant> = None;
+    // The device is empty after a start: that is no gap.
+    let mut fresh = true;
 
     let stopped_by_owner = loop {
-        match wait_audio_or_stop(&stream.event, stop, 200) {
-            Wake::Stop => break true,
-            Wake::Audio | Wake::Timeout => {}
+        let woke = match &stream {
+            Some(stream) => wait_audio_or_stop(&stream.event, stop, 200),
+            None => wait_audio_or_stop(&wake, stop, 200),
+        };
+        if let Wake::Stop = woke {
+            break true;
         }
         while let Ok(command) = commands.try_recv() {
             match command {
@@ -190,18 +212,81 @@ fn run(
             tap = None;
         }
 
+        // Somebody listening in on this mix wants it too.
+        let unwanted = shared.demand.unwanted() && tap.is_none();
+        if !unwanted {
+            unwanted_since = None;
+        } else if unwanted_since.is_none() {
+            unwanted_since = Some(Instant::now());
+        }
+        if unwanted_since.is_some_and(|since| since.elapsed() >= SLEEP_AFTER)
+            && let Some(open) = stream.take()
+        {
+            unsafe {
+                let _ = open.client.Stop();
+            }
+            drop(open);
+            shared.demand.set_asleep(true);
+            log::info!("render {endpoint} sleeps: nothing records from it");
+            continue;
+        }
+        let stream = match &mut stream {
+            Some(stream) => &*stream,
+            None if unwanted => continue,
+            None => {
+                // Everything queued is old: the lines start over and fade in.
+                for feed in &mut feeds {
+                    feed.restart();
+                }
+                chain.clear();
+                let woken = match unsafe { open(endpoint) } {
+                    Ok(woken) if woken.format.rate == rate => woken,
+                    // The device was set to another rate meanwhile: the
+                    // lines into it have to be built anew.
+                    Ok(_) => break false,
+                    Err(error) => {
+                        log::info!("render {endpoint} could not wake: {error:?}");
+                        break false;
+                    }
+                };
+                let room = woken.buffer_frames as usize * CHANNELS;
+                if room > mix.len() {
+                    mix.resize(room, 0.0);
+                    scratch.resize(room, 0.0);
+                }
+                if let Err(error) = unsafe { woken.client.Start() } {
+                    log::info!("render {endpoint} could not wake: {}", error.message());
+                    break false;
+                }
+                fresh = true;
+                shared.demand.set_asleep(false);
+                log::info!("render {endpoint} woke");
+                &*stream.insert(woken)
+            }
+        };
+
         let mut state =
             Mixer { mix: &mut mix, scratch: &mut scratch, gain: &mut gain, chain: &mut chain, guard: &mut guard, overload: &mut overload };
-        if unsafe { fill(&stream, shared, &mut feeds, &mut state, tap.as_mut()) }.is_err() {
+        if unsafe { fill(stream, shared, &mut feeds, &mut state, tap.as_mut(), fresh) }.is_err() {
             break false;
         }
+        fresh = false;
     };
 
-    unsafe {
-        let _ = stream.client.Stop();
+    if let Some(stream) = stream {
+        unsafe {
+            let _ = stream.client.Stop();
+        }
     }
+    // The lines into it are no longer held back by its sleep.
+    shared.demand.set_asleep(false);
     stopped_by_owner
 }
+
+/// How long nobody has to record from a cable before the output into it
+/// sleeps: a program that stops and starts again at once (one voice
+/// message after another) finds it awake.
+const SLEEP_AFTER: Duration = Duration::from_secs(3);
 
 /// The render thread's working memory.
 struct Mixer<'a> {
@@ -222,11 +307,13 @@ unsafe fn fill(
     feeds: &mut [FeedRx],
     state: &mut Mixer,
     tap: Option<&mut FeedTx>,
+    fresh: bool,
 ) -> windows::core::Result<()> {
     unsafe {
         let padding = stream.client.GetCurrentPadding()?;
-        // Nothing left in the device: it played a gap before this fill.
-        if padding == 0 {
+        // Nothing left in the device: it played a gap before this fill
+        // (unless it has only just started).
+        if padding == 0 && !fresh {
             shared.health.glitch("an output ran dry: it was not filled in time");
         }
         let frames = stream.buffer_frames.saturating_sub(padding) as usize;

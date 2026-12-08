@@ -102,6 +102,8 @@ type CueKey = (linemix_engine::CueStyle, Option<String>, Option<String>);
 /// The devices there are, by direction, and the default one of each.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Present {
+    /// The render endpoints of LineMix's own cables, with the cable's number.
+    cables: HashMap<String, u32>,
     capture: std::collections::HashSet<String>,
     render: std::collections::HashSet<String>,
     default_capture: Option<String>,
@@ -111,11 +113,25 @@ pub struct Present {
 impl Present {
     /// From the list Windows gave. A default that is one of LineMix's own
     /// cables is no fallback: sound would go round in a circle.
-    pub fn of(devices: &[linemix_engine::DeviceInfo], cable_names: &[&str]) -> Self {
+    /// `cables` are the cables' numbers and USB serial numbers;
+    /// `serial_of` gives the serial of the cable an endpoint belongs to.
+    pub fn of(devices: &[linemix_engine::DeviceInfo], cables: &[(u32, String)], serial_of: impl Fn(&str) -> Option<String>) -> Self {
         use linemix_engine::Flow;
-        let is_cable = |device: &linemix_engine::DeviceInfo| cable_names.contains(&device.adapter.as_str());
+        let cable_of = |device: &linemix_engine::DeviceInfo| {
+            let serial = serial_of(&device.id)?;
+            cables.iter().find(|(_, own)| own.eq_ignore_ascii_case(&serial)).map(|(id, _)| *id)
+        };
+        // Looking a device up takes a walk through Windows' device tree:
+        // none is needed without cables.
+        let owned: HashMap<&str, u32> = if cables.is_empty() {
+            HashMap::new()
+        } else {
+            devices.iter().filter_map(|d| cable_of(d).map(|id| (d.id.as_str(), id))).collect()
+        };
+        let is_cable = |device: &linemix_engine::DeviceInfo| owned.contains_key(device.id.as_str());
         let default = |flow: Flow| devices.iter().find(|d| d.flow == flow && d.is_default && !is_cable(d)).map(|d| d.id.clone());
         Self {
+            cables: devices.iter().filter(|d| d.flow == Flow::Render).filter_map(|d| owned.get(d.id.as_str()).map(|id| (d.id.clone(), *id))).collect(),
             capture: devices.iter().filter(|d| d.flow == Flow::Capture).map(|d| d.id.clone()).collect(),
             render: devices.iter().filter(|d| d.flow == Flow::Render).map(|d| d.id.clone()).collect(),
             default_capture: default(Flow::Capture),
@@ -241,14 +257,22 @@ impl Core {
         }
         let mut graph = graph_spec(&self.config, &self.keys, self.listen);
         self.on_fallback = self.present.as_ref().map(|present| use_fallbacks(&self.config, &mut graph, present)).unwrap_or_default();
+        if !self.config.settings.keep_cables_awake
+            && let Some(present) = &self.present
+        {
+            for sink in &mut graph.sinks {
+                let SinkKind::Device { endpoint } = &sink.kind;
+                sink.sleeps_with = present.cables.get(endpoint).copied();
+            }
+        }
         self.engine.apply(&graph);
     }
 
     /// Tell what devices Windows has now (at start and on every change):
     /// lines that fall back to the default device follow.
     pub fn set_devices(&mut self, devices: &[linemix_engine::DeviceInfo]) {
-        let names: Vec<&str> = self.config.cables.iter().map(|cable| cable.name.as_str()).collect();
-        let present = Present::of(devices, &names);
+        let cables: Vec<(u32, String)> = self.config.cables.iter().map(|cable| (cable.id, crate::cables::serial_of(cable))).collect();
+        let present = Present::of(devices, &cables, linemix_cable::defaults::cable_serial_of);
         if self.present.as_ref() != Some(&present) {
             self.present = Some(present);
             self.push_to_engine();
@@ -1213,6 +1237,7 @@ pub fn graph_spec(config: &Config, keys: &Hotkeys, listen: Option<ListenTarget>)
                 gain: s.gain,
                 muted: keys.muted(s.id, s.muted, &s.hotkey),
                 fx: held_effects(&s.fx, keys),
+                sleeps_with: None,
             })
             .collect(),
         links: config
@@ -1244,6 +1269,7 @@ pub fn graph_spec(config: &Config, keys: &Hotkeys, listen: Option<ListenTarget>)
             endpoint: config.settings.listen_device.clone(),
             gain: config.settings.listen_gain,
         }),
+        sources_stay_awake: config.settings.keep_sources_awake,
     }
 }
 
@@ -1282,7 +1308,7 @@ mod tests {
             device("speakers", Flow::Render, "Realtek", true),
         ];
         let mut graph = graph_spec(&config, &Hotkeys::default(), None);
-        let used = use_fallbacks(&config, &mut graph, &Present::of(&devices, &[]));
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&devices, &[], |_| None));
         assert_eq!(used.get(&1).map(String::as_str), Some("backup-mic"));
         // Outputs do not fall back; one that does not fall back stays where it is, waiting.
         assert!(!used.contains_key(&3) && !used.contains_key(&2));
@@ -1291,18 +1317,23 @@ mod tests {
         // The backup away too: Windows' default microphone.
         let without_backup = [device("built-in-mic", Flow::Capture, "Realtek", true)];
         let mut graph = graph_spec(&config, &Hotkeys::default(), None);
-        let used = use_fallbacks(&config, &mut graph, &Present::of(&without_backup, &[]));
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&without_backup, &[], |_| None));
         assert_eq!(used.get(&1).map(String::as_str), Some("built-in-mic"));
         // Back again: its own device.
         let back = [device("usb-mic", Flow::Capture, "USB", false), device("backup-mic", Flow::Capture, "USB", false)];
         let mut graph = graph_spec(&config, &Hotkeys::default(), None);
-        let used = use_fallbacks(&config, &mut graph, &Present::of(&back, &[]));
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&back, &[], |_| None));
         assert!(!used.contains_key(&1));
-        // A LineMix cable as Windows' default is never a fallback.
-        let cable_default = [device("cable-mic", Flow::Capture, "Stream", true)];
+        // A LineMix cable as Windows' default is never a fallback, whatever
+        // Windows calls it: it is known by its USB serial number.
+        let cable_default = [device("cable-mic", Flow::Capture, "2- Stream", true), device("cable-out", Flow::Render, "Realtek", true)];
+        let serial_of = |id: &str| id.starts_with("cable-").then(|| "LMX0000000000AB".to_owned());
+        let present = Present::of(&cable_default, &[(7, "LMX0000000000AB".into())], serial_of);
         let mut graph = graph_spec(&config, &Hotkeys::default(), None);
-        let used = use_fallbacks(&config, &mut graph, &Present::of(&cable_default, &["Stream"]));
+        let used = use_fallbacks(&config, &mut graph, &present);
         assert!(!used.contains_key(&1));
+        // Its output is known as the cable's, by number.
+        assert_eq!(present.cables.get("cable-out"), Some(&7));
     }
 
     /// A microphone, an output, three blocks on the microphone all into the

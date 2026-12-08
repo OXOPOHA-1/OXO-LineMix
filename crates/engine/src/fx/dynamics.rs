@@ -12,7 +12,6 @@ use super::{Effect, Processor, Readings};
 use crate::dsp::CHANNELS;
 use crate::keys;
 use crate::model::Id;
-use std::sync::Arc;
 
 /// Longest look-ahead a limiter can be given.
 pub const MAX_LOOKAHEAD_MS: f32 = 20.0;
@@ -140,7 +139,7 @@ pub(crate) struct GateUnit {
     sample_rate: f32,
     spec: GateSpec,
     /// The level of the source this gate follows, if not its own line.
-    key: Option<Arc<keys::KeyCell>>,
+    key: Option<keys::Follow>,
     open_at: f32,
     close_at: f32,
     floor: f32,
@@ -200,7 +199,7 @@ impl GateUnit {
     fn configure(&mut self, spec: &GateSpec) {
         let spec = spec.sanitised();
         if spec.key != self.spec.key || spec.key.is_some() != self.key.is_some() {
-            self.key = spec.key.map(keys::level_of);
+            self.key = spec.key.map(keys::follow);
         }
         set_detector(&mut self.detector, [self.spec.detector_hp_hz, self.spec.detector_lp_hz], [spec.detector_hp_hz, spec.detector_lp_hz], self.sample_rate);
         self.delay.set_frames(frames_for(spec.lookahead_ms, self.sample_rate));
@@ -592,7 +591,7 @@ pub(crate) struct CompressorUnit {
     sample_rate: f32,
     spec: CompressorSpec,
     /// The level of the source this compressor measures, if not its own line.
-    key: Option<Arc<keys::KeyCell>>,
+    key: Option<keys::Follow>,
     /// Below this linear level the curve is flat and no logarithm is needed.
     curve_start: f32,
     attack: f32,
@@ -659,7 +658,7 @@ impl CompressorUnit {
     fn configure(&mut self, spec: &CompressorSpec) {
         let spec = spec.sanitised();
         if spec.key != self.spec.key || spec.key.is_some() != self.key.is_some() {
-            self.key = spec.key.map(keys::level_of);
+            self.key = spec.key.map(keys::follow);
         }
         let factor = spec.oversampling.factor();
         // A new rate: every time constant and filter is worked out afresh,

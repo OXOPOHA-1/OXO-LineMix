@@ -367,6 +367,13 @@ impl Ramp {
         }
     }
 
+    /// Be at `value` at once, at rest.
+    pub fn jump(&mut self, value: f32) {
+        self.current = value;
+        self.target = value;
+        self.step = 0.0;
+    }
+
     /// The gain right now.
     pub fn value(&self) -> f32 {
         self.current

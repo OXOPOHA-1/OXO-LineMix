@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crossbeam_channel::{Sender, unbounded};
-use linemix_cable::{CableHost, CableSpec, Insert, InsertFactory, attach, defaults};
+use linemix_cable::{CableHost, CableSpec, Insert, InsertFactory, RecordingWatch, attach, defaults};
 use linemix_engine::dsp::{Guard, OverloadNote};
 use linemix_engine::{ChainShared, ChainSpec, ChainState};
 use parking_lot::Mutex;
@@ -74,11 +74,26 @@ pub struct Cables {
     chains: Chains,
 }
 
+/// What a cable of the configuration is plugged in as.
+fn spec_of(cable: &config::Cable) -> CableSpec {
+    // Never the prompt mode: measured, it saves about 10 ms at rest but
+    // clicks as soon as the computer is moderately busy.
+    CableSpec { id: cable.id, name: cable.name.clone(), quality: cable.quality.into(), prompt: false }
+}
+
+/// The USB serial number Windows knows cable `cable` by: what its devices
+/// are recognised by (see `linemix_cable::defaults::cable_serial_of`).
+pub fn serial_of(cable: &config::Cable) -> String {
+    spec_of(cable).serial()
+}
+
 /// Page the driver that cables need can be downloaded from.
 pub const DRIVER_URL: &str = "https://github.com/vadimgrn/usbip-win2/releases/latest";
 
 impl Cables {
-    pub fn new(signals: Arc<Signals>) -> Self {
+    /// `recording` is told, by cable number, whenever a program starts or
+    /// stops recording from a cable.
+    pub fn new(signals: Arc<Signals>, recording: Arc<dyn Fn(u32, bool) + Send + Sync>) -> Self {
         let (requests, inbox) = unbounded::<Request>();
         let status = Arc::new(Mutex::new(Status::default()));
         let chains = Chains::default();
@@ -86,7 +101,7 @@ impl Cables {
             let status = status.clone();
             let chains = chains.clone();
             move || {
-                let mut worker = Worker { host: None, hub_ports: HashMap::new(), status, signals, chains };
+                let mut worker = Worker { host: None, hub_ports: HashMap::new(), status, signals, chains, recording };
                 while let Ok(first) = inbox.recv() {
                     // Only the latest list matters; a refresh is implied by
                     // every sync.
@@ -157,12 +172,7 @@ impl Cables {
         let wanted = cables
             .iter()
             .filter(|cable| cable.enabled)
-            .map(|cable| {
-                // Never the prompt mode: measured, it saves about 10 ms at rest
-                // but clicks as soon as the computer is moderately busy.
-                let spec = CableSpec { id: cable.id, name: cable.name.clone(), quality: cable.quality.into(), prompt: false };
-                (spec, cable.default_roles)
-            })
+            .map(|cable| (spec_of(cable), cable.default_roles))
             .collect();
         let _ = self.requests.send(Request::Sync(wanted));
     }
@@ -189,6 +199,7 @@ struct Worker {
     status: Arc<Mutex<Status>>,
     signals: Arc<Signals>,
     chains: Chains,
+    recording: Arc<dyn Fn(u32, bool) + Send + Sync>,
 }
 
 impl Worker {
@@ -214,7 +225,7 @@ impl Worker {
             .list()
             .into_iter()
             .filter(|cable| cable.attached)
-            .map(|cable| (cable.spec.id, defaults::held_by(&cable.spec.name)))
+            .map(|cable| (cable.spec.id, defaults::held_by(&cable.spec.serial())))
             .collect();
         let mut status = self.status.lock();
         for (id, roles) in held {
@@ -254,13 +265,13 @@ impl Worker {
                 if cable.attached {
                     // It may be plugged straight back in with new settings;
                     // let Windows finish removing the old one first.
-                    attach::wait_gone(&cable.spec.name);
+                    attach::wait_gone(&cable.spec.serial());
                 }
             }
         }
 
         for (spec, keep) in wanted {
-            let (id, quality, name) = (spec.id, spec.quality, spec.name.clone());
+            let (id, quality, name, serial) = (spec.id, spec.quality, spec.name.clone(), spec.serial());
             let busid = host.add(spec);
             // The cable runs its effect chain on whatever passes through.
             let shared = self.chains.lock().entry(id).or_default().clone();
@@ -271,12 +282,15 @@ impl Worker {
                 Box::new(CableFx { shared: shared.clone(), state, guard: Guard::new(rate), overload: OverloadNote::new(place.clone()) })
             });
             host.set_insert(id, Some(factory));
+            let recording = self.recording.clone();
+            let watch: RecordingWatch = Arc::new(move |on| recording(id, on));
+            host.set_watch(id, Some(watch));
             if host.list().iter().any(|cable| cable.spec.id == id && cable.attached) {
                 self.set(id, Some(CableState::On));
                 continue;
             }
             self.set(id, Some(CableState::Starting));
-            match attach::plug(host.port(), &busid, &name, quality, keep) {
+            match attach::plug(host.port(), &busid, &serial, quality, keep) {
                 Ok(port) => {
                     self.hub_ports.insert(id, port);
                     self.set(id, Some(CableState::On));

@@ -109,6 +109,9 @@ pub struct SinkSpec {
     pub muted: bool,
     /// Effects applied to the finished mix on its way to the device.
     pub fx: ChainSpec,
+    /// The LineMix cable this output plays into, when it is to sleep while
+    /// no program records from that cable (see [`crate::Engine::cable_recording`]).
+    pub sleeps_with: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -180,11 +183,21 @@ pub struct GraphSpec {
     /// milliseconds. Lower is snappier, higher survives more scheduling jitter.
     pub latency_ms: u32,
     pub listen: Option<ListenSpec>,
+    /// Sources keep running while everything they feed sleeps (see
+    /// [`SinkSpec::sleeps_with`]).
+    pub sources_stay_awake: bool,
 }
 
 impl Default for GraphSpec {
     fn default() -> Self {
-        Self { sources: Vec::new(), sinks: Vec::new(), links: Vec::new(), latency_ms: DEFAULT_LATENCY_MS, listen: None }
+        Self {
+            sources: Vec::new(),
+            sinks: Vec::new(),
+            links: Vec::new(),
+            latency_ms: DEFAULT_LATENCY_MS,
+            listen: None,
+            sources_stay_awake: false,
+        }
     }
 }
 

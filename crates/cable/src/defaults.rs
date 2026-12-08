@@ -16,17 +16,21 @@
 //! cable's own on every plug-in ([`set_format_of_cable`]).
 //!
 //! For putting defaults back, the newcomer is recognised by not having been
-//! there before, rather than by its name, which Windows is free to decorate.
-//! A format is only ever set on endpoints whose adapter carries the cable's
-//! name, so that nothing else plugged in meanwhile is touched.
+//! there before. A cable's own endpoints are recognised by the serial number
+//! of the USB device they belong to ([`cable_serial_of`]), never by name:
+//! Windows is free to decorate a name ("2- Cable"), and another device may
+//! carry the same one. So a format is only ever set on the cable itself, and
+//! nothing else plugged in meanwhile is touched.
 
-use windows::Win32::Devices::FunctionDiscovery::PKEY_DeviceInterface_FriendlyName;
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS, MAX_DEVICE_ID_LEN,
+};
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
     eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -115,22 +119,52 @@ unsafe fn id_of(device: &IMMDevice) -> Option<String> {
     }
 }
 
-/// Name of the adapter an endpoint belongs to; for a cable, the cable's name.
-unsafe fn adapter_of(device: &IMMDevice) -> Option<String> {
+/// The serial number of the LineMix cable that audio endpoint `endpoint` (an
+/// id as Windows gives it) belongs to; `None` for an endpoint of anything
+/// else. Each cable has its own (`CableSpec::serial`), so this tells cables
+/// apart whatever Windows calls them.
+pub fn cable_serial_of(endpoint: &str) -> Option<String> {
+    let path: Vec<u16> = format!("SWD\\MMDEVAPI\\{endpoint}").encode_utf16().chain(std::iter::once(0)).collect();
+    let mut node = 0u32;
     unsafe {
-        let store = device.OpenPropertyStore(STGM_READ).ok()?;
-        store.GetValue(&PKEY_DeviceInterface_FriendlyName).ok().map(|value| value.to_string())
+        if CM_Locate_DevNodeW(&mut node, PCWSTR(path.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+            return None;
+        }
+        // Above the endpoint: the USB interface it is on, then the device.
+        for _ in 0..4 {
+            let mut parent = 0u32;
+            if CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS {
+                return None;
+            }
+            node = parent;
+            let mut buffer = [0u16; MAX_DEVICE_ID_LEN as usize + 1];
+            if CM_Get_Device_IDW(node, &mut buffer, 0) != CR_SUCCESS {
+                return None;
+            }
+            let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            if let Some(serial) = serial_in(&String::from_utf16_lossy(&buffer[..end])) {
+                return Some(serial);
+            }
+        }
     }
+    None
 }
 
-/// Whether an endpoint's adapter name is that of the cable called `name`.
-/// Windows numbers same-named devices ("2- Cable"), so allow that prefix.
-fn is_adapter(adapter: &str, name: &str) -> bool {
-    match adapter.strip_suffix(name) {
-        Some("") => true,
-        Some(prefix) => prefix.strip_suffix("- ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
-        None => false,
-    }
+/// The serial number in the instance id of a LineMix cable's USB device
+/// ("USB\VID_1209&PID_0001\LMX…"); `None` for anything else, the
+/// cable's interfaces included.
+fn serial_in(instance: &str) -> Option<String> {
+    let mut parts = instance.split('\\');
+    let (bus, hardware, serial) = (parts.next()?, parts.next()?, parts.next()?);
+    let ours = [crate::uac1::PRODUCT_ID, crate::uac2::PRODUCT_ID]
+        .into_iter()
+        .any(|product| hardware.eq_ignore_ascii_case(&format!("VID_{:04X}&PID_{product:04X}", crate::uac1::VENDOR_ID)));
+    (bus.eq_ignore_ascii_case("USB") && ours && parts.next().is_none() && !serial.is_empty()).then(|| serial.to_owned())
+}
+
+/// Whether `device` is an endpoint of the cable whose serial is `serial`.
+unsafe fn is_of_cable(device: &IMMDevice, serial: &str) -> bool {
+    unsafe { id_of(device) }.and_then(|id| cable_serial_of(&id)).is_some_and(|own| own.eq_ignore_ascii_case(serial))
 }
 
 /// The audio endpoints at one moment: who is default, and who exists.
@@ -169,8 +203,8 @@ pub fn snapshot() -> Defaults {
     Defaults { roles, live }
 }
 
-/// How many live endpoints belong to the cable called `name`.
-pub fn live_endpoints(name: &str) -> usize {
+/// How many live endpoints belong to the cable whose serial is `serial`.
+pub fn live_endpoints(serial: &str) -> usize {
     let _com = Com::new();
     let Ok(enumerator) = enumerator() else { return 0 };
     let mut count = 0;
@@ -179,7 +213,7 @@ pub fn live_endpoints(name: &str) -> usize {
             let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
             for index in 0..collection.GetCount().unwrap_or(0) {
                 if let Ok(device) = collection.Item(index)
-                    && adapter_of(&device).is_some_and(|adapter| is_adapter(&adapter, name))
+                    && is_of_cable(&device, serial)
                 {
                     count += 1;
                 }
@@ -197,9 +231,9 @@ pub fn arrived_since(before: &Defaults) -> usize {
     live_ids(&enumerator).iter().filter(|id| !before.live.contains(id)).count()
 }
 
-/// Which default roles endpoints of the adapter called `name` hold right
+/// Which default roles endpoints of the cable whose serial is `serial` hold right
 /// now, as a bit per role.
-pub fn held_by(name: &str) -> u8 {
+pub fn held_by(serial: &str) -> u8 {
     let _com = Com::new();
     let Ok(enumerator) = enumerator() else { return 0 };
     let mut held = 0;
@@ -208,8 +242,7 @@ pub fn held_by(name: &str) -> u8 {
             enumerator
                 .GetDefaultAudioEndpoint(flow, role)
                 .ok()
-                .and_then(|device| adapter_of(&device))
-                .is_some_and(|adapter| is_adapter(&adapter, name))
+                .is_some_and(|device| is_of_cable(&device, serial))
         };
         if holds {
             held |= 1 << bit;
@@ -252,14 +285,14 @@ pub fn restore_taken(before: &Defaults, keep: u8) -> usize {
     restored
 }
 
-/// Tell Windows to run the endpoints of the cable called `name` at `rate` Hz,
+/// Tell Windows to run the endpoints of the cable whose serial is `serial` at `rate` Hz,
 /// stereo, `sample_bytes` bytes per sample. Returns how many endpoints
 /// accepted it.
 ///
-/// Only endpoints whose adapter is the cable are touched, not everything
+/// Only the cable's own endpoints are touched, not everything
 /// that appeared while it was being plugged in: a headset plugged in at the
 /// same moment would otherwise have its own format overwritten.
-pub fn set_format_of_cable(name: &str, rate: u32, sample_bytes: usize) -> usize {
+pub fn set_format_of_cable(serial: &str, rate: u32, sample_bytes: usize) -> usize {
     const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
     const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
     let extensible = |bytes: u16, subformat: GUID| WAVEFORMATEXTENSIBLE {
@@ -291,7 +324,7 @@ pub fn set_format_of_cable(name: &str, rate: u32, sample_bytes: usize) -> usize 
             let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
             for index in 0..collection.GetCount().unwrap_or(0) {
                 let Ok(device) = collection.Item(index) else { continue };
-                if adapter_of(&device).is_some_and(|adapter| is_adapter(&adapter, name))
+                if is_of_cable(&device, serial)
                     && let Some(id) = id_of(&device)
                     && !targets.contains(&id)
                 {
@@ -312,4 +345,21 @@ pub fn set_format_of_cable(name: &str, rate: u32, sample_bytes: usize) -> usize 
         }
     }
     accepted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_cables_own_usb_device_gives_its_serial() {
+        let device = |text: &str| text.replace('/', "\\");
+        assert_eq!(serial_in(&device("USB/VID_1209&PID_0001/LMX60C0C1819ECE")).as_deref(), Some("LMX60C0C1819ECE"));
+        assert_eq!(serial_in(&device("USB/VID_1209&PID_0002/LMX0123456789AB")).as_deref(), Some("LMX0123456789AB"));
+        // The interface under it, an endpoint, and other devices are not.
+        assert_eq!(serial_in(&device("USB/VID_1209&PID_0001&MI_00/3&32f50b55&0&0000")), None);
+        assert_eq!(serial_in(&device("SWD/MMDEVAPI/{0.0.0.00000000}.{c0b9d626-2a7f-4925-a5de-8819f3b18c10}")), None);
+        assert_eq!(serial_in(&device("USB/VID_046D&PID_0A8F/LMX60C0C1819ECE")), None);
+        assert_eq!(serial_in(&device("USB/ROOT_HUB30/1&2728ef4&0&0")), None);
+    }
 }
