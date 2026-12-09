@@ -71,6 +71,15 @@ struct Recipe {
     /// Overdrive, 1 for none; the level put back after it all.
     drive: f32,
     makeup: f32,
+    /// How the voice moved up is smoothed (see `Psola::shape`): its pulses
+    /// evened out, made from the two each grain falls between, and kept
+    /// from falling below a floor, Hz, by this much of the way.
+    evening: f32,
+    interpolate: bool,
+    floor: f32,
+    floor_strength: f32,
+    /// How long, s, a voice lost at the end of a sound keeps its last pitch.
+    hold: f32,
 }
 
 impl VoiceCharacter {
@@ -103,12 +112,19 @@ impl VoiceCharacter {
             echo_gain: 0.0,
             drive: 1.0,
             makeup: 1.0,
+            evening: 0.0,
+            interpolate: false,
+            floor: 0.0,
+            floor_strength: 0.0,
+            hold: 0.0,
         };
         match self {
             VoiceCharacter::NoCharacter | VoiceCharacter::Own => plain,
             // About ten semitones up (a man's 120 Hz to a woman's 210) with
             // the formants up a little over a fifth.
-            VoiceCharacter::Woman => Recipe { semitones: 10.0, formant: 1.22, ..plain },
+            // Smoothed as a woman's voice is: chosen by ear, against
+            // recordings of a man's voice, over the plain shift.
+            VoiceCharacter::Woman => Recipe { semitones: 10.0, formant: 1.22, evening: 0.8, interpolate: true, floor: 245.0, floor_strength: 0.6, hold: 0.02, ..plain },
             VoiceCharacter::Man => Recipe { semitones: -5.0, formant: 0.86, ..plain },
             VoiceCharacter::Child => Recipe { semitones: 8.0, formant: 1.3, ..plain },
             VoiceCharacter::Giant => Recipe { semitones: -9.0, formant: 0.76, makeup: 1.1, ..plain },
@@ -154,6 +170,8 @@ const PITCH_WINDOW_MS: f32 = 40.0;
 pub const MAX_VOICE_SHIFT: f32 = 12.0;
 /// The most the formants are moved by hand, as a share either way.
 pub const MAX_VOICE_FORMANT: f32 = 0.3;
+/// The slowest autotune gets to a note, ms.
+pub const MAX_TUNE_SPEED_MS: f32 = 400.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -169,11 +187,21 @@ pub struct VoiceSpec {
     /// Plain pitch, semitones: the whole voice higher or lower, its timbre
     /// with it, before any character.
     pub pitch: f32,
+    /// Autotune: how much of the way to the nearest note of the key the
+    /// voice is pulled, 0 (none) to 1.
+    pub tune: f32,
+    /// The key: 0 is C, 11 B; below 0, every note (no key).
+    pub tune_key: i32,
+    /// Minor rather than major.
+    pub tune_minor: bool,
+    /// How fast the voice gets to the note, ms: 0 at once (the hard, robotic
+    /// sound), more for a softer touch.
+    pub tune_speed_ms: f32,
 }
 
 impl Default for VoiceSpec {
     fn default() -> Self {
-        Self { character: VoiceCharacter::NoCharacter, amount: 1.0, shift: 0.0, formant: 0.0, pitch: 0.0 }
+        Self { character: VoiceCharacter::NoCharacter, amount: 1.0, shift: 0.0, formant: 0.0, pitch: 0.0, tune: 0.0, tune_key: -1, tune_minor: false, tune_speed_ms: 20.0 }
     }
 }
 
@@ -183,7 +211,20 @@ impl VoiceSpec {
         let shift = if self.shift.is_finite() { self.shift.clamp(-MAX_VOICE_SHIFT, MAX_VOICE_SHIFT) } else { 0.0 };
         let formant = if self.formant.is_finite() { self.formant.clamp(-MAX_VOICE_FORMANT, MAX_VOICE_FORMANT) } else { 0.0 };
         let pitch = if self.pitch.is_finite() { self.pitch.clamp(-MAX_SEMITONES, MAX_SEMITONES) } else { 0.0 };
-        Self { character: self.character, amount, shift, formant, pitch }
+        let tune = if self.tune.is_finite() { self.tune.clamp(0.0, 1.0) } else { 0.0 };
+        let tune_key = if (0..12).contains(&self.tune_key) { self.tune_key } else { -1 };
+        let tune_speed_ms = if self.tune_speed_ms.is_finite() { self.tune_speed_ms.clamp(0.0, MAX_TUNE_SPEED_MS) } else { 20.0 };
+        Self { character: self.character, amount, shift, formant, pitch, tune, tune_key, tune_minor: self.tune_minor, tune_speed_ms }
+    }
+
+    /// The notes autotune pulls to: a bit for each of the twelve, C first.
+    fn tune_notes(&self) -> u16 {
+        let spec = self.sanitised();
+        if spec.tune_key < 0 {
+            return 0x0fff;
+        }
+        let steps: [u32; 7] = if spec.tune_minor { [0, 2, 3, 5, 7, 8, 10] } else { [0, 2, 4, 5, 7, 9, 11] };
+        steps.iter().fold(0u16, |notes, step| notes | 1 << ((spec.tune_key as u32 + step) % 12))
     }
 
     /// Whether plain pitch is moved.
@@ -196,10 +237,10 @@ impl VoiceSpec {
     fn reworks(&self) -> bool {
         let spec = self.sanitised();
         if spec.character == VoiceCharacter::NoCharacter {
-            return false;
+            return spec.tune > 0.0;
         }
         let recipe = spec.character.recipe();
-        recipe.semitones + spec.shift != 0.0 || recipe.formant * (1.0 + spec.formant) != 1.0 || recipe.monotone > 0.0 || recipe.below_level > 0.0
+        recipe.semitones + spec.shift != 0.0 || recipe.formant * (1.0 + spec.formant) != 1.0 || recipe.monotone > 0.0 || recipe.below_level > 0.0 || spec.tune > 0.0
     }
 
     /// The delay, ms: the reworking's, which is a lowest voice's period and a
@@ -257,6 +298,9 @@ pub(crate) struct VoiceUnit {
     /// Room for the reworked voices, so that nothing is asked for while sound flows.
     moved: Vec<f32>,
     lower: Vec<f32>,
+    /// Which parts ran last time: one woken again is cleared first, or it
+    /// would give out the voice it held from before.
+    awake: [bool; 3],
 }
 
 impl VoiceUnit {
@@ -284,6 +328,7 @@ impl VoiceUnit {
             dry_at: 0,
             moved: Vec::with_capacity(rate as usize / 5 * CHANNELS),
             lower: Vec::with_capacity(rate as usize / 5 * CHANNELS),
+            awake: [false; 3],
         };
         unit.configure(&VoiceSpec::default());
         unit
@@ -296,7 +341,11 @@ impl VoiceUnit {
         let pitch = 2f32.powf((recipe.semitones + spec.shift) / 12.0);
         let formant = recipe.formant * (1.0 + spec.formant);
         self.reworked.set(pitch, formant, recipe.monotone);
+        self.reworked.shape(recipe.evening, recipe.interpolate, recipe.floor, recipe.floor_strength, recipe.hold);
         self.below.set(pitch * 2f32.powf(-recipe.below / 12.0), formant * 0.9, 0.0);
+        let notes = if spec.tune > 0.0 { spec.tune_notes() } else { 0 };
+        self.reworked.tune(spec.tune, notes, spec.tune_speed_ms / 1000.0);
+        self.below.tune(spec.tune, notes, spec.tune_speed_ms / 1000.0);
         self.filters = spec.character.filters(self.rate);
         self.recipe = recipe;
         self.plain.apply(&Effect::Pitch(PitchSpec { semitones: spec.pitch, mix: 1.0, window_ms: PITCH_WINDOW_MS }));
@@ -326,11 +375,22 @@ impl Processor for VoiceUnit {
         let recipe = &self.recipe;
         self.moved.clear();
         self.moved.extend_from_slice(stereo);
+        let pitched = spec.pitched();
+        let layered = recipe.below_level > 0.0;
+        if pitched && !self.awake[0] {
+            self.plain.clear();
+        }
+        if layered && !self.awake[1] {
+            self.below.clear();
+        }
+        if reworks && !self.awake[2] {
+            self.reworked.clear();
+        }
+        self.awake = [pitched, layered, reworks];
         // Plain pitch first, then the character on what it made.
-        if spec.pitched() {
+        if pitched {
             self.plain.run(&mut self.moved);
         }
-        let layered = recipe.below_level > 0.0;
         if layered {
             self.lower.clear();
             self.lower.extend_from_slice(&self.moved);
@@ -389,6 +449,7 @@ impl Processor for VoiceUnit {
         self.plain.clear();
         self.reworked.clear();
         self.below.clear();
+        self.awake = [false; 3];
         for filter in &mut self.filters {
             filter.state = [[0.0; 2]; CHANNELS];
         }
@@ -405,6 +466,33 @@ impl Processor for VoiceUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_woken_again_starts_from_silence_not_from_old_sound() {
+        // Plain pitch, the reworking and the second voice each run only while
+        // asked for; a knob turned back to zero and away again must not wake
+        // one up with the voice it held from before.
+        let rate = 48_000;
+        let input = voice(rate, 0.5);
+        for (first, between) in [
+            (VoiceSpec { pitch: 7.0, ..VoiceSpec::default() }, VoiceSpec::default()),
+            (VoiceSpec { character: VoiceCharacter::Own, shift: 5.0, ..VoiceSpec::default() }, VoiceSpec { character: VoiceCharacter::Own, ..VoiceSpec::default() }),
+            (VoiceSpec { character: VoiceCharacter::Anonymous, ..VoiceSpec::default() }, VoiceSpec { character: VoiceCharacter::Own, ..VoiceSpec::default() }),
+        ] {
+            let mut unit = VoiceUnit::new(rate);
+            unit.apply(&Effect::Voice(first));
+            let mut audio = input.clone();
+            unit.run(&mut audio);
+            unit.apply(&Effect::Voice(between));
+            let mut quiet = vec![0.0f32; rate as usize / 2 * CHANNELS];
+            unit.run(&mut quiet);
+            unit.apply(&Effect::Voice(first));
+            let mut after = vec![0.0f32; rate as usize / 2 * CHANNELS];
+            unit.run(&mut after);
+            let loudest = after.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(loudest < 1e-4, "{first:?}: woke with old sound, {loudest:.3}");
+        }
+    }
 
     /// A voice-like sound: a buzz at 140 Hz with its overtones.
     fn voice(rate: u32, seconds: f32) -> Vec<f32> {

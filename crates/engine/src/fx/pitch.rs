@@ -3,11 +3,18 @@
 //! lighter one.
 //!
 //! The sound is written into a short ring and read back out of it at
-//! another speed by two read heads half a window apart. Each head glides
-//! through the window and jumps back when it reaches the end; it is faded
-//! out as it nears the jump and in after it, so that one head is always
-//! heard fully while the other is changing places. The window is what is
-//! held back: half of it on average, which is the effect's delay.
+//! another speed by a read head that glides through the window. Before it
+//! reaches the end, a second head is set down near the far end and the
+//! sound is passed over to it in a short crossfade; then the second glides
+//! on alone, and so on. The window is what is held back: about half of it
+//! on average, which is the effect's delay.
+//!
+//! The new head is set down where the sound matches what the old one is
+//! playing: for a voice, a whole number of its periods from it, so that
+//! the two play the same thing while they cross. Set down anywhere, they
+//! play the voice twice over, out of step: an echo, and a flutter as often
+//! as the heads change, which on a held vowel is heard as a buzz, a
+//! robot's.
 //!
 //! The method is classical signal processing, written for this project.
 
@@ -22,6 +29,12 @@ pub const MAX_SEMITONES: f32 = 18.0;
 /// less, longer sounds smoother.
 pub const MIN_WINDOW_MS: f32 = 15.0;
 pub const MAX_WINDOW_MS: f32 = 100.0;
+/// How far from the far end of the window a jumping head may land, as a
+/// share of the window: room to find a match (a period of a low voice,
+/// 80 Hz, in a window of 40 ms).
+const LANDING_SHARE: f64 = 0.35;
+/// How much sound a landing is matched on, ms.
+const MATCH_MS: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -64,9 +77,20 @@ pub(crate) struct PitchUnit {
     mix: f32,
     ring: [Vec<f32>; CHANNELS],
     write: usize,
-    /// Where the first head is in its window, 0 to 1; the second is half a
-    /// window on.
-    phase: f64,
+    /// How far behind the newest sound the head heard reads, frames (from 1
+    /// to the window's span); the one it took over from, while they cross;
+    /// how many frames of the crossing are left, and how long one is.
+    head: f64,
+    leaving: f64,
+    crossing: usize,
+    cross: usize,
+    /// How many frames a landing is matched on, and room to match in: the
+    /// sound near the far end, what the old head is playing, and the running
+    /// power of the first.
+    matched: usize,
+    near: Vec<f32>,
+    playing: Vec<f32>,
+    power: Vec<f32>,
 }
 
 impl PitchUnit {
@@ -79,7 +103,14 @@ impl PitchUnit {
             mix: 1.0,
             ring: [Vec::new(), Vec::new()],
             write: 0,
-            phase: 0.0,
+            head: 1.0,
+            leaving: 1.0,
+            crossing: 0,
+            cross: 0,
+            matched: 0,
+            near: Vec::new(),
+            playing: Vec::new(),
+            power: Vec::new(),
         };
         unit.configure(&PitchSpec::default());
         unit
@@ -91,21 +122,111 @@ impl PitchUnit {
         let window = ((spec.window_ms / 1000.0 * self.rate as f32) as usize).max(16);
         if window != self.window {
             self.window = window;
+            self.matched = (MATCH_MS / 1000.0 * self.rate as f32) as usize;
             for ring in &mut self.ring {
                 ring.clear();
-                ring.resize(window + 4, 0.0);
+                ring.resize(window + self.matched + 4, 0.0);
+            }
+            let room = window + 2 * self.matched + 8;
+            for buffer in [&mut self.near, &mut self.playing, &mut self.power] {
+                buffer.clear();
+                buffer.reserve(room);
             }
             self.write = 0;
+            self.start();
         }
         let ratio = 2f64.powf(f64::from(spec.semitones) / 12.0);
         // Read slower than written (lower) and the heads fall behind, so
         // their delay grows; faster (higher) and it shrinks.
-        self.glide = (1.0 - ratio) / (self.window - 2) as f64;
+        self.glide = 1.0 - ratio;
         self.mix = spec.mix;
+        // A crossing half the shortest a head can glide alone, at most 15 ms.
+        let shortest = (1.0 - LANDING_SHARE) * self.span() / self.glide.abs().max(1e-9);
+        self.cross = (0.5 * shortest).min(0.015 * f64::from(self.rate)).max(16.0) as usize;
         if self.glide == 0.0 {
             // Unmoved: one head right in the middle, heard alone.
-            self.phase = 0.0;
+            self.start();
         }
+    }
+
+    /// The window's span, frames: how far behind a head can read.
+    fn span(&self) -> f64 {
+        (self.window - 2) as f64
+    }
+
+    /// One head in the middle of the window, nothing crossing.
+    fn start(&mut self) {
+        self.head = 1.0 + 0.5 * self.span();
+        self.leaving = self.head;
+        self.crossing = 0;
+    }
+
+    /// Where a new head is set down near the far end of the window: the
+    /// delay, a whole number of frames from the other head's,
+    /// at which the last of the sound matches what that head is playing
+    /// best, leaning to the far end.
+    fn landing(&mut self, other: f64) -> f64 {
+        let span = self.span();
+        let room = LANDING_SHARE * span;
+        // Higher, the heads close in on the newest sound and land far back;
+        // lower, the other way.
+        let (low, high, ideal) = if self.glide < 0.0 { (1.0 + span - room, 1.0 + span, 1.0 + span) } else { (1.0, 1.0 + room, 1.0) };
+        let first = (low - other).ceil() as i64;
+        let last = (high - other).floor() as i64;
+        if first > last {
+            return ideal;
+        }
+        // The sound laid out once, in order: from the nearest landing back,
+        // and what the old head plays (every read through the ring's wrap
+        // was most of the cost).
+        let len = self.ring[0].len() as i64;
+        let newest = self.write as i64;
+        let base = other.round() as i64;
+        let count = (last - first) as usize + 1;
+        let matched = self.matched;
+        let ring = &self.ring;
+        let mid = |delay: i64| {
+            let at = (newest - delay).rem_euclid(len) as usize;
+            ring[0][at] + ring[1][at]
+        };
+        self.near.clear();
+        self.near.extend((0..count + matched).map(|i| mid(base + first + i as i64)));
+        self.playing.clear();
+        self.playing.extend((0..matched).map(|j| mid(base + j as i64)));
+        self.power.clear();
+        let mut sum = 0.0f32;
+        self.power.push(0.0);
+        for value in &self.near {
+            sum += value * value;
+            self.power.push(sum);
+        }
+        let playing_power: f32 = self.playing.iter().map(|v| v * v).sum();
+        let (near, playing, power) = (&self.near, &self.playing, &self.power);
+        let score = |index: usize, step: usize| {
+            let cross: f32 = (0..matched).step_by(step).map(|j| near[index + j] * playing[j]).sum::<f32>() * step as f32;
+            let here = power[index + matched] - power[index];
+            let delay = other + (first + index as i64) as f64;
+            let lean = 0.05 * ((delay - ideal).abs() / room) as f32;
+            if here * playing_power > 1e-12 { cross / (here * playing_power).sqrt() - lean } else { -lean }
+        };
+        // Every fourth place on every fourth frame, then every place near the
+        // best on every frame.
+        let mut best = (0usize, f32::MIN);
+        for index in (0..count).step_by(4) {
+            let value = score(index, 4);
+            if value > best.1 {
+                best = (index, value);
+            }
+        }
+        let around = best.0;
+        best.1 = f32::MIN;
+        for index in around.saturating_sub(4)..(around + 5).min(count) {
+            let value = score(index, 1);
+            if value > best.1 {
+                best = (index, value);
+            }
+        }
+        other + (first + best.0 as i64) as f64
     }
 
     /// The sound `delay` frames (fractional) behind the newest, of `channel`.
@@ -133,28 +254,37 @@ impl Processor for PitchUnit {
     }
 
     fn run(&mut self, stereo: &mut [f32]) {
-        let span = (self.window - 2) as f64;
+        let span = self.span();
         for frame in stereo.chunks_exact_mut(CHANNELS) {
             for (ring, sample) in self.ring.iter_mut().zip(frame.iter()) {
                 ring[self.write] = *sample;
             }
-            // The two heads, half a window apart, each faded by where it is.
-            let heads = [self.phase, (self.phase + 0.5) % 1.0];
-            let mut wet = [0.0f32; CHANNELS];
-            for place in heads {
-                let weight = (0.5 - 0.5 * (std::f64::consts::TAU * place).cos()) as f32;
-                if weight <= 0.0 {
-                    continue;
-                }
-                let delay = 1.0 + place * span;
-                for (channel, out) in wet.iter_mut().enumerate() {
-                    *out += weight * self.read(channel, delay);
-                }
-            }
+            let wet: [f32; CHANNELS] = if self.crossing > 0 {
+                let x = 1.0 - self.crossing as f32 / self.cross as f32;
+                let fade_in = 0.5 - 0.5 * (std::f32::consts::PI * x).cos();
+                std::array::from_fn(|channel| fade_in * self.read(channel, self.head) + (1.0 - fade_in) * self.read(channel, self.leaving))
+            } else {
+                std::array::from_fn(|channel| self.read(channel, self.head))
+            };
             for (sample, wet) in frame.iter_mut().zip(wet) {
                 *sample = *sample * (1.0 - self.mix) + wet * self.mix;
             }
-            self.phase = (self.phase + self.glide).rem_euclid(1.0);
+            if self.glide != 0.0 {
+                self.head += self.glide;
+                if self.crossing > 0 {
+                    self.leaving += self.glide;
+                    self.crossing -= 1;
+                } else {
+                    // Near the end, with room for a whole crossing: a new
+                    // head is set down and the sound passed over to it.
+                    let left = if self.glide < 0.0 { self.head - 1.0 } else { 1.0 + span - self.head };
+                    if left <= self.cross as f64 * self.glide.abs() + 1.0 {
+                        self.leaving = self.head;
+                        self.head = self.landing(self.leaving);
+                        self.crossing = self.cross;
+                    }
+                }
+            }
             self.write = (self.write + 1) % self.ring[0].len();
         }
     }
@@ -164,9 +294,7 @@ impl Processor for PitchUnit {
             ring.fill(0.0);
         }
         self.write = 0;
-        if self.glide == 0.0 {
-            self.phase = 0.0;
-        }
+        self.start();
     }
 
     fn latency(&self) -> usize {
@@ -236,6 +364,57 @@ mod tests {
         assert!(best.abs_diff(delay) <= 1, "held back by {best}, says {delay}");
         let error: f32 = (rate as usize / 10..rate as usize / 4).map(|n| (output[(n + best) * CHANNELS] - input[n * CHANNELS]).abs()).fold(0.0, f32::max);
         assert!(error < 0.02, "not a clean delay: {error}");
+    }
+
+    /// A held vowel: a low voice's harmonics, steady.
+    fn vowel(rate: u32, hz: f32, seconds: f32) -> Vec<f32> {
+        (0..(rate as f32 * seconds) as usize)
+            .flat_map(|n| {
+                let t = n as f32 / rate as f32;
+                let value: f32 = (1..=12).map(|k| 0.08 / k as f32 * (std::f32::consts::TAU * hz * k as f32 * t + k as f32).sin()).sum();
+                [value, value]
+            })
+            .collect()
+    }
+
+    /// How much of a sound's power, 0 to 1, lies on the harmonics of `hz`
+    /// (within 3 Hz, up to 2.5 kHz): a held vowel moved cleanly keeps nearly all of it
+    /// there; played twice over out of step, or fluttering, it spreads
+    /// between them.
+    fn on_harmonics(stereo: &[f32], rate: u32, hz: f32) -> f32 {
+        let left: Vec<f64> = stereo.chunks_exact(CHANNELS).map(|frame| f64::from(frame[0])).collect();
+        let n = left.len();
+        let window = |i: usize| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos();
+        let (mut on, mut all) = (0.0f64, 0.0f64);
+        // Every 1 Hz up to 2.5 kHz, by hand: a second of sound, no FFT needed.
+        for bin in 1..2500usize {
+            let f = bin as f64 * rate as f64 / n as f64;
+            let (mut re, mut im) = (0.0f64, 0.0f64);
+            for (i, v) in left.iter().enumerate().step_by(6) {
+                let phase = std::f64::consts::TAU * f * i as f64 / rate as f64;
+                re += v * window(i) * phase.cos();
+                im += v * window(i) * phase.sin();
+            }
+            let power = re * re + im * im;
+            all += power;
+            let k = (f / f64::from(hz)).round();
+            if k >= 1.0 && (f - k * f64::from(hz)).abs() <= 3.0 {
+                on += power;
+            }
+        }
+        (on / all) as f32
+    }
+
+    #[test]
+    fn a_held_vowel_moved_stays_on_its_harmonics() {
+        let rate = 48_000;
+        let input = vowel(rate, 110.0, 1.6);
+        for semitones in [5.0f32, 12.0, 18.0, -7.0] {
+            let output = through(PitchSpec { semitones, ..PitchSpec::default() }, rate, &input);
+            let hz = 110.0 * 2f32.powf(semitones / 12.0);
+            let share = on_harmonics(&output[(rate as usize / 2) * CHANNELS..(rate as usize / 2 + rate as usize) * CHANNELS], rate, hz);
+            assert!(share > 0.9, "{semitones} semitones: only {share:.2} on its harmonics");
+        }
     }
 
     #[test]

@@ -154,6 +154,16 @@ fn main() {
     };
     // The whole chain, then the chain up to each effect.
     report("whole chain", &run(&spec, &stereo, rate, None, "whole", folder));
+    // LINEMIX_CHAIN_QUICK: besides the whole chain, only what reaches the
+    // first voice effect, to compare its input with the result.
+    if std::env::var_os("LINEMIX_CHAIN_QUICK").is_some() {
+        let mut part = spec.clone();
+        if let Some(at) = part.slots.iter().position(|slot| matches!(slot.effect, Effect::Voice(_))) {
+            part.slots.truncate(at);
+            report("before the voice", &run(&part, &stereo, rate, None, "before-voice", folder));
+        }
+        return;
+    }
     for upto in 1..=spec.slots.len() {
         let mut part = spec.clone();
         part.slots.truncate(upto);

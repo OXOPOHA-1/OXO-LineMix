@@ -22,11 +22,8 @@ use std::f32::consts::PI;
 
 use crate::dsp::CHANNELS;
 
-/// The lowest and highest pitch a voice is followed at, Hz. A man's voice
-/// often falls below 80 Hz at the end of a phrase: followed no lower than
-/// that, it would be taken there for a hiss and cut into grains that know
-/// nothing of its pulses, which chews the sound.
-const LOWEST_HZ: f32 = 60.0;
+/// The lowest and highest pitch a voice is followed at, Hz.
+const LOWEST_HZ: f32 = 80.0;
 const HIGHEST_HZ: f32 = 500.0;
 /// The spacing of grains where no period is heard, s.
 const UNVOICED_SECONDS: f32 = 0.005;
@@ -34,19 +31,22 @@ const UNVOICED_SECONDS: f32 = 0.005;
 const TRACK_SECONDS: f32 = 0.005;
 /// The rate the period is looked for at.
 const TRACK_RATE: f32 = 12_000.0;
-/// The longest period looked for, in samples of the copy it is looked for on.
-const LONGEST_LAG: usize = (TRACK_RATE / LOWEST_HZ) as usize;
+/// The most the period may change from one look to the next before the
+/// change has to prove itself (see `Psola::run`).
+const MAX_LEAP: f32 = 1.45;
+/// How much louder than a moment ago a sound that starts is: a new sound,
+/// its period found afresh (energy ratio: 15 dB).
+const BURST: f32 = 31.6;
+/// How far past halfway to another note, semitones, a voice goes before
+/// autotune lets go of the one it is singing.
+const TUNE_HOLD: f32 = 0.2;
+/// How long a stretch of voice the floor takes the register over, s.
+const REGISTER_SECONDS: f32 = 0.5;
+/// How far below the floor a single note may dip before it is raised on
+/// its own, semitones.
+const BOTTOM_SEMITONES: f32 = 3.0;
 /// How alike the voice must be to itself one period on to count as voiced.
 const VOICED: f32 = 0.55;
-/// How little a lag may differ (by the measure in `find_period`) to be the
-/// period: the first that differs this little is taken, not the one that
-/// differs least. A lag of two periods is nearly as alike as one, sometimes
-/// more so; taken for the period, it cuts grains of two pulses each, laid
-/// down wrongly, which chews the voice.
-const PERIOD_DIP: f32 = 0.2;
-/// Where no dip is that deep: how much shallower than the deepest the dip
-/// taken may be.
-const NEARLY_AS_DEEP: f32 = 0.1;
 /// Frames kept clear past the end of a grain: the four-point curve that
 /// reads between samples reaches two beyond the last.
 const MARGIN: usize = 4;
@@ -97,6 +97,40 @@ pub(crate) struct Psola {
     formant: f32,
     monotone: f32,
     grain: Vec<f32>,
+    /// The spacing the grains of a voice are laid at, before the pitch
+    /// moves it, evened out from one pulse to the next; 0 where none is.
+    even: f32,
+    /// How much of each new spacing is left out of `even`, 0 to 1 (see
+    /// [`Psola::shape`]).
+    evening: f32,
+    /// Where the pulse before this one was cut, 0 for none.
+    before_cut: i64,
+    /// Grains between two pulses are made of both (see [`Psola::shape`]).
+    interpolate: bool,
+    /// The lowest a voice is laid at, Hz (0: as moved), and how much of the
+    /// way up to it is taken, 0 to 1.
+    floor: f32,
+    floor_strength: f32,
+    /// Looks the last period is kept for after the voice is lost (see
+    /// [`Psola::shape`]), and how many have passed.
+    hold: u32,
+    held: u32,
+    /// Where the voice moved sits of late (log2 Hz, 0 for not yet): its
+    /// register, which the floor raises as a whole (see `Psola::shape`).
+    register: f32,
+    /// Autotune: how much of the way to the note it is pulled (0 for none),
+    /// the notes of the scale (a bit for each of the twelve, C first), how
+    /// fast it gets there (s, 0 at once), and where it is: the note pulled
+    /// to (MIDI, 0 for none) and how far it has been pulled (semitones).
+    tune: f32,
+    tune_notes: u16,
+    tune_speed: f32,
+    tune_target: f32,
+    tune_offset: f32,
+    /// How loud the last look heard it (energy of the copy the period is
+    /// looked for on), and whether this one heard a sound start.
+    last_energy: f32,
+    burst: bool,
 }
 
 impl Psola {
@@ -137,6 +171,22 @@ impl Psola {
             formant: 1.0,
             monotone: 0.0,
             grain: Vec::with_capacity(4 * longest_period),
+            even: 0.0,
+            evening: 0.0,
+            before_cut: 0,
+            interpolate: false,
+            floor: 0.0,
+            floor_strength: 0.0,
+            hold: 0,
+            held: 0,
+            register: 0.0,
+            tune: 0.0,
+            tune_notes: 0,
+            tune_speed: 0.0,
+            tune_target: 0.0,
+            tune_offset: 0.0,
+            last_energy: 0.0,
+            burst: false,
         }
     }
 
@@ -146,6 +196,41 @@ impl Psola {
         self.pitch = if pitch.is_finite() { pitch.clamp(0.25, 4.0) } else { 1.0 };
         self.formant = if formant.is_finite() { formant.clamp(MIN_FORMANT, MAX_FORMANT) } else { 1.0 };
         self.monotone = if monotone.is_finite() { monotone.clamp(0.0, HIGHEST_HZ) } else { 0.0 };
+    }
+
+    /// How a voice moved up is to be smoothed, so that it sounds like
+    /// another voice rather than one sped up:
+    ///
+    /// * `evening`, 0 to 1: a man's voice is uneven from one pulse to the
+    ///   next; laid down as unevenly a pitch higher, it sounds sped up. The
+    ///   spacing of the pulses is evened out by this much.
+    /// * `interpolate`: a voice moved up uses some pulses twice and some
+    ///   once, in a ragged pattern that a rough voice makes heard (it
+    ///   chews, or rattles). Each grain is made instead of the two pulses
+    ///   it falls between, alike.
+    /// * `floor` Hz, `strength` 0 to 1: where it sits lower than the floor
+    ///   over the last half second, a voice is raised that much of the way
+    ///   to it, the whole phrase together; a single note dipping far below
+    ///   is raised on its own. A woman's voice is not heard below about
+    ///   245 Hz, a man's raised is.
+    /// * `hold` seconds: a voice lost at the end of a sound (as it fades, or
+    ///   creaks) keeps its last period this long. Cut up the other way at
+    ///   once, it is heard unmoved for a moment, a crackle.
+    pub(crate) fn shape(&mut self, evening: f32, interpolate: bool, floor: f32, strength: f32, hold: f32) {
+        self.evening = if evening.is_finite() { evening.clamp(0.0, 0.95) } else { 0.0 };
+        self.interpolate = interpolate;
+        self.floor = if floor.is_finite() { floor.clamp(0.0, HIGHEST_HZ * 4.0) } else { 0.0 };
+        self.floor_strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+        self.hold = if hold.is_finite() { (hold.clamp(0.0, 0.1) / TRACK_SECONDS).round() as u32 } else { 0 };
+    }
+
+    /// Autotune: pull the voice `strength` (0 to 1) of the way to the nearest
+    /// note among `notes` (a bit for each of the twelve, C first; none for
+    /// no autotune), getting there in about `speed` seconds (0: at once).
+    pub(crate) fn tune(&mut self, strength: f32, notes: u16, speed: f32) {
+        self.tune = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 };
+        self.tune_notes = notes & 0x0fff;
+        self.tune_speed = if speed.is_finite() { speed.clamp(0.0, 2.0) } else { 0.0 };
     }
 
     /// Frames of delay.
@@ -166,9 +251,17 @@ impl Psola {
         self.period = 0.0;
         self.found = [0.0; 3];
         self.last_centre = f64::MIN;
+        self.even = 0.0;
+        self.before_cut = 0;
+        self.held = 0;
+        self.register = 0.0;
+        self.tune_target = 0.0;
+        self.tune_offset = 0.0;
         self.tracked_at = 0;
         self.track.fill(0.0);
         self.low = [0.0; 4];
+        self.last_energy = 0.0;
+        self.burst = false;
     }
 
     pub(crate) fn run(&mut self, stereo: &mut [f32]) {
@@ -184,8 +277,42 @@ impl Psola {
             if self.taken >= self.tracked_at + (TRACK_SECONDS * self.rate as f32) as u64 {
                 self.tracked_at = self.taken;
                 let found = self.find_period();
+                // A sound that starts (a consonant breaking a pause) has
+                // nothing to do with the period heard before it: kept, it
+                // lays the burst of the consonant down as a tone, a beep.
+                if self.burst {
+                    self.period = 0.0;
+                }
                 self.found = [self.found[1], self.found[2], found];
-                self.period = steady(self.found);
+                let mut steady = steady(self.found);
+                // A voice does not leap an octave in a moment; a squeak or a
+                // warble does (a harmonic heard where a voice starts after a
+                // pause, a period twice over as it fades). A leap is taken
+                // only once three looks in a row agree on it; till then the
+                // period is held.
+                if steady > 0.0 && self.period > 0.0 && (steady / self.period).max(self.period / steady) > MAX_LEAP {
+                    let agree = self.found.iter().all(|found| *found > 0.0 && (found / steady).max(steady / found) < 1.15);
+                    if !agree {
+                        steady = 0.0;
+                    }
+                }
+                // A voice starting after a pause is taken once two looks in a
+                // row agree on it: a single one is as likely the burst of a
+                // consonant, which stays a noise.
+                if steady > 0.0 && self.period <= 0.0 {
+                    let [_, before, now] = self.found;
+                    if before <= 0.0 || now <= 0.0 || (before / now).max(now / before) > 1.15 {
+                        steady = 0.0;
+                    }
+                }
+                if steady > 0.0 {
+                    self.period = steady;
+                    self.held = 0;
+                } else if self.period > 0.0 && self.held < self.hold {
+                    self.held += 1;
+                } else {
+                    self.period = 0.0;
+                }
             }
             // Grains, as far as the sound taken in allows.
             while self.mark + ((self.longest_period + MARGIN) as f64) < (self.taken as f64) {
@@ -227,29 +354,32 @@ impl Psola {
     }
 
     /// The period of what was heard last, frames; 0 where there is none.
-    fn find_period(&self) -> f32 {
+    fn find_period(&mut self) -> f32 {
         let len = self.track.len();
         let step = self.track_step as f32;
         let shortest = ((TRACK_RATE / HIGHEST_HZ) as usize).max(2);
-        let longest = LONGEST_LAG;
+        let longest = (TRACK_RATE / LOWEST_HZ) as usize;
         let window = longest;
         // The newest `window + longest` samples, oldest first.
         let start = (self.track_at + len - window - longest) % len;
         let sample = |i: usize| self.track[(start + i) % len];
         let recent: f32 = (longest..longest + window).map(|i| sample(i) * sample(i)).sum();
-        if recent < 1e-7 * window as f32 {
+        let silent = 1e-7 * window as f32;
+        self.burst = recent > self.last_energy.max(silent) * BURST;
+        self.last_energy = recent;
+        if recent < silent {
             return 0.0;
         }
-        // For every lag: how alike the voice is to itself that far back
-        // (whether it is a voice at all), and how much it differs, as a share
-        // of how much it differs on average at shorter lags: the measure the
-        // period is found by, with a dip at the period, one as deep or deeper
-        // at its multiples, and nothing like it at its fractions.
-        let mut scores = [0.0f32; LONGEST_LAG + 2];
-        let mut dips = [1.0f32; LONGEST_LAG + 2];
+        let mut scores = [0.0f32; 160];
+        let longest = longest.min(scores.len() - 1);
+        // Scored a lag further either way than a period is looked for: a
+        // period at the very edge is only a peak if its neighbour outside
+        // is lower too. Unscored, that neighbour would count as nothing,
+        // and the edge would win whenever the voice had no period between:
+        // a voice gone low and creaky (under the lowest) was heard at the
+        // highest, a squeak, or at the lowest, a growl.
         let mut best = 0.0f32;
-        let mut differs = 0.0f32;
-        for lag in 1..=longest {
+        for (lag, slot) in scores.iter_mut().enumerate().take(longest + 1).skip(shortest - 1) {
             let (mut cross, mut earlier) = (0.0f32, 0.0f32);
             for i in longest..longest + window {
                 let a = sample(i);
@@ -257,48 +387,57 @@ impl Psola {
                 cross += a * b;
                 earlier += b * b;
             }
-            let difference = (recent + earlier - 2.0 * cross).max(0.0);
-            differs += difference;
-            dips[lag] = difference * lag as f32 / differs.max(1e-12);
-            if lag >= shortest {
-                let score = cross / (recent * earlier).sqrt().max(1e-12);
-                scores[lag] = score;
+            let score = cross / (recent * earlier).sqrt().max(1e-12);
+            *slot = score;
+            if lag >= shortest && lag < longest {
                 best = best.max(score);
             }
         }
         if best < VOICED {
             return 0.0;
         }
-        // The first dip deep enough, followed to its bottom. Where none is
-        // (a voice changing as it goes, a rough one), the first dip nearly as
-        // deep as the deepest: the deepest itself is often two periods.
-        let bottom = |mut lag: usize| {
-            while lag < longest && dips[lag + 1] < dips[lag] {
-                lag += 1;
-            }
-            lag
-        };
-        let deepest = (shortest..=longest).map(|lag| dips[lag]).fold(f32::MAX, f32::min);
-        let threshold = if deepest < PERIOD_DIP { PERIOD_DIP } else { deepest + NEARLY_AS_DEEP };
-        let Some(mut lag) = (shortest..=longest).find(|lag| dips[*lag] <= threshold).map(bottom) else {
+        // The shortest lag nearly as good as the best: not a period twice
+        // over.
+        let lag = (shortest..longest).find(|lag| scores[*lag] >= 0.88 * best && is_peak(&scores, *lag));
+        let Some(lag) = lag else {
             return 0.0;
         };
-        // Half a period passes for one when a voice rings strongly at twice
-        // its pitch; the voice is then far more alike to itself a lag twice
-        // as long.
-        if lag * 2 <= longest && scores[lag] < 0.7 {
-            let double = (lag * 2 - 2..=(lag * 2 + 2).min(longest)).max_by(|a, b| scores[*a].total_cmp(&scores[*b])).unwrap_or(lag * 2);
-            if scores[double] > scores[lag] + 0.2 {
-                lag = double;
-            }
-        }
-        if scores[lag] < VOICED {
-            return 0.0;
-        }
         // Refined between neighbours.
-        let (a, b, c) = (dips[lag - 1], dips[lag], dips[(lag + 1).min(longest)]);
+        let (a, b, c) = (scores[lag - 1], scores[lag], scores[lag + 1]);
         let shift = if (a - 2.0 * b + c).abs() > 1e-9 { 0.5 * (a - c) / (a - 2.0 * b + c) } else { 0.0 };
         (lag as f32 + shift.clamp(-0.5, 0.5)) * step
+    }
+
+    /// The ratio that pulls a voice heard at `hz`, its pulses `spacing`
+    /// frames apart, toward the note it is pulled to.
+    fn tuned(&mut self, hz: f32, spacing: f32) -> f32 {
+        let note = 69.0 + 12.0 * (hz.max(1.0) / 440.0).log2();
+        let allowed = |n: f32| self.tune_notes & (1 << ((n as i32).rem_euclid(12))) != 0;
+        // The note being sung is kept until the voice is well past halfway to
+        // another: near the middle it would flip from one to the other, a
+        // warble.
+        if self.tune_target <= 0.0 || (note - self.tune_target).abs() > 0.5 + TUNE_HOLD || !allowed(self.tune_target) {
+            let round = note.round();
+            let mut best = round;
+            let mut distance = f32::MAX;
+            for step in 0..=6 {
+                for candidate in [round - step as f32, round + step as f32] {
+                    if allowed(candidate) && (candidate - note).abs() < distance {
+                        distance = (candidate - note).abs();
+                        best = candidate;
+                    }
+                }
+            }
+            self.tune_target = best;
+        }
+        let wanted = (self.tune_target - note) * self.tune;
+        self.tune_offset = if self.tune_speed <= 0.0 {
+            wanted
+        } else {
+            let seconds = spacing / self.rate as f32;
+            self.tune_offset + (wanted - self.tune_offset) * (1.0 - (-seconds / self.tune_speed).exp())
+        };
+        2f32.powf(self.tune_offset / 12.0)
     }
 
     /// Cut the grain at the next mark and lay it down at every place that
@@ -361,15 +500,66 @@ impl Psola {
         };
         self.last_centre = self.mark;
         let centre = self.mark.round() as i64;
+        // The pulse before this one, if the voice has gone on through it.
+        let earlier = if voiced && follows { self.before_cut } else { 0 };
         // Its places: the next ones as far as the mark reaches.
+        // A man's voice is uneven from one pulse to the next; laid down as
+        // unevenly a pitch higher, it sounds a man's voice sped up rather
+        // than a woman's. So the spacing is evened out.
+        self.even = if voiced && self.even > 0.0 && (cut_period / self.even - 1.0).abs() < 0.3 {
+            self.even + (1.0 - self.evening) * (cut_period - self.even)
+        } else if voiced {
+            cut_period
+        } else {
+            0.0
+        };
         let spacing = if !voiced {
             period as f64
         } else if self.monotone > 0.0 {
             f64::from(self.rate as f32 / self.monotone)
         } else {
-            f64::from(cut_period / self.pitch)
+            {
+                // Moved as asked, then raised where it would fall too low.
+                let mut ratio = self.pitch;
+                let heard = self.rate as f32 / self.even * ratio;
+                if self.floor > 0.0 {
+                    // Raised by where the voice sits over the last half
+                    // second, not note by note: the whole phrase goes up, its
+                    // tune as it was. Each low note raised on its own flattens
+                    // the tune, and a flat voice is a robot's.
+                    let seconds = self.even / self.rate as f32;
+                    let note = heard.max(1.0).log2();
+                    self.register = if self.register > 0.0 { self.register + (note - self.register) * (1.0 - (-seconds / REGISTER_SECONDS).exp()) } else { note };
+                    let floor = self.floor.log2();
+                    if self.register < floor {
+                        ratio *= 2f32.powf((floor - self.register) * self.floor_strength);
+                    }
+                    // A note that still dips far below is raised on its own.
+                    let bottom = self.floor * 2f32.powf(-BOTTOM_SEMITONES / 12.0);
+                    let now = self.rate as f32 / self.even * ratio;
+                    if now < bottom {
+                        ratio *= (bottom / now).powf(self.floor_strength);
+                    }
+                }
+                if self.tune > 0.0 && self.tune_notes != 0 {
+                    ratio *= self.tuned(self.rate as f32 / self.even * ratio, self.even / ratio);
+                }
+                f64::from(self.even / ratio)
+            }
         };
-        let reach = self.mark + f64::from(cut_period) * 0.5;
+        if !voiced {
+            // A new phrase finds its own note.
+            self.tune_target = 0.0;
+            self.tune_offset = 0.0;
+        }
+        // Between this pulse and the one before it, when the voice went on
+        // through both: the places up to this pulse are laid now, each from
+        // the two pulses alike. A rough voice alternates, a longer pulse
+        // then a shorter; laid down faster than it came, in a pattern of its
+        // own, the two would beat against it, a rattle (an r rolled through
+        // the voice). Halved, the difference is gone.
+        let between_pulses = self.interpolate && earlier > 0 && self.monotone <= 0.0;
+        let reach = if between_pulses { self.mark } else { self.mark + f64::from(cut_period) * 0.5 };
         // Squeezed or stretched by the formant ratio.
         // At least twice the spacing, so that grains always overlap: laid
         // further apart than they are long (a voice moved down, its formants
@@ -405,11 +595,18 @@ impl Psola {
                         let t = from - left;
                         // Never past what has come in (see the cut above).
                         let newest = self.taken as i64 - 1;
-                        let index = |offset: i64| ((centre - before + left as i64 + offset).clamp(0, newest) as usize) & mask;
                         let input = &self.input[channel];
-                        let (p0, p1, p2, p3) = (input[index(-1)], input[index(0)], input[index(1)], input[index(2)]);
-                        // Four points through a smooth curve (Catmull-Rom).
-                        let value = p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
+                        let read = |at: i64| {
+                            let index = |offset: i64| ((at - before + left as i64 + offset).clamp(0, newest) as usize) & mask;
+                            let (p0, p1, p2, p3) = (input[index(-1)], input[index(0)], input[index(1)], input[index(2)]);
+                            // Four points through a smooth curve (Catmull-Rom).
+                            p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+                        };
+                        let value = if between_pulses {
+                            0.5 * (read(centre) + read(earlier))
+                        } else {
+                            read(centre)
+                        };
                         let window = if u <= -0.5 || u >= length as f32 - 0.5 { 0.0 } else { (PI * (u + 0.5) / length as f32).sin().powi(2) };
                         self.grain.push(value * window);
                     }
@@ -432,8 +629,16 @@ impl Psola {
             }
             self.place += spacing.max(1.0);
         }
+        self.before_cut = if voiced { centre } else { 0 };
         self.mark += f64::from(period);
     }
+}
+
+/// Whether `scores[lag]` is no lower than its neighbours.
+fn is_peak(scores: &[f32], lag: usize) -> bool {
+    let left = if lag > 0 { scores[lag - 1] } else { f32::MIN };
+    let right = scores.get(lag + 1).copied().unwrap_or(f32::MIN);
+    scores[lag] >= left && scores[lag] >= right
 }
 
 /// The period to use from the last three found: the middle of those that
@@ -541,6 +746,80 @@ mod tests {
             total += power;
         }
         (weighted / total.max(1e-30)) as f32
+    }
+
+    fn run_shaped(rate: u32, pitch: f32, formant: f32, shape: (f32, bool, f32, f32), input: &[f32]) -> Vec<f32> {
+        let mut psola = Psola::new(rate);
+        psola.set(pitch, formant, 0.0);
+        psola.shape(shape.0, shape.1, shape.2, shape.3, 0.0);
+        let mut audio = input.to_vec();
+        for block in audio.chunks_mut(480 * CHANNELS) {
+            psola.run(block);
+        }
+        audio.chunks_exact(CHANNELS).map(|frame| frame[0]).collect()
+    }
+
+    fn run_tuned(rate: u32, strength: f32, notes: u16, speed: f32, input: &[f32]) -> Vec<f32> {
+        let mut psola = Psola::new(rate);
+        psola.set(1.0, 1.0, 0.0);
+        psola.tune(strength, notes, speed);
+        let mut audio = input.to_vec();
+        for block in audio.chunks_mut(480 * CHANNELS) {
+            psola.run(block);
+        }
+        audio.chunks_exact(CHANNELS).map(|frame| frame[0]).collect()
+    }
+
+    #[test]
+    fn autotune_puts_a_voice_between_notes_on_the_nearest_one() {
+        let rate = 48_000;
+        // 230 Hz: between A3 (220) and A#3 (233.1), a fifth of the way from
+        // A#3; C major has no A#, its nearest is A.
+        let input = vowel(rate, 230.0, 1.5);
+        let every = 0x0fff;
+        let c_major = [0u16, 2, 4, 5, 7, 9, 11].iter().fold(0, |m, s| m | 1 << s);
+        let untouched = pitch_of(&run_tuned(rate, 0.0, 0, 0.0, &input), rate);
+        for (strength, notes, speed, wanted) in [
+            (1.0f32, every, 0.0f32, 233.08f32),
+            (1.0, c_major, 0.0, 220.0),
+            (1.0, c_major, 0.05, 220.0),
+            (0.5, c_major, 0.0, (230.0f32 * 220.0).sqrt()),
+            (0.0, c_major, 0.0, 230.0),
+        ] {
+            // Against the same voice untouched (the measure reads a little
+            // high, the same way for both).
+            let heard = pitch_of(&run_tuned(rate, strength, notes, speed, &input), rate) / untouched * 230.0;
+            assert!((heard / wanted - 1.0).abs() < 0.006, "strength {strength}, speed {speed}: {heard:.1} Hz, wanted {wanted:.1}");
+        }
+    }
+
+    #[test]
+    fn a_voice_smoothed_still_moves_as_asked() {
+        // Evened out and made from neighbouring pulses, a steady voice is
+        // moved just as without: the smoothing changes nothing it can hear.
+        let rate = 48_000;
+        let input = vowel(rate, 130.0, 1.2);
+        let output = run_shaped(rate, 1.5, 1.2, (0.8, true, 0.0, 0.0), &input);
+        let heard = pitch_of(&output, rate);
+        assert!((heard - 195.0).abs() < 9.0, "pitch {heard:.1} Hz, wanted 195");
+        // And no quieter than the voice moved without it.
+        let level = |out: &[f32]| (out[out.len() / 3..].iter().map(|v| v * v).sum::<f32>() / (out.len() - out.len() / 3) as f32).sqrt();
+        let plain = run(rate, 1.5, 1.2, &input);
+        assert!(level(&output) > 0.8 * level(&plain), "the voice went quiet: {} against {}", level(&output), level(&plain));
+    }
+
+    #[test]
+    fn a_voice_that_would_fall_below_the_floor_is_raised_part_of_the_way() {
+        // 110 Hz moved by 1.78 is 196 Hz, below a floor of 245: raised 0.6
+        // of the way (in ratio), to about 224 Hz. A higher voice is left alone.
+        let rate = 48_000;
+        let low = run_shaped(rate, 1.78, 1.22, (0.8, true, 245.0, 0.6), &vowel(rate, 110.0, 1.2));
+        let heard = pitch_of(&low, rate);
+        let wanted = 110.0 * 1.78 * (245.0f32 / (110.0 * 1.78)).powf(0.6);
+        assert!((heard - wanted).abs() < 10.0, "pitch {heard:.1} Hz, wanted {wanted:.1}");
+        let high = run_shaped(rate, 1.78, 1.22, (0.8, true, 245.0, 0.6), &vowel(rate, 150.0, 1.2));
+        let heard = pitch_of(&high, rate);
+        assert!((heard - 267.0).abs() < 12.0, "pitch {heard:.1} Hz, wanted 267 (above the floor)");
     }
 
     #[test]
@@ -714,34 +993,5 @@ mod tests {
         let change = 10.0 * (power(&out[rate as usize / 4..]) / input_power).log10();
         assert!(change.abs() < 4.0, "noise level changed by {change:.1} dB");
     }
-
-    /// Not a check: a look into a recording, given as a 32-bit float stereo
-    /// 48 kHz WAV in LINEMIX_VOICE_WAV, moved by LINEMIX_VOICE_PITCH
-    /// semitones with the formants by LINEMIX_VOICE_FORMANT. Writes next to
-    /// it the result and the period heard at every look, frames.
-    #[test]
-    #[ignore]
-    fn study_a_voice() {
-        let Ok(path) = std::env::var("LINEMIX_VOICE_WAV") else { return };
-        let number = |name: &str, default: f32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
-        let (semitones, formant) = (number("LINEMIX_VOICE_PITCH", 10.0), number("LINEMIX_VOICE_FORMANT", 1.22));
-        let bytes = std::fs::read(&path).unwrap();
-        let data = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
-        let mut audio: Vec<f32> = bytes[data..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-        let mut psola = Psola::new(48_000);
-        psola.set(2f32.powf(semitones / 12.0), formant, 0.0);
-        let mut periods = String::new();
-        let mut looked = 0u64;
-        for frame in audio.chunks_mut(CHANNELS) {
-            psola.run(frame);
-            if psola.tracked_at != looked {
-                looked = psola.tracked_at;
-                periods.push_str(&format!("{} {} {}\n", psola.tracked_at, psola.period, psola.found[2]));
-            }
-        }
-        let mut wav = bytes[..data].to_vec();
-        wav.extend(audio.iter().flat_map(|v| v.to_le_bytes()));
-        std::fs::write(format!("{path}.out.wav"), wav).unwrap();
-        std::fs::write(format!("{path}.periods.txt"), periods).unwrap();
-    }
 }
+

@@ -19,7 +19,7 @@ An audio router for Windows: microphones, programs and devices into any outputs 
 
 - **Any source.** A microphone, a single program, or everything playing on a device.
 - **Virtual cables.** Up to 16, up to 192 kHz and 24 bits. Other programs see them as an ordinary mic and speakers. A cable nothing uses puts no load on the system.
-- **Effects.** Noise suppression, EQ, Equaliser+ (EQ, gate, compressor and noise reduction on the spectrum in one), compressor, limiter, de-esser, gate, echo, reverb, voice and pitch changes and more, plus VST2/VST3 plugins.
+- **Effects.** Noise suppression, EQ, Equaliser+ (EQ, gate, compressor and noise reduction on the spectrum in one), compressor, limiter, de-esser, gate, echo, reverb, voice and pitch changes, autotune and more, plus VST2/VST3 plugins.
 - **Processing.** Sound is processed once and goes to several places at the same time. Switch between different versions of the processing with a key.
 - **Soundboard.** Sounds on keys straight into a line, five ways of playing.
 - **Hotkeys.** For everything, including side mouse buttons. A key can be made LineMix-only: other programs will not receive it.

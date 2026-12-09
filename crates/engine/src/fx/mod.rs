@@ -55,7 +55,7 @@ pub use convolve::{ConvolveSpec, ImpulseStatus, MAX_IMPULSE_SECONDS, impulse_sta
 pub use declick::DeclickSpec;
 pub use delay::{DelaySpec, MAX_DELAY_MS};
 pub use pitch::{MAX_SEMITONES, MAX_WINDOW_MS, MIN_WINDOW_MS, PitchSpec};
-pub use voice::{MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, VoiceCharacter, VoiceSpec};
+pub use voice::{MAX_TUNE_SPEED_MS, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, VoiceCharacter, VoiceSpec};
 pub use denoise::{DenoiseSpec, PRINT_POINTS, PRINT_SECONDS, PRINT_STEP_HZ};
 pub use dynamics::{CompressorSpec, GateSpec, LimiterSpec, MAX_LOOKAHEAD_MS, MAX_PRECOMP_MS};
 pub use level::{EchoSpec, LevellerSpec, MAX_ECHO_MS, MAX_FEEDBACK, MAX_TAPS, Tap};

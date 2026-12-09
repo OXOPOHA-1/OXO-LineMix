@@ -7,7 +7,7 @@ use crossbeam_channel::Receiver;
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Ui, pos2, vec2};
 use linemix_engine::fx::{
     CROSSFEED_CUTOFF_RANGE_HZ, CROSSFEED_DELAY_RANGE_MS, CURVE_FROM_HZ, CURVE_TO_HZ, CurvePoint, MAX_CHANNEL_DELAY_MS, MAX_CURVE_POINTS,
-    MAX_DELAY_MS, MAX_EFFECTS, MAX_FEEDBACK, MAX_SEMITONES, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, MAX_SPLIT_BANDS, MAX_TAPS, MAX_WINDOW_MS, MIN_SPLIT_BANDS, MIN_WINDOW_MS, Oversampling,
+    MAX_DELAY_MS, MAX_EFFECTS, MAX_FEEDBACK, MAX_SEMITONES, MAX_TUNE_SPEED_MS, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, MAX_SPLIT_BANDS, MAX_TAPS, MAX_WINDOW_MS, MIN_SPLIT_BANDS, MIN_WINDOW_MS, Oversampling,
     PRINT_STEP_HZ, Readings,
     SPECTRUM_BANDS, SpectralMode, SpectralSection, SpectralSize, Take, Tap, ImpulseStatus, WIDEN_RANGE_MS, impulse_status, script_info, spectrum_band_hz,
 };
@@ -1165,11 +1165,21 @@ fn effect_summary(effect: &Effect, strings: &Strings) -> String {
         Effect::Voice(spec) => {
             let spec = spec.sanitised();
             let pitch = format!("{:+.1} {}", spec.pitch, strings.semitones_short).replace('-', "\u{2212}");
-            let name = match (spec.character, spec.pitch != 0.0) {
-                (VoiceCharacter::NoCharacter, _) => pitch,
-                (character, false) => character_name(character, strings).to_owned(),
-                (character, true) => format!("{}  ·  {pitch}", character_name(character, strings)),
-            };
+            let tuned = spec.tune > 0.0;
+            let mut parts: Vec<String> = Vec::new();
+            if spec.character != VoiceCharacter::NoCharacter {
+                parts.push(character_name(spec.character, strings).to_owned());
+            }
+            if spec.pitch != 0.0 || (spec.character == VoiceCharacter::NoCharacter && !tuned) {
+                parts.push(pitch);
+            }
+            if tuned {
+                parts.push(match usize::try_from(spec.tune_key) {
+                    Ok(key) if key < 12 => format!("{} {} {}", strings.voice_tune, strings.tune_notes[key], if spec.tune_minor { strings.tune_minor } else { strings.tune_major }),
+                    _ => strings.voice_tune.to_owned(),
+                });
+            }
+            let name = parts.join("  ·  ");
             if spec.amount < 0.995 { format!("{name}  ·  {:.0}%", spec.amount * 100.0) } else { name }
         }
         Effect::Pitch(spec) => {
@@ -2962,6 +2972,53 @@ impl App {
                                 }
                             }
                         });
+
+                        // Autotune: the voice pulled to the notes of a key.
+                        ui.add_space(6.0);
+                        widgets::section(ui, strings.voice_tune);
+                        let tune = if spec.tune <= 0.0 { strings.off.to_owned() } else { format!("{:.0}%", spec.tune * 100.0) };
+                        // "Strength" may be the character's "Amount" in
+                        // another language: a slider is known by its name,
+                        // and the two would move as one.
+                        ui.push_id("autotune", |ui| {
+                            param(ui, accent, strings.p_tune, &mut spec.tune, d.tune, (0.0, 1.0), Scale::Percent(0.01), &tune);
+                        });
+                        if spec.tune > 0.0 {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(8.0);
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                let mut every = spec.tune_key < 0;
+                                if widgets::toggle_chip(ui, strings.tune_all_notes, &mut every).clicked() {
+                                    spec.tune_key = -1;
+                                }
+                                for (key, name) in strings.tune_notes.iter().enumerate() {
+                                    let mut chosen = spec.tune_key == key as i32;
+                                    if widgets::toggle_chip(ui, name, &mut chosen).clicked() {
+                                        spec.tune_key = key as i32;
+                                    }
+                                }
+                            });
+                            if spec.tune_key >= 0 {
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(8.0);
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    for (minor, label) in [(false, strings.tune_major), (true, strings.tune_minor)] {
+                                        let mut chosen = spec.tune_minor == minor;
+                                        if widgets::toggle_chip(ui, label, &mut chosen).clicked() {
+                                            spec.tune_minor = minor;
+                                        }
+                                    }
+                                });
+                            }
+                            ui.add_space(4.0);
+                            let speed = if spec.tune_speed_ms <= 0.0 { strings.tune_instant.to_owned() } else { ms(spec.tune_speed_ms) };
+                            ui.push_id("autotune", |ui| {
+                                param(ui, accent, strings.p_tune_speed, &mut spec.tune_speed_ms, d.tune_speed_ms, (0.0, MAX_TUNE_SPEED_MS), Scale::Linear(1.0), &speed);
+                            });
+                            ui.add(egui::Label::new(egui::RichText::new(strings.tune_hint).font(theme::text(11.5)).color(theme::col().text_faint)).wrap());
+                        }
                     }
                     Effect::Pitch(spec) => {
                         let d = PitchSpec::default();
