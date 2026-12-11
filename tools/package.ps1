@@ -25,8 +25,12 @@ $build = Join-Path $root 'target\dist-build'
 $prefixes = @("$root=linemix")
 if ($env:CARGO_HOME) { $prefixes += "$($env:CARGO_HOME)=cargo" } else { $prefixes += "$(Join-Path $HOME '.cargo')=cargo" }
 if ($env:RUSTUP_HOME) { $prefixes += "$($env:RUSTUP_HOME)=rustup" } else { $prefixes += "$(Join-Path $HOME '.rustup')=rustup" }
+# The C runtime goes into both programs (crt-static). Linked the usual way they need
+# VCRUNTIME140.dll, which is not part of Windows: on a computer where nothing else has
+# brought it, neither the installer nor the program started.
+$flags = @('-Ctarget-feature=+crt-static') + ($prefixes | ForEach-Object { "--remap-path-prefix=$_" })
 # Separated by 0x1F, so folders with spaces in their names stay whole.
-$env:CARGO_ENCODED_RUSTFLAGS = ($prefixes | ForEach-Object { "--remap-path-prefix=$_" }) -join [char]0x1F
+$env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1F
 
 cargo build --release --locked -p linemix -p linemix-setup --target-dir $build
 if ($LASTEXITCODE -ne 0) { throw 'The build failed.' }
@@ -89,6 +93,7 @@ New-Item -ItemType Directory -Force $staging | Out-Null
 Copy-Item $program $staging
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $staging 'LICENSE.txt')
 Copy-Item (Join-Path $root 'NOTICE') (Join-Path $staging 'NOTICE.txt')
+Copy-Item (Join-Path $root 'THIRD-PARTY.md') (Join-Path $staging 'THIRD-PARTY.txt')
 Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $portable -Force
 
 Write-Host ''

@@ -17,6 +17,7 @@ mod platform;
 mod plugin_settings;
 mod share;
 mod ui;
+mod update;
 
 use std::io::Write;
 use std::sync::Arc;
@@ -38,14 +39,23 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
 }
 
 /// Open a web page in the default browser.
-pub(crate) fn open_url(url: &str) {
+/// Tell Windows how to start the program again after a failure: hidden,
+/// and, if it was quit with its cables kept (`resting`), as that again: the
+/// cables alone, not the whole program the user had closed.
+pub(crate) fn register_restart(resting: bool) {
+    let arguments = if resting { w!("--hidden --rest") } else { w!("--hidden") };
+    unsafe {
+        let _ = windows::Win32::System::Recovery::RegisterApplicationRestart(arguments, windows::Win32::System::Recovery::RESTART_NO_REBOOT);
+    }
+}
+
+pub(crate) fn open_url(url: &str) -> bool {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
     let url = wide(url);
-    unsafe {
-        ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    // Windows answers with a number over 32 when it has opened it.
+    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(url.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as usize > 32 }
 }
 
 /// The cable driver's installer the LineMix installer left next to the
@@ -175,6 +185,23 @@ fn main() {
     }
 
     init_logging();
+    // Should the program ever fail or hang, Windows starts it again, into
+    // the tray: the cables come back under the ids they had, and every line
+    // runs again. Not after a restart of Windows: starting with Windows is
+    // a setting of its own. (Windows does this only for a program that has
+    // run a minute, so a failure at start cannot loop.)
+    register_restart(false);
+    // For checking the above: fail on purpose, as a real failure would.
+    // Only in a build made for that check, as a release build is made
+    // (`cargo build --release -p linemix --features fail-after`), and only
+    // with LINEMIX_FAIL_AFTER set to the seconds to wait.
+    #[cfg(feature = "fail-after")]
+    if let Some(seconds) = std::env::var("LINEMIX_FAIL_AFTER").ok().and_then(|value| value.parse::<u64>().ok()) {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            panic!("failing on purpose after {seconds} s (LINEMIX_FAIL_AFTER)");
+        });
+    }
     // Not when started for a look at the interface (a check, not a use).
     if std::env::var_os("LINEMIX_SHOW").is_none() {
         filetype::register();
@@ -203,6 +230,16 @@ fn main() {
             shared.signals.repaint();
         }
     });
+    // Started again by Windows after a failure while quit with the cables
+    // kept: the cables alone, as it was.
+    if std::env::args().any(|arg| arg == "--rest") {
+        let mut core = shared.core.lock();
+        if core.quits_to_cables() {
+            core.rest();
+            shared.resting.store(true, Ordering::Release);
+            register_restart(true);
+        }
+    }
     let platform_thread = platform::spawn(shared.clone());
 
     let accent = shared.core.lock().config.settings.accent.unwrap_or(theme::DEFAULT_ACCENT);

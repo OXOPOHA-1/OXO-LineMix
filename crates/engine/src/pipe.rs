@@ -217,6 +217,10 @@ pub struct SinkShared {
     pub health: Health,
     /// Whether anybody takes what it plays (see [`Demand`]).
     pub demand: Demand,
+    /// Where its last minutes are kept, when they are (see
+    /// [`crate::Engine::set_rewind`]). Its thread only tries the lock: a
+    /// block missed while the ring is being changed is no harm.
+    pub rewind: Mutex<Option<Arc<crate::rewind::Rewind>>>,
 }
 
 impl SinkShared {
@@ -228,6 +232,7 @@ impl SinkShared {
             volume: AtomicF32::new(1.0),
             health: Health::default(),
             demand: Demand::default(),
+            rewind: Mutex::new(None),
         }
     }
 }
@@ -977,7 +982,7 @@ mod tests {
         let source = Arc::new(SourceShared::new());
         let link = Arc::new(LinkShared::new());
         let quieter = Effect::Eq(EqSpec { enabled: true, preamp_db: -6.0, ..EqSpec::default() });
-        link.chain.set(&ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: quieter, key_id: 0, key: None, key_mode: Default::default() }] });
+        link.chain.set(&ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: quieter, key_id: 0, key: None, key_mode: Default::default() }]));
         let (mut tx, mut rx) = feed(1, 48000, 48000, 20, source, link.clone());
         let input = vec![0.5f32; 480 * CHANNELS];
         let mut acc = vec![0.0f32; 480 * CHANNELS];
@@ -999,7 +1004,7 @@ mod tests {
         let source = Arc::new(SourceShared::new());
         let branch = Arc::new(BranchShared::new());
         let quieter = Effect::Eq(EqSpec { enabled: true, preamp_db: -12.0, ..EqSpec::default() });
-        branch.chain.set(&ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: quieter, key_id: 0, key: None, key_mode: Default::default() }] });
+        branch.chain.set(&ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: quieter, key_id: 0, key: None, key_mode: Default::default() }]));
 
         // One cable straight from the source, two through the branch.
         let mut fan = FanOut::new(48000, 4800 * CHANNELS);
@@ -1103,7 +1108,7 @@ mod tests {
     fn delayed() -> crate::fx::ChainSpec {
         use crate::fx::{ChainSpec, DelaySpec, Effect, Slot};
         let delay = Effect::Delay(DelaySpec { left_ms: 50.0, ..DelaySpec::default() });
-        ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: delay, key_id: 0, key: None, key_mode: Default::default() }] }
+        ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: delay, key_id: 0, key: None, key_mode: Default::default() }])
     }
 
     #[test]

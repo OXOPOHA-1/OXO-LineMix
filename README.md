@@ -18,11 +18,13 @@ An audio router for Windows: microphones, programs and devices into any outputs 
 ## ✦ What it does
 
 - **Any source.** A microphone, a single program, or everything playing on a device.
-- **Virtual cables.** Up to 16, up to 192 kHz and 24 bits. Other programs see them as an ordinary mic and speakers. A cable nothing uses puts no load on the system.
-- **Effects.** Noise suppression, EQ, Equaliser+ (EQ, gate, compressor and noise reduction on the spectrum in one), compressor, limiter, de-esser, gate, echo, reverb, voice and pitch changes, autotune and more, plus VST2/VST3 plugins.
+- **Virtual cables.** Up to 16, up to 192 kHz and 24 bits. Other programs see them as an ordinary mic and speakers. A cable nothing uses puts no load on the system. Cables can stay in Windows after the program is closed.
+- **Effects.** Noise suppression, EQ, Equaliser+ (EQ, gate, compressor and noise reduction on the spectrum in one), compressor, limiter, de-esser, gate, echo, reverb, voice and pitch changes, autotune, a channel strip for the voice, a guitar amp, modulation, a synth (played by voice, guitar or a MIDI keyboard) and more, plus VST2/VST3 plugins.
 - **Processing.** Sound is processed once and goes to several places at the same time. Switch between different versions of the processing with a key.
 - **Soundboard.** Sounds on keys straight into a line, five ways of playing.
 - **Hotkeys.** For everything, including side mouse buttons. A key can be made LineMix-only: other programs will not receive it.
+- **Last minutes.** A key saves what has just played on a chosen output to a file: 1 to 10 minutes.
+- **Devices are not lost.** After a Windows or driver update, microphones and outputs are found again by themselves; two microphones of one model are not mixed up.
 - **Profiles and settings files.** Switch profiles with a key. Settings, a profile or a preset save to a `.linemix` file for another computer.
 
 <table>
@@ -36,7 +38,7 @@ An audio router for Windows: microphones, programs and devices into any outputs 
 
 Windows 10 (2004 or newer) or 11, 64-bit.
 
-1. Download **`OXO-LineMix-Setup-1.0.2.exe`** from the [latest release](../../releases/latest) and run it.
+1. Download **`OXO-LineMix-Setup-1.0.4.exe`** from the [latest release](../../releases/latest) and run it.
 2. Pick a folder. *Program Files* by default.
 3. Install the cable driver now, or later from the **Cables** window.
 
@@ -46,7 +48,10 @@ Windows 10 (2004 or newer) or 11, 64-bit.
 > [!NOTE]
 > Windows may show SmartScreen because the installer is not code-signed: *More info → Run anyway*.
 
-Without installing: `OXO-LineMix-1.0.2-portable.zip` from the same release. To remove: *Settings → Apps → OXO LineMix*.
+> [!NOTE]
+> Once a day the program asks GitHub whether a newer version is out: one request with no personal data. It can be switched off in the settings, on the About page. An update downloaded from the program is checked against the SHA-256 that GitHub keeps for the file: the file arrived whole and is the one on GitHub. This is not an author's signature.
+
+Without installing: `OXO-LineMix-1.0.4-portable.zip` from the same release. To remove: *Settings → Apps → OXO LineMix*.
 
 ## ⌁ Getting started
 
@@ -57,7 +62,7 @@ Without installing: `OXO-LineMix-1.0.2-portable.zip` from the same release. To r
 
 ## ⁂ Build from source
 
-Windows 10/11 x64, [Rust](https://rustup.rs) 1.90+ with MSVC.
+Windows 10/11 x64, [Rust](https://rustup.rs) 1.95+ with MSVC.
 
 ```powershell
 cargo build --release     # target\release\linemix.exe

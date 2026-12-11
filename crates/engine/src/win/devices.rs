@@ -47,6 +47,13 @@ pub struct DeviceInfo {
     /// Adapter part, e.g. "Realtek(R) Audio".
     pub adapter: String,
     pub form: FormFactor,
+    /// The piece of hardware it is part of, as Windows knows it (for a USB
+    /// device "USB\VID_3142&PID_0031&MI_00\7&2D4F1EB&1&0000": its model,
+    /// then its serial number or, without one, the port it is in). Kept
+    /// when the drivers are put in again, which gives the endpoint a new
+    /// id: this tells two devices of the same model apart. Empty if
+    /// Windows does not say.
+    pub hardware: String,
     /// The Windows default device for its direction.
     pub is_default: bool,
 }
@@ -82,6 +89,18 @@ fn read_string(store: &IPropertyStore, key: &PROPERTYKEY) -> String {
     unsafe { store.GetValue(key).map(|value| value.to_string()).unwrap_or_default() }
 }
 
+/// Where an endpoint's property store keeps the hardware it is part of, as
+/// "{1}.USB\VID_3142&PID_0031&MI_00\7&2D4F1EB&1&0000".
+const HARDWARE: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 2 };
+
+/// The hardware path from that property, without its "{1}." in front.
+fn hardware_of(value: &str) -> String {
+    match value.strip_prefix('{').and_then(|rest| rest.split_once("}.")) {
+        Some((_, path)) => path.to_owned(),
+        None => value.to_owned(),
+    }
+}
+
 /// All endpoints that are currently plugged in and enabled.
 pub fn list_devices() -> Result<Vec<DeviceInfo>, String> {
     let _com = ComGuard::new();
@@ -105,6 +124,7 @@ fn list_devices_inner() -> windows::core::Result<Vec<DeviceInfo>> {
             let name = read_string(&store, &PKEY_Device_FriendlyName);
             let description = read_string(&store, &PKEY_Device_DeviceDesc);
             let adapter = read_string(&store, &PKEY_DeviceInterface_FriendlyName);
+            let hardware = hardware_of(&read_string(&store, &HARDWARE));
             let form = match read_string(&store, &PKEY_AudioEndpoint_FormFactor).trim().parse::<u32>() {
                 Ok(1) => FormFactor::Speakers,
                 Ok(2) => FormFactor::LineLevel,
@@ -122,6 +142,7 @@ fn list_devices_inner() -> windows::core::Result<Vec<DeviceInfo>> {
                 description,
                 adapter,
                 form,
+                hardware,
             });
         }
     }

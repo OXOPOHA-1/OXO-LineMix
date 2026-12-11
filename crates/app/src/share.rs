@@ -88,6 +88,14 @@ pub struct Package {
     /// Files its effects need.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Packed>,
+    /// The version of the settings (`config::VERSION`) of the program that
+    /// saved it; a file from before it was written is of the first.
+    #[serde(default = "first_settings")]
+    pub settings_version: u32,
+}
+
+fn first_settings() -> u32 {
+    1
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -170,12 +178,19 @@ impl Selection {
 /// Make the package `selection` asks for. Also returns the effect files
 /// that could not be put in (missing, unreadable or too large).
 pub fn build(config: &Config, selection: &Selection, present: &[DeviceInfo]) -> (Package, Vec<String>) {
-    let profiles: Vec<SharedProfile> = config
+    let mut profiles: Vec<SharedProfile> = config
         .profiles
         .iter()
         .filter(|p| selection.profiles.contains(&p.id))
         .filter_map(|p| Some(SharedProfile { name: p.name.clone(), hotkey: p.hotkey, setup: config.setup_of(p.id)? }))
         .collect();
+    // Which piece of hardware each device is (its model, then its serial
+    // number or port) stays on this computer: the file is given to others,
+    // and says only what each device was called.
+    for profile in &mut profiles {
+        profile.setup.sources.iter_mut().for_each(|s| s.known = None);
+        profile.setup.sinks.iter_mut().for_each(|s| s.known = None);
+    }
     let cables: Vec<Cable> = config.cables.iter().filter(|c| selection.cables.contains(&c.id)).cloned().collect();
     let presets: Vec<FxPreset> = selection.presets.iter().filter_map(|index| config.presets.get(*index)).cloned().collect();
     let blocks: Vec<SharedBlock> = config
@@ -257,6 +272,7 @@ pub fn build(config: &Config, selection: &Selection, present: &[DeviceInfo]) -> 
         blocks,
         devices,
         files,
+        settings_version: crate::config::VERSION,
     };
     (package, left_out)
 }
@@ -442,6 +458,9 @@ fn tidy(package: &mut Package) {
 }
 
 fn tidy_chain(chain: &mut ChainSpec) {
+    // Only effects that read are taken from a file: what does not read
+    // cannot be checked or counted, and nothing would ever show it.
+    chain.drop_unreadable();
     chain.slots.truncate(linemix_engine::fx::MAX_EFFECTS);
     for slot in &mut chain.slots {
         match &mut slot.effect {
@@ -579,12 +598,22 @@ fn parse(bytes: &[u8]) -> Result<Package, Problem> {
             return Err(Problem::Newer);
         }
         let mut package: Package = serde_json::from_slice(bytes).map_err(|_| Problem::NotOurs)?;
+        if package.settings_version < crate::config::VERSION {
+            // Saved by 1.0.3 or before: what its settings mean is kept.
+            let chains = package.profiles.iter_mut().flat_map(|profile| profile.setup.chains_mut());
+            chains
+                .chain(package.cables.iter_mut().map(|cable| &mut cable.fx))
+                .chain(package.presets.iter_mut().map(|preset| &mut preset.chain))
+                .chain(package.blocks.iter_mut().map(|block| &mut block.fx))
+                .for_each(crate::config::autotune_as_before);
+            package.settings_version = crate::config::VERSION;
+        }
         tidy(&mut package);
         return Ok(package);
     }
     // The program's own settings file, copied by hand: everything in it.
     if head.profiles.is_some() || head.sources.is_some() {
-        let mut config: Config = serde_json::from_slice(bytes).map_err(|_| Problem::NotOurs)?;
+        let mut config = Config::parse(bytes).map_err(|_| Problem::NotOurs)?;
         // Held to the same limits as a package before anything is made of it.
         config.profiles.truncate(MAX_PROFILES);
         config.sources.truncate(MAX_NODES);
@@ -604,14 +633,24 @@ fn parse(bytes: &[u8]) -> Result<Package, Problem> {
 
 // ------------------------------------------------------------ devices ----
 
-/// The device here that the one called `name` (with adapter `adapter`)
-/// stands for: one of the same name, or, for a virtual cable (an adapter
-/// named like one of `cables`), the cable's only device in that direction,
-/// whatever Windows calls it in this language. `taken` says which devices
-/// are spoken for.
+/// The device here that the one called `name` (with adapter `adapter`, part
+/// of `hardware`) stands for: one of the same name, or, for a virtual cable
+/// (an adapter named like one of `cables`), the cable's only device in that
+/// direction, whatever Windows calls it in this language. Of several of the
+/// same name (two microphones of one model), the one on the same hardware;
+/// if none is, and the hardware was known, none of them: a guess could swap
+/// two microphones, and the card asks instead. The same for the only one of
+/// the name on other hardware, when the device had a twin (`twins`): this
+/// may be the twin, and the device itself only unplugged for a while. And
+/// the same when it is of another model: another device that happens to be
+/// called the same.
+/// `taken` says which devices are spoken for.
+#[allow(clippy::too_many_arguments)]
 pub fn find_device<'a>(
     name: &str,
     adapter: &str,
+    hardware: &str,
+    twins: bool,
     render: bool,
     present: &'a [DeviceInfo],
     cables: &[String],
@@ -619,18 +658,75 @@ pub fn find_device<'a>(
 ) -> Option<&'a DeviceInfo> {
     let flow = if render { Flow::Render } else { Flow::Capture };
     let free = || present.iter().filter(|d| d.flow == flow && !taken(&d.id));
-    if !name.is_empty()
-        && let Some(device) = free().find(|d| d.name == name)
-    {
-        return Some(device);
+    if !name.is_empty() {
+        let plain = plain_name(name);
+        let alike: Vec<&DeviceInfo> = free().filter(|d| plain_name(&d.name) == plain).collect();
+        let same_hardware = |d: &&&DeviceInfo| !hardware.is_empty() && d.hardware == hardware;
+        match alike.as_slice() {
+            [] => {}
+            [only] => {
+                // The same device in another port, unless it may be its twin.
+                let other_hardware = !hardware.is_empty() && !only.hardware.is_empty() && only.hardware != hardware;
+                // Nor is it the same device if it is another model: any
+                // number of adapters, headsets and webcams are all called
+                // "USB Audio Device", and one of them plugged in while the
+                // device is away would take its place for good.
+                let other_model = match (model_of(hardware), model_of(&only.hardware)) {
+                    (Some(was), Some(is)) => !was.eq_ignore_ascii_case(is),
+                    _ => false,
+                };
+                if !(twins && other_hardware) && !other_model {
+                    return Some(only);
+                }
+            }
+            several => {
+                let same: Vec<&&DeviceInfo> = several.iter().filter(same_hardware).collect();
+                return match same.as_slice() {
+                    [one] => Some(**one),
+                    // Nothing to tell them apart by: the one of the very name.
+                    [] if hardware.is_empty() => several.iter().find(|d| d.name == name).or(several.first()).copied(),
+                    [] => None,
+                    // Several on the same hardware (two monitors on one
+                    // card): only the one of the very name, numbered as it
+                    // was; a guess could swap them.
+                    many => many.iter().find(|d| d.name == name).map(|d| **d),
+                };
+            }
+        }
     }
-    if !adapter.is_empty() && cables.iter().any(|cable| cable == adapter) {
-        let mut of_cable = free().filter(|d| d.adapter == adapter);
+    let adapter = plain_name(adapter);
+    if !adapter.is_empty() && cables.iter().any(|cable| plain_name(cable) == adapter) {
+        let mut of_cable = free().filter(|d| plain_name(&d.adapter) == adapter);
         if let (Some(device), None) = (of_cable.next(), of_cable.next()) {
             return Some(device);
         }
     }
     None
+}
+
+/// The model part of a hardware path (`DeviceInfo::hardware`): all of it
+/// but the last piece, which is the serial number or the port. `None` when
+/// the path is not known or has no such pieces.
+fn model_of(hardware: &str) -> Option<&str> {
+    hardware.rsplit_once('\\').map(|(model, _)| model)
+}
+
+/// A device's name without the number Windows puts before an adapter's name
+/// when it has met two of the same ("Microphone (2- FIFINE 683
+/// Microphone)"): a device keeps its old self around after its driver is
+/// put in again, and the number comes and goes with that.
+fn plain_name(name: &str) -> String {
+    let strip = |part: &str| -> String {
+        let digits = part.chars().take_while(char::is_ascii_digit).count();
+        match part[digits..].strip_prefix("- ") {
+            Some(rest) if digits > 0 => rest.to_owned(),
+            _ => part.to_owned(),
+        }
+    };
+    match name.split_once(" (") {
+        Some((what, adapter)) => format!("{what} ({}", strip(adapter)),
+        None => strip(name),
+    }
 }
 
 /// For each device the package names, the device here to use for it, where
@@ -652,7 +748,7 @@ pub fn propose(package: &Package, present: &[DeviceInfo], own_cables: &[Cable]) 
         if choice.is_some() {
             continue;
         }
-        let found = find_device(&note.name, &note.adapter, note.render, present, &cables, &|id| taken.contains(&(id.to_owned(), note.render)));
+        let found = find_device(&note.name, &note.adapter, "", false, note.render, present, &cables, &|id| taken.contains(&(id.to_owned(), note.render)));
         if let Some(device) = found {
             taken.insert((device.id.clone(), note.render));
             *choice = Some(device.id.clone());
@@ -687,7 +783,7 @@ pub fn adopt_awaited(config: &mut Config, present: &[DeviceInfo]) -> bool {
             }
             let kind_of = |endpoint: String| if render { SourceKind::Loopback { endpoint } } else { SourceKind::Device { endpoint } };
             let taken = |id: &str| setup.sources.iter().any(|s| s.kind == kind_of(id.to_owned()));
-            if let Some(device) = find_device(&awaited.name, &awaited.adapter, render, present, &cables, &taken) {
+            if let Some(device) = find_device(&awaited.name, &awaited.adapter, &awaited.hardware, awaited.twins, render, present, &cables, &taken) {
                 let kind = kind_of(device.id.clone());
                 let source = &mut setup.sources[index];
                 source.kind = kind;
@@ -704,11 +800,93 @@ pub fn adopt_awaited(config: &mut Config, present: &[DeviceInfo]) -> bool {
                 continue;
             }
             let taken = |id: &str| setup.sinks.iter().any(|s| s.kind == SinkKind::Device { endpoint: id.to_owned() });
-            if let Some(device) = find_device(&awaited.name, &awaited.adapter, true, present, &cables, &taken) {
+            if let Some(device) = find_device(&awaited.name, &awaited.adapter, &awaited.hardware, awaited.twins, true, present, &cables, &taken) {
                 let kind = SinkKind::Device { endpoint: device.id.clone() };
                 let sink = &mut setup.sinks[index];
                 sink.kind = kind;
                 sink.awaiting = None;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+/// Keep up with what Windows calls each device, and follow a device to its
+/// new id. While a source's or an output's device is here, its name and
+/// adapter are noted (`known`); when its id is gone (Windows gave the device
+/// a new one: an update reinstalling the sound drivers does that to every
+/// device at once), the device of that name here takes its place, as one
+/// from a file would (see `find_device`). Nothing that waits for a device
+/// from a file, and nothing already in use by another, is touched. Returns
+/// whether anything changed.
+pub fn follow_devices(config: &mut Config, present: &[DeviceInfo]) -> bool {
+    let cables: Vec<String> = config.cables.iter().map(|c| c.name.clone()).collect();
+    let mut changed = false;
+    let device_here = |endpoint: &str, flow: Flow| present.iter().find(|d| d.id == endpoint && d.flow == flow);
+    let noted = |device: &DeviceInfo| {
+        let plain = plain_name(&device.name);
+        let twins = present.iter().any(|other| other.id != device.id && other.flow == device.flow && plain_name(&other.name) == plain);
+        Some(Awaited { name: device.name.clone(), adapter: device.adapter.clone(), hardware: device.hardware.clone(), twins })
+    };
+    config.each_setup_mut(|setup| {
+        for index in 0..setup.sources.len() {
+            let source = &setup.sources[index];
+            let (endpoint, render) = match &source.kind {
+                SourceKind::Device { endpoint } => (endpoint.clone(), false),
+                SourceKind::Loopback { endpoint } => (endpoint.clone(), true),
+                SourceKind::App { .. } | SourceKind::Silence => continue,
+            };
+            if source.awaiting.is_some() {
+                continue;
+            }
+            let flow = if render { Flow::Render } else { Flow::Capture };
+            if let Some(device) = device_here(&endpoint, flow) {
+                let now = noted(device);
+                if setup.sources[index].known != now {
+                    setup.sources[index].known = now;
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(known) = source.known.clone() else { continue };
+            let kind_of = |endpoint: String| if render { SourceKind::Loopback { endpoint } } else { SourceKind::Device { endpoint } };
+            let taken = |id: &str| setup.sources.iter().any(|s| s.kind == kind_of(id.to_owned()));
+            if let Some(device) = find_device(&known.name, &known.adapter, &known.hardware, known.twins, render, present, &cables, &taken) {
+                log::info!("source {:?}: {} found again under a new id ({} -> {})", setup.sources[index].name, known.name, endpoint, device.id);
+                // Every source that was on the old id goes with it.
+                let old = kind_of(endpoint.clone());
+                for moved in setup.sources.iter_mut().filter(|s| s.kind == old) {
+                    moved.kind = kind_of(device.id.clone());
+                    moved.known = noted(device);
+                }
+                changed = true;
+            }
+        }
+        for index in 0..setup.sinks.len() {
+            let sink = &setup.sinks[index];
+            if sink.awaiting.is_some() {
+                continue;
+            }
+            let SinkKind::Device { endpoint } = sink.kind.clone();
+            if let Some(device) = device_here(&endpoint, Flow::Render) {
+                let now = noted(device);
+                if setup.sinks[index].known != now {
+                    setup.sinks[index].known = now;
+                    changed = true;
+                }
+                continue;
+            }
+            let Some(known) = sink.known.clone() else { continue };
+            let taken = |id: &str| setup.sinks.iter().any(|s| s.kind == SinkKind::Device { endpoint: id.to_owned() });
+            if let Some(device) = find_device(&known.name, &known.adapter, &known.hardware, known.twins, true, present, &cables, &taken) {
+                log::info!("output {:?}: {} found again under a new id ({} -> {})", setup.sinks[index].name, known.name, endpoint, device.id);
+                // Every output that was on the old id goes with it.
+                let old = SinkKind::Device { endpoint: endpoint.clone() };
+                for moved in setup.sinks.iter_mut().filter(|s| s.kind == old) {
+                    moved.kind = SinkKind::Device { endpoint: device.id.clone() };
+                    moved.known = noted(device);
+                }
                 changed = true;
             }
         }
@@ -730,7 +908,8 @@ pub struct Choices {
     pub presets: Vec<bool>,
     /// One for each block in the package.
     pub blocks: Vec<bool>,
-    /// Keep the keys that come with the profiles.
+    /// Keep the keys that come with the profiles, and the one that comes
+    /// with the settings (it saves the last minutes).
     pub keys: bool,
     /// Keys the file keeps to LineMix alone (`Hotkey::block`) stay so:
     /// Windows and other programs do not get them. Asked apart, since that
@@ -852,16 +1031,29 @@ fn each_pad(chain: &mut ChainSpec, mut visit: impl FnMut(&mut linemix_engine::fx
     }
 }
 
-/// How many keys of the chosen profiles are in use here already, for
-/// something of the live profile or to switch to a profile.
+/// How many keys of the chosen profiles and settings are in use here
+/// already, for something of the live profile, to switch to a profile or
+/// to save the last minutes.
 pub fn key_clashes(current: &Config, package: &Package, choices: &Choices) -> usize {
-    let own: HashSet<Combo> =
-        setup_keys(&current.live_setup()).chain(current.profiles.iter().filter_map(|p| p.hotkey).map(|h| h.combo)).collect();
+    // The key that saves the last minutes here stays unless the file's
+    // settings are taken and have one of their own to put in its place.
+    let own_rewind = current.settings.rewind_key.filter(|_| rewind_key(package, choices).is_none());
+    let own: HashSet<Combo> = setup_keys(&current.live_setup())
+        .chain(current.profiles.iter().filter_map(|p| p.hotkey).chain(own_rewind).map(|h| h.combo))
+        .collect();
     let theirs: HashSet<Combo> = chosen(&package.profiles, &choices.profiles)
         .flat_map(|p| setup_keys(&p.setup).chain(p.hotkey.map(|h| h.combo)))
         .chain(chosen(&package.blocks, &choices.blocks).flat_map(|b| chain_pad_keys(&b.fx)))
+        .chain(rewind_key(package, choices).map(|h| h.combo))
         .collect();
     theirs.intersection(&own).count()
+}
+
+/// The key that saves the last minutes, if the settings of the package have
+/// one and are taken: a key like those of the profiles, though it is kept
+/// with the settings.
+fn rewind_key(package: &Package, choices: &Choices) -> Option<Hotkey> {
+    package.settings.as_ref().filter(|_| choices.settings).and_then(|settings| settings.rewind_key)
 }
 
 /// The keys of a setup that LineMix keeps to itself.
@@ -873,8 +1065,8 @@ fn intercepted_keys(setup: &Setup) -> impl Iterator<Item = Combo> + '_ {
     nodes.chain(lines).chain(switches).chain(pads).flatten().filter(|hotkey| hotkey.block).map(|hotkey| hotkey.combo)
 }
 
-/// The keys of the chosen profiles that the file keeps to LineMix alone,
-/// each once.
+/// The keys of the chosen profiles and settings that the file keeps to
+/// LineMix alone, each once.
 pub fn keys_to_intercept(package: &Package, choices: &Choices) -> Vec<Combo> {
     let mut keys: Vec<Combo> = Vec::new();
     for profile in chosen(&package.profiles, &choices.profiles) {
@@ -885,13 +1077,19 @@ pub fn keys_to_intercept(package: &Package, choices: &Choices) -> Vec<Combo> {
             }
         }
     }
+    if let Some(combo) = rewind_key(package, choices).filter(|hotkey| hotkey.block).map(|hotkey| hotkey.combo)
+        && !keys.contains(&combo)
+    {
+        keys.push(combo);
+    }
     keys
 }
 
-/// Whether the chosen profiles and blocks have any keys at all.
+/// Whether the chosen profiles, blocks and settings have any keys at all.
 pub fn has_keys(package: &Package, choices: &Choices) -> bool {
     chosen(&package.profiles, &choices.profiles).any(|p| p.hotkey.is_some() || setup_keys(&p.setup).next().is_some())
         || chosen(&package.blocks, &choices.blocks).any(|b| chain_pad_keys(&b.fx).next().is_some())
+        || rewind_key(package, choices).is_some()
 }
 
 /// What the chosen things need that is neither on this computer nor in the
@@ -1079,6 +1277,15 @@ pub fn apply(current: &Config, package: &Package, choices: &Choices, moved: &Has
         }
     }
 
+    // The output whose last minutes are kept is named by its number, and
+    // the outputs that come have new ones.
+    let rewind_sink = package
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.rewind_sink)
+        .filter(|id| incoming.iter().any(|profile| profile.setup.sinks.iter().any(|sink| sink.id == *id)))
+        .and_then(|id| ids.get(&id).copied());
+
     let replace = choices.replace && !incoming.is_empty();
     if replace {
         config.sources.clear();
@@ -1214,6 +1421,23 @@ pub fn apply(current: &Config, package: &Package, choices: &Choices, moved: &Has
             .as_deref()
             .and_then(|endpoint| chosen_device.get(&(endpoint, true)))
             .and_then(|(here, _)| here.map(str::to_owned));
+        // The sounds of the keys are files like those of the effects: one
+        // anywhere but on a local drive is never opened.
+        config.settings.cue_on_file = theirs.cue_on_file.clone().filter(|path| is_local_path(path));
+        config.settings.cue_off_file = theirs.cue_off_file.clone().filter(|path| is_local_path(path));
+        // Whose last minutes are kept: with a whole setup moved, the same
+        // output, under the number it has now. Otherwise the number in the
+        // file names nothing here, or some other output; the choice made
+        // here is about the outputs here, and stays.
+        config.settings.rewind_sink = if replace { rewind_sink } else { current.settings.rewind_sink };
+        // The key that saves them is a key from a file like any other: it
+        // comes only with the keys, and takes no key away from Windows and
+        // the user's programs unless the user said so. Otherwise the key
+        // set here stays.
+        config.settings.rewind_key = match theirs.rewind_key {
+            Some(hotkey) if choices.keys => Some(Hotkey { block: hotkey.block && choices.intercept, ..hotkey }),
+            _ => current.settings.rewind_key,
+        };
     }
 
     config.repair();
@@ -1223,9 +1447,12 @@ pub fn apply(current: &Config, package: &Package, choices: &Choices, moved: &Has
 /// Point every source and output of `setup` at the device chosen for it
 /// here. One with no device here keeps what it had and is marked as waiting.
 fn remap_devices(setup: &mut Setup, chosen: &HashMap<(&str, bool), (Option<&str>, &DeviceNote)>) {
-    let awaited = |note: &DeviceNote| Some(Awaited { name: note.name.clone(), adapter: note.adapter.clone() });
+    let awaited = |note: &DeviceNote| Some(Awaited { name: note.name.clone(), adapter: note.adapter.clone(), hardware: String::new(), twins: false });
     let mut seen: HashSet<SourceKind> = HashSet::new();
     for source in &mut setup.sources {
+        // What a device was where the file was saved says nothing of the
+        // devices here: each is noted anew once it is seen.
+        source.known = None;
         let (before, render) = match &source.kind {
             SourceKind::Device { endpoint } => (endpoint.clone(), false),
             SourceKind::Loopback { endpoint } => (endpoint.clone(), true),
@@ -1245,6 +1472,7 @@ fn remap_devices(setup: &mut Setup, chosen: &HashMap<(&str, bool), (Option<&str>
     }
     let mut seen: HashSet<SinkKind> = HashSet::new();
     for sink in &mut setup.sinks {
+        sink.known = None;
         let SinkKind::Device { endpoint: before } = sink.kind.clone();
         let Some((here, note)) = chosen.get(&(before.as_str(), true)) else { continue };
         match here.map(|here| SinkKind::Device { endpoint: here.to_owned() }).filter(|kind| !seen.contains(kind)) {
@@ -1463,6 +1691,7 @@ mod tests {
             description: description.into(),
             adapter: adapter.into(),
             form: FormFactor::Other,
+            hardware: format!("hw-{id}"),
             is_default: false,
         }
     }
@@ -1475,6 +1704,7 @@ mod tests {
             fallback: false,
             fallback_to: None,
             awaiting: None,
+            known: None,
             gain: 1.0,
             muted: false,
             channels: Default::default(),
@@ -1493,6 +1723,7 @@ mod tests {
             fallback: false,
             fallback_to: None,
             awaiting: None,
+            known: None,
             gain: 1.0,
             muted: false,
             color: 0,
@@ -1620,9 +1851,9 @@ mod tests {
         let mut after = apply(&empty, &package, &choices, &HashMap::new()).config;
 
         assert_eq!(after.profiles.len(), 1);
-        assert_eq!(after.profiles[0].name, "Профиль 1");
+        assert_eq!(after.profiles[0].name, config.profiles[0].name);
         let mic = &after.sources[0];
-        assert_eq!(mic.awaiting, Some(Awaited { name: "Микрофон (Fifine)".into(), adapter: "Fifine".into() }));
+        assert_eq!(mic.awaiting, Some(Awaited { name: "Микрофон (Fifine)".into(), adapter: "Fifine".into(), hardware: String::new(), twins: false }));
         assert_eq!(after.sinks[0].kind, SinkKind::Device { endpoint: "phones-laptop".into() });
         assert!(after.sinks[0].awaiting.is_none());
         assert!(after.sinks[1].awaiting.is_some());
@@ -1651,6 +1882,93 @@ mod tests {
         // The microphone still waits; nothing else changes.
         assert!(after.sources[0].awaiting.is_some());
         assert!(!adopt_awaited(&mut after, &later));
+    }
+
+    #[test]
+    fn two_microphones_of_one_model_are_told_apart_by_their_hardware() {
+        // Two of the same model, in two ports: the same name.
+        let mut config = Config::default();
+        config.sources.push(source(1, SourceKind::Device { endpoint: "left-old".into() }, "Левый"));
+        config.sources.push(source(2, SourceKind::Device { endpoint: "right-old".into() }, "Правый"));
+        let twin = |id: &str, hardware: &str| {
+            let mut d = device(id, false, "Microphone", "FIFINE 683 Microphone");
+            d.hardware = hardware.into();
+            d
+        };
+        assert!(follow_devices(&mut config, &[twin("left-old", "USB\\port-1"), twin("right-old", "USB\\port-2")]));
+        // New ids, listed the other way round, one of them numbered.
+        let mut right = twin("right-new", "USB\\port-2");
+        right.name = "Microphone (2- FIFINE 683 Microphone)".into();
+        assert!(follow_devices(&mut config, &[right, twin("left-new", "USB\\port-1")]));
+        assert_eq!(config.sources[0].kind, SourceKind::Device { endpoint: "left-new".into() });
+        assert_eq!(config.sources[1].kind, SourceKind::Device { endpoint: "right-new".into() });
+        // Both moved to other ports as well: no telling which is which, so
+        // neither is guessed; each card asks.
+        let mut config_after = config.clone();
+        assert!(!follow_devices(&mut config_after, &[twin("a", "USB\\port-3"), twin("b", "USB\\port-4")]));
+        assert_eq!(config_after.sources[0].kind, config.sources[0].kind);
+        // One of them alone in another port: no telling which of the two it
+        // is, so it is not guessed either.
+        let mut alone = config.clone();
+        assert!(!follow_devices(&mut alone, &[twin("c", "USB\\port-9")]));
+        assert_eq!(alone.sources[0].kind, config.sources[0].kind);
+        // One of the two unplugged for a while, the other never in use:
+        // the one in use is not swapped for its twin.
+        let mut one = Config::default();
+        one.sources.push(source(1, SourceKind::Device { endpoint: "mine".into() }, "Мой"));
+        assert!(follow_devices(&mut one, &[twin("mine", "USB\\port-1"), twin("spare", "USB\\port-2")]));
+        assert!(one.sources[0].known.as_ref().unwrap().twins);
+        assert!(!follow_devices(&mut one, &[twin("spare", "USB\\port-2")]));
+        assert_eq!(one.sources[0].kind, SourceKind::Device { endpoint: "mine".into() });
+        // A microphone that never had a twin, moved to another port, is
+        // followed.
+        let mut single = Config::default();
+        single.sources.push(source(1, SourceKind::Device { endpoint: "only".into() }, "Один"));
+        assert!(follow_devices(&mut single, &[twin("only", "USB\\port-1")]));
+        assert!(follow_devices(&mut single, &[twin("moved", "USB\\port-7")]));
+        assert_eq!(single.sources[0].kind, SourceKind::Device { endpoint: "moved".into() });
+    }
+
+    #[test]
+    fn a_device_windows_gives_a_new_id_is_found_again_by_its_name() {
+        // An update reinstalls the sound drivers: the microphone, the cable
+        // and the headphones all come back under ids never seen before.
+        let mut config = Config::default();
+        config.sources.push(source(1, SourceKind::Device { endpoint: "mic-old".into() }, "Микрофон"));
+        config.sources.push(source(2, SourceKind::Device { endpoint: "mic-old".into() }, "Микрофон для записи"));
+        config.sources.push(source(3, SourceKind::Loopback { endpoint: "phones-old".into() }, "Что играет"));
+        config.sinks.push(sink(4, "cable-old", "ОСНОВА"));
+        config.sinks.push(sink(5, "phones-old", "Наушники"));
+        let before = vec![
+            device("mic-old", false, "Микрофон", "FIFINE 683 Microphone"),
+            device("cable-old", true, "Speakers", "ОСНОВА"),
+            device("phones-old", true, "Наушники", "Realtek"),
+        ];
+        // Seen once while they are here: their names are noted.
+        assert!(follow_devices(&mut config, &before));
+        assert_eq!(config.sources[0].known, Some(Awaited { name: "Микрофон (FIFINE 683 Microphone)".into(), adapter: "FIFINE 683 Microphone".into(), hardware: "hw-mic-old".into(), twins: false }));
+        assert!(!follow_devices(&mut config, &before), "nothing new: nothing changes");
+        // Windows numbers the microphone now: its old self is still about.
+        let mut mic = device("mic-new", false, "Микрофон", "2- FIFINE 683 Microphone");
+        mic.hardware = "hw-mic-old".into();
+        let after = vec![
+            mic,
+            device("cable-new", true, "Speakers", "ОСНОВА"),
+            device("phones-new", true, "Наушники", "Realtek"),
+            device("other", false, "Микрофон", "Logi C270 HD WebCam"),
+        ];
+        assert!(follow_devices(&mut config, &after));
+        assert_eq!(config.sources[0].kind, SourceKind::Device { endpoint: "mic-new".into() });
+        assert_eq!(config.sources[0].known.as_ref().unwrap().adapter, "2- FIFINE 683 Microphone");
+        assert_eq!(config.sources[1].kind, SourceKind::Device { endpoint: "mic-new".into() });
+        assert_eq!(config.sources[2].kind, SourceKind::Loopback { endpoint: "phones-new".into() });
+        assert_eq!(config.sinks[0].kind, SinkKind::Device { endpoint: "cable-new".into() });
+        assert_eq!(config.sinks[1].kind, SinkKind::Device { endpoint: "phones-new".into() });
+        assert!(!follow_devices(&mut config, &after));
+        // Gone with nothing of its name here: it stays as it was, waiting.
+        let unplugged = vec![device("phones-new", true, "Наушники", "Realtek")];
+        assert!(!follow_devices(&mut config, &unplugged));
+        assert_eq!(config.sources[0].kind, SourceKind::Device { endpoint: "mic-new".into() });
     }
 
     #[test]
@@ -1684,7 +2002,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&after.live_setup()).unwrap(), live_before);
         assert_eq!(after.profiles.len(), 2);
         let came = after.profiles.iter().find(|p| Some(p.id) == applied.first_profile).unwrap();
-        assert_eq!(came.name, "Профиль 1 (2)");
+        assert_eq!(came.name, format!("{} (2)", config.profiles[0].name));
         let setup = came.setup.as_ref().unwrap();
         // The same microphone is the same source in both profiles.
         assert_eq!(setup.sources[0].id, 1);
@@ -1828,7 +2146,7 @@ mod tests {
 
     /// A chain with one effect.
     fn chain_of(effect: Effect) -> ChainSpec {
-        ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect, key_id: 0, key: None, key_mode: Default::default() }] }
+        ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect, key_id: 0, key: None, key_mode: Default::default() }])
     }
 
     fn plugin(path: &str) -> Effect {
@@ -2084,5 +2402,211 @@ mod tests {
         // No keys taken: none.
         choices.keys = false;
         assert_eq!(pad_of(&apply(&mine, &package, &choices, &HashMap::new()).config).key, None);
+    }
+
+    /// The text of everything on the desktop as a file, with `slot` put
+    /// first into every effect chain in it.
+    fn file_with_slot_everywhere(slot: &str) -> String {
+        let (config, present) = desktop();
+        let text = serde_json::to_string(&build(&config, &Selection::all(&config), &present).0).unwrap();
+        assert!(text.contains(r#""slots":[]"#) && text.contains(r#""slots":[{"#));
+        text.replace(r#""slots":[]"#, &format!(r#""slots":[{slot}]"#)).replace(r#""slots":[{"id":1,"#, &format!(r#""slots":[{slot},{{"id":1,"#))
+    }
+
+    /// Every effect chain of a configuration, as it reads when the program
+    /// is started the next time.
+    fn chains_after_a_restart(config: &Config) -> Vec<ChainSpec> {
+        let mut again = Config::parse(&serde_json::to_vec(config).unwrap()).unwrap();
+        again.repair();
+        let stored: Vec<ChainSpec> = again.stored_setups().flat_map(|setup| setup.chains().map(|(_, chain)| chain.clone())).collect();
+        again.chains_mut().map(|chain| chain.clone()).chain(stored).collect()
+    }
+
+    #[test]
+    fn a_file_with_a_doubled_key_is_not_let_in() {
+        // A slot with a key written twice did not read as a slot, so no
+        // check saw it; kept as it was and saved, it read on the next
+        // start: a plugin out of a stranger's file, loaded unasked.
+        let doubled = r#"{"id":7,"id":7,"effect":{"type":"plugin","instance":1,"path":"\\\\host\\share\\x.vst3"}}"#;
+        let package = parse(file_with_slot_everywhere(doubled).as_bytes()).unwrap();
+        let (mine, present) = desktop();
+        for replace in [false, true] {
+            let mut choices = Choices::all(&package, &mine, &present);
+            choices.replace = replace;
+            // It is shown for what it is before anything is taken...
+            assert_eq!(plugins_to_allow(&package, &choices, &mine), ["x.vst3"]);
+            assert_eq!(absent_files(&package, &choices), ["x.vst3"]);
+            // ...and waits to be allowed, now and after any restart.
+            let after = apply(&mine, &package, &choices, &HashMap::new()).config;
+            let chains = chains_after_a_restart(&after);
+            let plugins: Vec<&linemix_engine::PluginSpec> = chains
+                .iter()
+                .flat_map(|chain| &chain.slots)
+                .filter_map(|slot| match &slot.effect {
+                    Effect::Plugin(spec) => Some(spec),
+                    _ => None,
+                })
+                .collect();
+            assert!(plugins.len() >= 4, "{}", plugins.len());
+            assert!(plugins.iter().all(|spec| spec.blocked));
+        }
+        // The same with the key doubled inside the effect, for a file that
+        // is opened by path.
+        let doubled = r#"{"id":7,"effect":{"type":"convolve","type":"convolve","path":"\\\\host\\share\\x.wav"}}"#;
+        let package = parse(file_with_slot_everywhere(doubled).as_bytes()).unwrap();
+        let after = apply(&mine, &package, &Choices::all(&package, &mine, &present), &HashMap::new()).config;
+        let chains = chains_after_a_restart(&after);
+        let paths: Vec<&str> = chains
+            .iter()
+            .flat_map(|chain| &chain.slots)
+            .filter_map(|slot| match &slot.effect {
+                Effect::Convolve(spec) => Some(spec.path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(paths.len() >= 4, "{}", paths.len());
+        assert!(paths.iter().all(|path| path.is_empty()), "{paths:?}");
+    }
+
+    #[test]
+    fn what_does_not_read_as_an_effect_does_not_come_in_from_a_file() {
+        // Kept for a later version in one's own settings; out of a file it
+        // could be anything, in any number, and no window would show it.
+        let unknown = r#"{"id":9,"effect":{"type":"from_the_future","path":"\\\\host\\share\\x"}}"#;
+        let flood = vec![unknown; 5000].join(",");
+        let package = parse(file_with_slot_everywhere(&flood).as_bytes()).unwrap();
+        assert!(!serde_json::to_string(&package).unwrap().contains("from_the_future"));
+        let (mine, present) = desktop();
+        let after = apply(&mine, &package, &Choices::all(&package, &mine, &present), &HashMap::new()).config;
+        assert!(!serde_json::to_string(&after).unwrap().contains("from_the_future"));
+        // The settings file itself, opened as a file, is held to the same.
+        let (mut config, _) = desktop();
+        config.presets[0].chain = serde_json::from_str(&format!(r#"{{"slots":[{unknown}]}}"#)).unwrap();
+        let own = serde_json::to_string(&config).unwrap();
+        assert!(own.contains("from_the_future"));
+        assert!(!serde_json::to_string(&parse(own.as_bytes()).unwrap()).unwrap().contains("from_the_future"));
+    }
+
+    #[test]
+    fn the_key_that_saves_the_last_minutes_comes_in_like_any_key_from_a_file() {
+        let (mut config, present) = desktop();
+        let enter = Combo { key: 0x0D, ..Combo::default() };
+        config.settings.rewind_key = Some(Hotkey { combo: enter, mode: Default::default(), block: true, cue: false });
+        let package = round_trip(&build(&config, &Selection { settings: true, ..Selection::default() }, &present).0);
+        // Somebody with a setup and such a key of their own takes the settings.
+        let (mut mine, _) = desktop();
+        mine.settings.rewind_key = key(0x7E);
+        let mut choices = Choices::all(&package, &mine, &present);
+        assert!(choices.settings && choices.keys && !choices.replace && !choices.intercept);
+        // It is a key the window asks about...
+        assert!(has_keys(&package, &choices));
+        assert_eq!(keys_to_intercept(&package, &choices), [enter]);
+        // ...that works, but is not taken away from every other program...
+        let after = apply(&mine, &package, &choices, &HashMap::new()).config;
+        assert_eq!(after.settings.rewind_key.map(|hotkey| (hotkey.combo, hotkey.block)), Some((enter, false)));
+        // ...unless the user says so.
+        choices.intercept = true;
+        let after = apply(&mine, &package, &choices, &HashMap::new()).config;
+        assert_eq!(after.settings.rewind_key.map(|hotkey| (hotkey.combo, hotkey.block)), Some((enter, true)));
+        // No keys taken: the one set here stays.
+        choices.keys = false;
+        let after = apply(&mine, &package, &choices, &HashMap::new()).config;
+        assert_eq!(after.settings.rewind_key, mine.settings.rewind_key);
+        // The settings left out: no key to ask about.
+        choices.settings = false;
+        assert!(!has_keys(&package, &choices) && keys_to_intercept(&package, &choices).is_empty());
+        // A key in use here already is counted, and then not taken unasked.
+        mine.sources[0].hotkey = key(0x0D);
+        let choices = Choices::all(&package, &mine, &present);
+        assert_eq!(key_clashes(&mine, &package, &choices), 1);
+        assert!(!choices.keys);
+    }
+
+    #[test]
+    fn a_sound_for_the_keys_off_this_computer_is_never_opened() {
+        let (mut config, present) = desktop();
+        config.settings.cue_on_file = Some(r"\\attacker\share\on.wav".into());
+        config.settings.cue_off_file = Some(r"C:\Sounds\off.wav".into());
+        let package = round_trip(&build(&config, &Selection { settings: true, ..Selection::default() }, &present).0);
+        let mine = Config::default();
+        let after = apply(&mine, &package, &Choices::all(&package, &mine, &[]), &HashMap::new()).config;
+        assert_eq!(after.settings.cue_on_file, None);
+        assert_eq!(after.settings.cue_off_file.as_deref(), Some(r"C:\Sounds\off.wav"));
+    }
+
+    #[test]
+    fn the_output_whose_last_minutes_are_kept_is_the_same_output_after_a_move() {
+        // On the desktop the cable into the stream is output 4.
+        let (mut config, present) = desktop();
+        config.settings.rewind_sink = Some(4);
+        let package = round_trip(&build(&config, &Selection::all(&config), &present).0);
+        // On a new computer everything gets new numbers.
+        let mut fresh = Config { next_id: 30, ..Config::default() };
+        fresh.repair();
+        let choices = Choices::all(&package, &fresh, &present);
+        assert!(choices.replace);
+        let after = apply(&fresh, &package, &choices, &HashMap::new()).config;
+        let kept = after.sinks.iter().find(|sink| Some(sink.id) == after.settings.rewind_sink).expect("an output of the setup that came");
+        assert_eq!(kept.name, "Стрим");
+        assert_ne!(kept.id, 4);
+        // Somebody with a setup of their own takes the file: the number in
+        // it says nothing about their outputs, and their own choice stays.
+        let (mut mine, _) = desktop();
+        mine.settings.rewind_sink = Some(3);
+        let choices = Choices::all(&package, &mine, &present);
+        assert!(choices.settings && !choices.replace);
+        assert_eq!(apply(&mine, &package, &choices, &HashMap::new()).config.settings.rewind_sink, Some(3));
+        mine.settings.rewind_sink = None;
+        assert_eq!(apply(&mine, &package, &choices, &HashMap::new()).config.settings.rewind_sink, None);
+    }
+
+    #[test]
+    fn another_model_of_the_same_name_is_not_taken_for_a_device_that_is_away() {
+        // Any number of adapters, headsets and webcams are "USB Audio Device".
+        let usb = |id: &str, render: bool, adapter: &str, hardware: &str| {
+            let mut d = device(id, render, if render { "Speakers" } else { "Microphone" }, adapter);
+            d.hardware = hardware.into();
+            d
+        };
+        let mut config = Config::default();
+        config.sources.push(source(1, SourceKind::Device { endpoint: "headset-mic".into() }, "Гарнитура"));
+        config.sinks.push(sink(2, "headset-ears", "Гарнитура"));
+        let headset = r"USB\VID_0D8C&PID_0014&MI_00\7&2D4F1EB&1&0000";
+        assert!(follow_devices(&mut config, &[usb("headset-mic", false, "USB Audio Device", headset), usb("headset-ears", true, "USB Audio Device", headset)]));
+        // The headset is unplugged, and a webcam and a sound adapter that
+        // were not there before are plugged in: Windows calls them the same.
+        let others = [
+            usb("webcam", false, "2- USB Audio Device", r"USB\VID_046D&PID_0825&MI_02\6&1A2B3C4D&0&0002"),
+            usb("adapter", true, "2- USB Audio Device", r"USB\VID_1B3F&PID_2008&MI_00\6&5E6F7A8B&0&0000"),
+        ];
+        assert!(!follow_devices(&mut config, &others));
+        assert_eq!(config.sources[0].kind, SourceKind::Device { endpoint: "headset-mic".into() });
+        assert_eq!(config.sinks[0].kind, SinkKind::Device { endpoint: "headset-ears".into() });
+        // The headset itself, back in another port under new ids, is followed.
+        let moved = r"usb\vid_0d8c&pid_0014&mi_00\8&11C0FFEE&0&0000";
+        assert!(follow_devices(&mut config, &[usb("headset-mic-2", false, "USB Audio Device", moved), usb("headset-ears-2", true, "USB Audio Device", moved)]));
+        assert_eq!(config.sources[0].kind, SourceKind::Device { endpoint: "headset-mic-2".into() });
+        assert_eq!(config.sinks[0].kind, SinkKind::Device { endpoint: "headset-ears-2".into() });
+    }
+
+    #[test]
+    fn a_file_says_what_its_devices_were_called_and_not_which_hardware_they_are() {
+        let (mut config, present) = desktop();
+        // Seen here, each device is noted with its hardware.
+        assert!(follow_devices(&mut config, &present));
+        assert!(config.sources[0].known.as_ref().is_some_and(|known| known.hardware == "hw-mic-pc"));
+        let (package, _) = build(&config, &Selection::all(&config), &present);
+        let text = serde_json::to_string(&package).unwrap();
+        assert!(!text.contains("hw-") && !text.contains("\"known\"") && !text.contains("\"hardware\""), "{text}");
+        assert!(text.contains("Микрофон (Fifine)"));
+        // Nor is what somebody else's file says of its devices kept here.
+        let mut package = round_trip(&package);
+        let theirs = Some(Awaited { name: "Микрофон (Fifine)".into(), adapter: "Fifine".into(), hardware: r"USB\VID_3142&PID_0031&MI_00\serial".into(), twins: true });
+        package.profiles[0].setup.sources.iter_mut().for_each(|s| s.known = theirs.clone());
+        package.profiles[0].setup.sinks.iter_mut().for_each(|s| s.known = theirs.clone());
+        let mine = Config::default();
+        let after = apply(&mine, &package, &Choices::all(&package, &mine, &[]), &HashMap::new()).config;
+        assert_eq!(after.sources.len(), 2);
+        assert!(after.sources.iter().all(|s| s.known.is_none()) && after.sinks.iter().all(|s| s.known.is_none()));
     }
 }

@@ -17,13 +17,12 @@ fn chain() -> ChainSpec {
         Effect::Echo(EchoSpec::default()),
         Effect::Voice(VoiceSpec { character: VoiceCharacter::Woman, ..VoiceSpec::default() }),
     ];
-    ChainSpec {
-        slots: effects
-            .into_iter()
-            .enumerate()
-            .map(|(i, effect)| Slot { id: i as u64 + 1, enabled: true, effect, key_id: 0, key: None, key_mode: Default::default() })
-            .collect(),
-    }
+    let slots = effects
+        .into_iter()
+        .enumerate()
+        .map(|(i, effect)| Slot { id: i as u64 + 1, enabled: true, effect, key_id: 0, key: None, key_mode: Default::default() })
+        .collect();
+    ChainSpec::from_slots(slots)
 }
 
 /// A second of voice, then a slow fade far below anything audible.

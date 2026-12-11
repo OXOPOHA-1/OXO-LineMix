@@ -1,6 +1,6 @@
 [package]
 name = "linemix-setup"
-description = "The installer of OXO LineMix: installs the program for the current user, offers the virtual cable driver, and removes it all again."
+description = "The installer of OXO LineMix: installs the program for everyone on the computer, offers the virtual cable driver, and removes it all again."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

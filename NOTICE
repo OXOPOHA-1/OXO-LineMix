@@ -9,7 +9,8 @@ work derived from it, and every copy must credit the author, OXOPOHA.
 Third-party parts
 -----------------
 
-The libraries built into the program are listed, with their licences, in THIRD-PARTY.md.
+The libraries built into the program are listed, with their licences, in THIRD-PARTY.md,
+which comes with the program as THIRD-PARTY.txt.
 
 Virtual cables run on the usbip-win2 driver (https://github.com/vadimgrn/usbip-win2),
 Copyright (c) 2021-2026 Vadym Hrynchyshyn, under the BSD 2-Clause License. The installer of

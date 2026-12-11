@@ -278,7 +278,11 @@ impl App {
             }
             ctx.request_repaint_of(ViewportId::ROOT);
         }
-        if matches!(window.key, Window::Switch(_)) && core.recording.take().is_some() {
+        // Whatever the window: this was done for a switch's alone, and a
+        // key asked for in the settings or in an effect's window was still
+        // awaited after it had closed. The next key pressed anywhere in
+        // Windows, a letter typed in another program, became the hotkey.
+        if core.recording.take().is_some() {
             self.shared.hotkeys_changed();
         }
     }
@@ -520,6 +524,10 @@ impl App {
                     window.key = next;
                     window.pane = Pane::new();
                     window.seen_at = None;
+                    // The key editor it showed is gone with what it showed.
+                    if core.recording.take().is_some() {
+                        self.shared.hotkeys_changed();
+                    }
                     ctx.request_repaint();
                     ctx.request_repaint_of(ViewportId::ROOT);
                 }

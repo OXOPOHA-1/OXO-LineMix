@@ -103,7 +103,7 @@ fn main() {
     let mono: Vec<f32> = stereo.chunks_exact(2).map(|f| 0.5 * (f[0] + f[1])).collect();
 
     let shared = ChainShared::new();
-    shared.set(&ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Declick(DeclickSpec { sensitivity, depth_db }), key_id: 0, key: None, key_mode: Default::default() }] });
+    shared.set(&ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Declick(DeclickSpec { sensitivity, depth_db }), key_id: 0, key: None, key_mode: Default::default() }]));
     let mut state = ChainState::new(rate);
     state.prepare(&shared);
     // Blocks of 10 ms, as a line runs; what was turned down in each.

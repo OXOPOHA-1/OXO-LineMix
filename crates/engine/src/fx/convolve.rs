@@ -7,9 +7,9 @@
 //!
 //! The file is read, brought to the stream's sample rate and cut into blocks
 //! on a thread of its own; the audio thread only ever receives the finished
-//! result. Until it arrives the sound passes unchanged. The work per block
-//! is one transform in, one sum over the blocks of the response, and one
-//! transform out, which adds one block (about 5 ms) of delay.
+//! result. Until it arrives the sound passes unchanged. The first few milliseconds use small
+//! blocks so the delay stays at one block (about 5 ms). Later reflections
+//! use longer transforms and their work is spread across the small blocks.
 //!
 //! A file of four channels is a true stereo response: what the left input
 //! does to the left and the right output, and what the right input does to
@@ -59,11 +59,20 @@ pub struct ConvolveSpec {
     /// Bring the response to a level at which no frequency comes out louder
     /// than it went in.
     pub normalise: bool,
+    /// Bring the response to the level at which what comes out is as loud
+    /// as what went in, on the whole (its energy made one): a room or a
+    /// cabinet recorded as it was sounds 10-20 dB louder than the sound it
+    /// was given, and taken as it was it overloaded the output. On unless
+    /// switched off; `normalise`, when on, comes first.
+    /// A response saved before this was there (the field missing) stays as
+    /// it was set up by ear: only new ones are levelled.
+    #[serde(default)]
+    pub auto_level: bool,
 }
 
 impl Default for ConvolveSpec {
     fn default() -> Self {
-        Self { path: String::new(), wet_db: 0.0, dry_db: Self::OFF_DB, gain_db: 0.0, trim_start_ms: 0.0, trim_end_ms: 0.0, normalise: false }
+        Self { path: String::new(), wet_db: 0.0, dry_db: Self::OFF_DB, gain_db: 0.0, trim_start_ms: 0.0, trim_end_ms: 0.0, normalise: false, auto_level: true }
     }
 }
 
@@ -85,7 +94,7 @@ impl ConvolveSpec {
     /// it is brought to a level.
     fn shaping(&self) -> Shaping {
         let trim = |ms: f32| if ms.is_finite() { ms.clamp(0.0, Self::MAX_TRIM_MS) } else { 0.0 };
-        Shaping { trim_start_ms: trim(self.trim_start_ms), trim_end_ms: trim(self.trim_end_ms), normalise: self.normalise }
+        Shaping { trim_start_ms: trim(self.trim_start_ms), trim_end_ms: trim(self.trim_end_ms), normalise: self.normalise, auto_level: self.auto_level }
     }
 }
 
@@ -96,6 +105,7 @@ struct Shaping {
     trim_start_ms: f32,
     trim_end_ms: f32,
     normalise: bool,
+    auto_level: bool,
 }
 
 /// What is known about an impulse response file.
@@ -120,13 +130,36 @@ pub fn impulse_status(path: &str) -> Option<ImpulseStatus> {
     STATUS.lock().get(path).cloned()
 }
 
-type Mailbox = Arc<Mutex<Option<Box<Convolver>>>>;
+/// The shape of the response in the file at `path`, for drawing: its
+/// loudest moment in each of `points` equal stretches, dB under the loudest
+/// of all (no lower than -90), and how long the whole file is, s. Read here
+/// and now: for the window, not the audio.
+pub fn impulse_outline(path: &str, points: usize) -> Result<(Vec<f32>, f32), String> {
+    let size = std::fs::metadata(path).map_err(|error| error.to_string())?.len();
+    if size > MAX_FILE_BYTES {
+        return Err("the file is too large".into());
+    }
+    let wave = read_wav(&std::fs::read(path).map_err(|error| error.to_string())?)?;
+    let frames = wave.channels.iter().map(Vec::len).max().unwrap_or(0);
+    if frames == 0 || points == 0 {
+        return Err("the file is empty".into());
+    }
+    let peaks: Vec<f32> = (0..points)
+        .map(|point| {
+            let (from, to) = (point * frames / points, ((point + 1) * frames / points).max(point * frames / points + 1).min(frames));
+            wave.channels.iter().flat_map(|channel| channel.get(from..to.min(channel.len())).unwrap_or(&[])).fold(0.0f32, |most, v| most.max(v.abs()))
+        })
+        .collect();
+    let loudest = peaks.iter().copied().fold(1e-12f32, f32::max);
+    let outline = peaks.iter().map(|peak| (20.0 * (peak / loudest).max(1e-9).log10()).max(-90.0)).collect();
+    Ok((outline, frames as f32 / wave.rate as f32))
+}
 
 struct Request {
     path: String,
     rate: u32,
     shaping: Shaping,
-    mailbox: Mailbox,
+    mailbox: rtrb::Producer<Box<Convolver>>,
 }
 
 /// The loading thread, and the way to it.
@@ -162,16 +195,17 @@ static LOADER: LazyLock<Loader> = LazyLock::new(|| {
 });
 
 /// Read the file a request asks for and leave the result in its mailbox.
-fn serve(request: Request) {
+fn serve(mut request: Request) {
     // Nobody waits for this one any more: a newer setting (a trim being
     // dragged) has asked again since.
-    if Arc::strong_count(&request.mailbox) == 1 {
+    if request.mailbox.is_abandoned() {
         return;
     }
     STATUS.lock().insert(request.path.clone(), ImpulseStatus::Loading);
     let status = match load(&request.path, request.rate, request.shaping) {
         Ok((convolver, status)) => {
-            *request.mailbox.lock() = Some(Box::new(convolver));
+            // Each request has one slot and delivers exactly one response.
+            let _ = request.mailbox.push(Box::new(convolver));
             status
         }
         Err(reason) => {
@@ -250,6 +284,24 @@ fn shape(wave: &Wave, rate: u32, shaping: Shaping) -> Result<Vec<Vec<f32>>, Stri
         if loudest > 0.0 {
             for sample in channels.iter_mut().flatten() {
                 *sample /= loudest;
+            }
+        }
+    } else if shaping.auto_level {
+        // Each output's energy made one: with four channels (true stereo)
+        // two paths go into each output.
+        let paths_per_output = if channels.len() == 4 { 2.0 } else { 1.0 };
+        // Measured on the response as it is at the file's own rate (the
+        // same part of it): brought to a higher rate it is more, smaller
+        // samples, their squares add up to less, and levelled by that a
+        // 48 kHz room came out 3 dB louder on a 96 kHz line and 6 dB louder
+        // on a 192 kHz one.
+        let own = if rate == wave.rate { None } else { Some(shape(wave, wave.rate, Shaping { normalise: false, auto_level: false, ..shaping })?) };
+        let measured = own.as_ref().unwrap_or(&channels);
+        let energy: f64 = measured.iter().flatten().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / measured.len() as f64 * paths_per_output;
+        if energy > 0.0 {
+            let scale = (1.0 / energy.sqrt()) as f32;
+            for sample in channels.iter_mut().flatten() {
+                *sample *= scale;
             }
         }
     }
@@ -408,53 +460,41 @@ pub(super) fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 // ---------------------------------------------------------- convolver ----
 
-/// An impulse response ready to be applied, with the state of one stream.
-struct Convolver {
+/// Partitions of one size share an input history. Each output needs just one
+/// inverse transform, even when both inputs contribute to it.
+struct PartitionBank {
     block: usize,
     partitions: usize,
     forward: Arc<dyn RealToComplex<f32>>,
     inverse: Arc<dyn ComplexToReal<f32>>,
     scratch: Vec<Complex<f32>>,
-    /// Per channel of the response: the spectrum of each of its blocks.
-    /// One or two channels: one per side; four: from each input to each
-    /// output (LL, LR, RL, RR).
-    impulse: Vec<Vec<Complex<f32>>>,
-    /// Per channel of the stream: the spectra of its last blocks, as a ring.
-    history: [Vec<Complex<f32>>; CHANNELS],
-    head: usize,
-    /// How many blocks in a row have been the same on both sides.
-    alike: usize,
-    /// Per channel: the previous block and the one being filled.
-    window: [Vec<f32>; CHANNELS],
-    /// Per channel: the finished block being handed out.
-    out: [Vec<f32>; CHANNELS],
-    fill: usize,
     time: Vec<f32>,
-    sum: Vec<Complex<f32>>,
+    impulse: Vec<Vec<Complex<f32>>>,
+    history: [Vec<Complex<f32>>; CHANNELS],
+    sum: [Vec<Complex<f32>>; CHANNELS],
+    newest: usize,
+    valid: usize,
+    alike: usize,
 }
 
-impl Convolver {
-    fn new(impulse: &[Vec<f32>], rate: u32) -> Self {
-        let block = (rate as usize / 200).next_power_of_two().max(64);
+impl PartitionBank {
+    fn new(channels: &[Vec<f32>], offset: usize, length: usize, block: usize) -> Self {
         let bins = block + 1;
-        let longest = impulse.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        let partitions = longest.div_ceil(block);
-        let mut planner = RealFftPlanner::<f32>::new();
+        let partitions = length.div_ceil(block);
+        let mut planner = RealFftPlanner::new();
         let forward = planner.plan_fft_forward(2 * block);
         let inverse = planner.plan_fft_inverse(2 * block);
         let mut scratch = vec![Complex::default(); forward.get_scratch_len().max(inverse.get_scratch_len())];
-        let mut time = vec![0.0f32; 2 * block];
-        let used = if impulse.len() == 4 { 4 } else { impulse.len().min(CHANNELS) };
-        let spectra = impulse
+        let mut time = vec![0.0; 2 * block];
+        let impulse = channels
             .iter()
-            .take(used)
             .map(|channel| {
                 let mut spectra = vec![Complex::default(); partitions * bins];
                 for (index, spectrum) in spectra.chunks_exact_mut(bins).enumerate() {
                     time.fill(0.0);
-                    let from = index * block;
-                    if from < channel.len() {
-                        let part = &channel[from..(from + block).min(channel.len())];
+                    let start = offset + index * block;
+                    if start < channel.len() {
+                        let part = &channel[start..(start + block).min(channel.len()).min(offset + length)];
                         time[..part.len()].copy_from_slice(part);
                     }
                     let _ = forward.process_with_scratch(&mut time, spectrum, &mut scratch);
@@ -468,95 +508,233 @@ impl Convolver {
             forward,
             inverse,
             scratch,
-            impulse: spectra,
-            history: [vec![Complex::default(); partitions * bins], vec![Complex::default(); partitions * bins]],
-            head: 0,
-            alike: 0,
-            window: [vec![0.0; 2 * block], vec![0.0; 2 * block]],
-            out: [vec![0.0; block], vec![0.0; block]],
-            fill: 0,
             time,
-            sum: vec![Complex::default(); bins],
+            impulse,
+            history: std::array::from_fn(|_| vec![Complex::default(); partitions * bins]),
+            sum: std::array::from_fn(|_| vec![Complex::default(); bins]),
+            newest: 0,
+            valid: 0,
+            alike: 0,
         }
     }
 
-    /// One block is complete: work out the next block of output.
-    fn turn(&mut self) {
-        let bins = self.block + 1;
-        // The same on both sides with a one-channel response: do it once, but
-        // only when the sides have been the same for the whole history. Older
-        // blocks still in it may differ (one side played, then silence), and
-        // the tail of those must stay on its own side.
-        let alike = self.impulse.len() == 1 && self.window[0] == self.window[1];
-        self.alike = if alike { self.alike + 1 } else { 0 };
-        let same = self.alike > self.partitions;
-        if self.impulse.len() == 4 {
-            self.turn_true_stereo();
-            return;
+    fn begin(&mut self, window: &[Vec<f32>; CHANNELS]) {
+        self.valid = (self.valid + 1).min(self.partitions);
+        // A mono filter can share the left result once every spectrum that
+        // contributes to it came from identical left and right windows.
+        self.alike = if self.impulse.len() == 1 && window[0] == window[1] { self.alike.saturating_add(1) } else { 0 };
+        for sum in &mut self.sum {
+            sum.fill(Complex::default());
         }
-        for channel in 0..CHANNELS {
-            if channel == 1 && same {
-                let (left, right) = self.out.split_at_mut(1);
-                right[0].copy_from_slice(&left[0]);
-                let (left, right) = self.history.split_at_mut(1);
-                let at = self.head * bins;
-                right[0][at..at + bins].copy_from_slice(&left[0][at..at + bins]);
-            } else {
-                self.time.copy_from_slice(&self.window[channel]);
-                let at = self.head * bins;
-                let _ = self.forward.process_with_scratch(&mut self.time, &mut self.history[channel][at..at + bins], &mut self.scratch);
-                let impulse = &self.impulse[channel.min(self.impulse.len() - 1)];
-                self.sum.fill(Complex::default());
-                for (index, part) in impulse.chunks_exact(bins).enumerate() {
-                    // The block that arrived `index` blocks ago.
-                    let from = (self.head + self.partitions - index) % self.partitions * bins;
-                    let heard = &self.history[channel][from..from + bins];
-                    for ((sum, x), h) in self.sum.iter_mut().zip(heard).zip(part) {
-                        *sum += x * h;
-                    }
-                }
-                let _ = self.inverse.process_with_scratch(&mut self.sum, &mut self.time, &mut self.scratch);
-                let scale = 1.0 / (2 * self.block) as f32;
-                for (out, sample) in self.out[channel].iter_mut().zip(&self.time[self.block..]) {
-                    *out = sample * scale;
-                }
-            }
-            self.window[channel].copy_within(self.block.., 0);
-        }
-        self.head = (self.head + 1) % self.partitions;
     }
 
-    /// [`Convolver::turn`] for a true stereo response: each output is the
-    /// sum of both inputs, each through its own path.
-    fn turn_true_stereo(&mut self) {
+    fn transform(&mut self, channel: usize, window: &[f32]) {
         let bins = self.block + 1;
-        let at = self.head * bins;
-        for channel in 0..CHANNELS {
-            self.time.copy_from_slice(&self.window[channel]);
+        let at = self.newest * bins;
+        if channel == 1 && self.alike >= self.partitions {
+            // Keep the right history ready for the first input that differs.
+            let [left, right] = &mut self.history;
+            right[at..at + bins].copy_from_slice(&left[at..at + bins]);
+        } else {
+            self.time.copy_from_slice(window);
             let _ = self.forward.process_with_scratch(&mut self.time, &mut self.history[channel][at..at + bins], &mut self.scratch);
         }
-        for output in 0..CHANNELS {
-            self.sum.fill(Complex::default());
-            for input in 0..CHANNELS {
-                let impulse = &self.impulse[input * CHANNELS + output];
-                for (index, part) in impulse.chunks_exact(bins).enumerate() {
-                    let from = (self.head + self.partitions - index) % self.partitions * bins;
-                    let heard = &self.history[input][from..from + bins];
-                    for ((sum, x), h) in self.sum.iter_mut().zip(heard).zip(part) {
-                        *sum += x * h;
-                    }
+    }
+
+    /// The range counts bins across consecutive partitions. A callback can
+    /// stop partway through a partition and the next one resumes there.
+    fn accumulate(&mut self, mut from: usize, end: usize) {
+        let bins = self.block + 1;
+        // After a reset, ignore old spectra until fresh input replaces them.
+        // This avoids clearing ten seconds of history in a single callback.
+        let end = end.min(self.valid * bins);
+        let paths = if self.impulse.len() == 4 {
+            4
+        } else if self.alike >= self.partitions {
+            1
+        } else {
+            2
+        };
+        while from < end {
+            let partition = from / bins;
+            let first = from % bins;
+            let count = (end - from).min(bins - first);
+            let heard = (self.newest + self.partitions - partition) % self.partitions * bins + first;
+            for path in 0..paths {
+                let input = if paths == 4 { path / CHANNELS } else { path };
+                let output = path % CHANNELS;
+                let response = &self.impulse[path.min(self.impulse.len() - 1)][from..from + count];
+                let history = &self.history[input][heard..heard + count];
+                for ((sum, x), h) in self.sum[output][first..first + count].iter_mut().zip(history).zip(response) {
+                    *sum += x * h;
                 }
             }
-            let _ = self.inverse.process_with_scratch(&mut self.sum, &mut self.time, &mut self.scratch);
+            from += count;
+        }
+    }
+
+    fn render(&mut self, channel: usize, out: &mut [Vec<f32>; CHANNELS]) {
+        if channel == 1 && self.alike >= self.partitions {
+            let [left, right] = out;
+            right.copy_from_slice(left);
+        } else {
+            let _ = self.inverse.process_with_scratch(&mut self.sum[channel], &mut self.time, &mut self.scratch);
+            // Overlap-save keeps the half where circular and linear convolution agree.
             let scale = 1.0 / (2 * self.block) as f32;
-            for (out, sample) in self.out[output].iter_mut().zip(&self.time[self.block..]) {
+            for (out, sample) in out[channel].iter_mut().zip(&self.time[self.block..]) {
                 *out = sample * scale;
             }
         }
-        for window in &mut self.window {
-            window.copy_within(self.block.., 0);
+    }
+
+    fn advance(&mut self) {
+        self.newest = (self.newest + 1) % self.partitions;
+    }
+
+    fn clear(&mut self) {
+        for sum in &mut self.sum {
+            sum.fill(Complex::default());
         }
-        self.head = (self.head + 1) % self.partitions;
+        self.newest = 0;
+        self.valid = 0;
+        self.alike = 0;
+    }
+}
+
+/// A tail starts two of its own blocks into the response. While collecting
+/// block N, it computes block N-1 and plays block N-2. The head delays the
+/// resulting mix by one small block.
+struct Tail {
+    bank: PartitionBank,
+    steps: usize,
+    step: usize,
+    collecting: [Vec<f32>; CHANNELS],
+    window: [Vec<f32>; CHANNELS],
+    rendering: [Vec<f32>; CHANNELS],
+    playing: [Vec<f32>; CHANNELS],
+}
+
+impl Tail {
+    fn new(channels: &[Vec<f32>], length: usize, block: usize, small: usize) -> Self {
+        let steps = block / small;
+        Self {
+            bank: PartitionBank::new(channels, 2 * block, length, block),
+            // Starting halfway through a silent block staggers the transforms
+            // of successive sizes without changing the distance to playback.
+            steps,
+            step: steps / 2,
+            collecting: std::array::from_fn(|_| vec![0.0; 2 * block]),
+            window: std::array::from_fn(|_| vec![0.0; 2 * block]),
+            rendering: std::array::from_fn(|_| vec![0.0; block]),
+            playing: std::array::from_fn(|_| vec![0.0; block]),
+        }
+    }
+
+    fn tick(&mut self, input: &[Vec<f32>; CHANNELS], out: &mut [Vec<f32>; CHANNELS]) {
+        let block = self.bank.block;
+        let small = out[0].len();
+        let first = self.step * small;
+        let last = first + small;
+        for channel in 0..CHANNELS {
+            self.collecting[channel][first..last].copy_from_slice(&self.window[channel][block + first..block + last]);
+            self.collecting[channel][block + first..block + last].copy_from_slice(&input[channel][..small]);
+            for (mix, sample) in out[channel].iter_mut().zip(&self.playing[channel][first..last]) {
+                *mix += sample;
+            }
+        }
+
+        // At large sizes each transform gets a separate callback. The
+        // middle callbacks divide the spectral products equally. At small
+        // sizes there are fewer callbacks and the short transforms fit alongside the sums.
+        let second_input = usize::from(self.steps >= 4);
+        let first_output = self.steps - 1 - second_input;
+        if self.step == 0 {
+            self.bank.begin(&self.window);
+            self.bank.transform(0, &self.window[0]);
+        }
+        if self.step == second_input {
+            self.bank.transform(1, &self.window[1]);
+        }
+        let margin = if self.steps >= 8 { 2 } else { second_input };
+        if (margin..self.steps - margin).contains(&self.step) {
+            let slices = self.steps - 2 * margin;
+            let slice = self.step - margin;
+            let total = self.bank.partitions * (block + 1);
+            self.bank.accumulate(slice * total / slices, (slice + 1) * total / slices);
+        }
+        if self.step == first_output {
+            self.bank.render(0, &mut self.rendering);
+        }
+        self.step += 1;
+        if self.step == self.steps {
+            self.bank.render(1, &mut self.rendering);
+            self.bank.advance();
+            std::mem::swap(&mut self.window, &mut self.collecting);
+            std::mem::swap(&mut self.playing, &mut self.rendering);
+            self.step = 0;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.bank.clear();
+        for buffers in [&mut self.collecting, &mut self.window, &mut self.playing, &mut self.rendering] {
+            for channel in buffers {
+                channel.fill(0.0);
+            }
+        }
+        self.step = self.steps / 2;
+    }
+}
+
+/// The head sets the stream delay. All larger blocks contribute to the
+/// same output buffer before it goes to the device.
+struct Convolver {
+    block: usize,
+    head: PartitionBank,
+    tails: Vec<Tail>,
+    window: [Vec<f32>; CHANNELS],
+    out: [Vec<f32>; CHANNELS],
+    fill: usize,
+}
+
+impl Convolver {
+    fn new(impulse: &[Vec<f32>], rate: u32) -> Self {
+        let block = (rate as usize / 200).next_power_of_two().max(64);
+        let length = impulse.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let head = PartitionBank::new(impulse, 0, length.min(4 * block), block);
+        let mut tails = Vec::new();
+        let mut size = 2 * block;
+        while 2 * size < length {
+            let remaining = length - 2 * size;
+            // Each pair of partitions buys enough time to double the next
+            // block size. Capped against the head block (8192 at 48 kHz), so
+            // the last tail's work is spread over as many blocks at any rate
+            // (capped in samples, at 192 kHz it had 8 blocks for the work 32
+            // have at 48 kHz).
+            let used = if size >= 32 * block { remaining } else { remaining.min(2 * size) };
+            tails.push(Tail::new(impulse, used, size, block));
+            size *= 2;
+            if used == remaining {
+                break;
+            }
+        }
+        Self { block, head, tails, window: std::array::from_fn(|_| vec![0.0; 2 * block]), out: std::array::from_fn(|_| vec![0.0; block]), fill: 0 }
+    }
+
+    fn turn(&mut self) {
+        self.head.begin(&self.window);
+        for (channel, window) in self.window.iter().enumerate() {
+            self.head.transform(channel, window);
+        }
+        self.head.accumulate(0, self.head.partitions * (self.block + 1));
+        for channel in 0..CHANNELS {
+            self.head.render(channel, &mut self.out);
+            self.window[channel].copy_within(self.block.., 0);
+        }
+        self.head.advance();
+        for tail in &mut self.tails {
+            tail.tick(&self.window, &mut self.out);
+        }
     }
 
     fn run(&mut self, stereo: &mut [f32], wet: f32, dry: f32) {
@@ -575,13 +753,14 @@ impl Convolver {
     }
 
     fn clear(&mut self) {
+        self.head.clear();
+        for tail in &mut self.tails {
+            tail.clear();
+        }
         for channel in 0..CHANNELS {
-            self.history[channel].fill(Complex::default());
             self.window[channel].fill(0.0);
             self.out[channel].fill(0.0);
         }
-        self.head = 0;
-        self.alike = 0;
         self.fill = 0;
     }
 }
@@ -590,37 +769,42 @@ pub(crate) struct ConvolveUnit {
     rate: u32,
     spec: ConvolveSpec,
     convolver: Option<Box<Convolver>>,
-    mailbox: Mailbox,
+    mailbox: Option<rtrb::Consumer<Box<Convolver>>>,
     wet: f32,
     dry: f32,
 }
 
 impl ConvolveUnit {
     pub(crate) fn new(sample_rate: u32) -> Self {
-        Self { rate: sample_rate, spec: ConvolveSpec::default(), convolver: None, mailbox: Mailbox::default(), wet: 1.0, dry: 0.0 }
+        Self { rate: sample_rate, spec: ConvolveSpec::default(), convolver: None, mailbox: None, wet: 1.0, dry: 0.0 }
     }
 
     fn configure(&mut self, spec: &ConvolveSpec) {
         if spec.path != self.spec.path || spec.shaping() != self.spec.shaping() {
-            // Another file, or another part of it: the old response is out,
-            // the new one is asked for.
-            self.give_up();
-            self.mailbox = Mailbox::default();
+            // Another file: the old response is out, the new one is asked
+            // for. Another part of the same file (a trim dragged, the level
+            // switched): the old one plays on until the new one is ready
+            // (dropped at once, the raw sound came through at full level
+            // in between, with a jump in the delay each time).
+            if spec.path != self.spec.path {
+                self.give_up();
+            } else {
+                bury(self.mailbox.take().and_then(|mut waiting| waiting.pop().ok()));
+            }
             if !spec.path.is_empty() {
-                let _ = LOADER.requests.send(Request { path: spec.path.clone(), rate: self.rate, shaping: spec.shaping(), mailbox: self.mailbox.clone() });
+                let (mailbox, receiver) = rtrb::RingBuffer::new(1);
+                self.mailbox = Some(receiver);
+                let _ = LOADER.requests.send(Request { path: spec.path.clone(), rate: self.rate, shaping: spec.shaping(), mailbox });
             }
         }
         (self.wet, self.dry) = spec.levels();
         self.spec.clone_from(spec);
     }
 
-    /// Hand the response in use, and one that arrived but was not taken
-    /// yet, to the loading thread to free. (If the loading thread is just
-    /// putting one into the mailbox, it holds the mailbox too, and the
-    /// response is freed there when it lets go.)
+    /// Hand the active response and any unclaimed delivery back to the loader.
     fn give_up(&mut self) {
         bury(self.convolver.take());
-        bury(self.mailbox.try_lock().and_then(|mut waiting| waiting.take()));
+        bury(self.mailbox.take().and_then(|mut waiting| waiting.pop().ok()));
     }
 }
 
@@ -641,10 +825,11 @@ impl Processor for ConvolveUnit {
     }
 
     fn run(&mut self, stereo: &mut [f32]) {
-        if self.convolver.is_none()
-            && let Some(mut mailbox) = self.mailbox.try_lock()
+        if let Some(mailbox) = &mut self.mailbox
+            && let Ok(arrived) = mailbox.pop()
         {
-            self.convolver = mailbox.take();
+            bury(self.convolver.replace(arrived));
+            self.mailbox = None;
         }
         // Without a response there is nothing to do, and nothing is done.
         if let Some(convolver) = &mut self.convolver {
@@ -686,6 +871,105 @@ mod tests {
             convolver.run(block, 1.0, 0.0);
         }
         audio
+    }
+
+    #[test]
+    fn every_response_length_and_layout_matches_direct_convolution() {
+        for rate in [44_100u32, 48_000, 96_000] {
+            let delay = if rate == 96_000 { 512 } else { 256 };
+            for length in [rate as usize / 20, rate as usize, rate as usize * 10] {
+                for channels in [1, 2, 4] {
+                    let mut noise = Noise(36);
+                    let paths: Vec<Vec<f32>> = (0..channels).map(|_| (0..length).map(|_| noise.next()).collect()).collect();
+                    let mut convolver = Convolver::new(&paths, rate);
+                    assert_eq!(convolver.block, delay);
+                    // A sparse input makes the direct sum affordable. Dense, independent
+                    // responses exercise every coefficient, including the very last one.
+                    let frames = 2 * length + 3 * delay;
+                    let mut audio = vec![0.0; frames * CHANNELS];
+                    let mut expected = vec![[0.0f64; CHANNELS]; frames];
+                    for at in [0, 1, delay - 1, delay, 3 * delay + 7, length / 2, length - 1, length + delay + 1] {
+                        let inputs = [noise.next(), noise.next()];
+                        audio[at * CHANNELS..(at + 1) * CHANNELS].copy_from_slice(&inputs);
+                        for (input, sample) in inputs.into_iter().enumerate() {
+                            for output in 0..CHANNELS {
+                                let path = match channels {
+                                    4 => input * CHANNELS + output,
+                                    _ if input != output => continue,
+                                    2 => output,
+                                    _ => 0,
+                                };
+                                for (frame, &tap) in expected[at + delay..].iter_mut().zip(&paths[path]) {
+                                    frame[output] += f64::from(sample) * f64::from(tap);
+                                }
+                            }
+                        }
+                    }
+                    let mut remaining = audio.as_mut_slice();
+                    for size in [1, 7, 128, 480, 1024].into_iter().cycle() {
+                        let (next, rest) = remaining.split_at_mut((size * CHANNELS).min(remaining.len()));
+                        convolver.run(next, 1.0, 0.0);
+                        remaining = rest;
+                        if remaining.is_empty() {
+                            break;
+                        }
+                    }
+                    for channel in 0..CHANNELS {
+                        let peak = expected.iter().map(|frame| frame[channel].abs()).fold(0.0, f64::max);
+                        let error =
+                            audio.chunks_exact(CHANNELS).zip(&expected).map(|(got, want)| (f64::from(got[channel]) - want[channel]).abs()).fold(0.0, f64::max);
+                        assert!(error < 1e-4 * peak, "{rate} Hz, {length} taps, {channels} paths, output {channel}: relative peak error {}", error / peak);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_partway_through_a_tail_discards_pending_work() {
+        let response = [vec![0.25; 50_003]];
+        let mut convolver = Convolver::new(&response, 48_000);
+        convolver.run(&mut stereo(35_711, 43), 1.0, 0.0);
+        convolver.clear();
+        let input = stereo(66_123, 99);
+        assert_eq!(through(&mut convolver, input.clone()), through(&mut Convolver::new(&response, 48_000), input));
+    }
+
+    #[test]
+    #[ignore = "measures real-time processing cost on the host CPU"]
+    fn ten_second_true_stereo_cost() {
+        use std::time::{Duration, Instant};
+
+        let rate = 48_000;
+        let mut noise = Noise(392);
+        let paths: Vec<Vec<f32>> = (0..4).map(|_| (0..rate * 10).map(|_| noise.next() * 0.001).collect()).collect();
+        let mut convolver = Convolver::new(&paths, rate);
+        let frames = convolver.block;
+        let period = Duration::from_secs_f64(frames as f64 / rate as f64);
+        let original = stereo(frames, 172);
+        let mut block = original.clone();
+        // Fill the entire history before timing so every response partition sees audio.
+        for _ in 0..(rate as usize * 10).div_ceil(frames) {
+            block.copy_from_slice(&original);
+            convolver.run(&mut block, 1.0, 0.0);
+        }
+        let mut times = Vec::with_capacity(2048);
+        for _ in 0..2048 {
+            block.copy_from_slice(&original);
+            let start = Instant::now();
+            convolver.run(std::hint::black_box(&mut block), 1.0, 0.0);
+            times.push(start.elapsed());
+            std::hint::black_box(&block);
+        }
+        times.sort_unstable();
+        let mean = times.iter().sum::<Duration>() / times.len() as u32;
+        println!("Recorded uniform baseline on the development machine: 29.75% of one core, mean 1.587 ms, worst 3.724 ms / {period:?}.");
+        println!(
+            "Non-uniform, 10 s true stereo, {rate} Hz, {frames} frames: {:.2}% of one core, mean {mean:?}, p99 {:?}, worst {:?} / {period:?}",
+            100.0 * mean.as_secs_f64() / period.as_secs_f64(),
+            times[times.len() * 99 / 100],
+            times.last().unwrap()
+        );
     }
 
     #[test]
@@ -786,6 +1070,15 @@ mod tests {
         assert!((level[0][480] - 0.5).abs() < 1e-3);
         // Everything trimmed away is no response.
         assert!(shape(&wave, 48000, Shaping { trim_start_ms: 60.0, ..Shaping::default() }).is_err());
+        // Levelled as a whole: a response that adds up to ten times the
+        // sound's energy is brought to as loud as it went in.
+        let loud = Wave { rate: 48000, channels: vec![(0..4800).map(|n| 3.0 * (-(n as f32) / 800.0).exp() * if n % 2 == 0 { 1.0 } else { -0.6 }).collect()] };
+        let levelled = shape(&loud, 48000, Shaping { auto_level: true, ..Shaping::default() }).unwrap();
+        let energy: f32 = levelled[0].iter().map(|v| v * v).sum();
+        assert!((energy - 1.0).abs() < 1e-3, "{energy}");
+        assert!(ConvolveSpec::default().auto_level);
+        let old: ConvolveSpec = serde_json::from_str(r#"{ "path": "a.wav", "normalise": false }"#).unwrap();
+        assert!(!old.auto_level, "a response set up by ear before stays as it was");
         // Gain is a level on top, and old settings read back without it.
         let spec = ConvolveSpec { gain_db: -6.0206, wet_db: 0.0, ..ConvolveSpec::default() };
         assert!((spec.levels().0 - 0.5).abs() < 1e-4);
@@ -824,7 +1117,7 @@ mod tests {
             frame[1] = frame[0];
         }
         let audio = through(&mut convolver, audio);
-        assert!(convolver.alike > convolver.partitions);
+        assert!(convolver.head.alike > convolver.head.partitions);
         assert!(audio.chunks_exact(CHANNELS).all(|frame| frame[0] == frame[1]));
     }
 
@@ -917,6 +1210,31 @@ mod tests {
     }
 
     #[test]
+    fn a_levelled_response_is_as_loud_on_a_line_of_any_rate() {
+        // A room of sorts: noise dying away over a tenth of a second, once
+        // recorded at 48 kHz and once at 96 kHz (bright to the top of it).
+        let mut noise = Noise(11);
+        for file in [48000u32, 96000] {
+            let frames = file as usize / 5;
+            let wave = Wave { rate: file, channels: vec![(0..frames).map(|n| noise.next() * (-(n as f32) / (file as f32 * 0.03)).exp()).collect()] };
+            // What the levelled response does to a tone, as a gain.
+            let gain = |rate: u32, hz: f64| {
+                let levelled = shape(&wave, rate, Shaping { auto_level: true, trim_start_ms: 2.0, trim_end_ms: 20.0, ..Shaping::default() }).unwrap();
+                let turn = std::f64::consts::TAU * hz / rate as f64;
+                let (re, im) = levelled[0].iter().enumerate().fold((0.0f64, 0.0f64), |(re, im), (n, v)| (re + *v as f64 * (turn * n as f64).cos(), im + *v as f64 * (turn * n as f64).sin()));
+                re.hypot(im)
+            };
+            for hz in [300.0, 1000.0, 3000.0] {
+                let at_home = gain(file, hz);
+                for rate in [44100u32, 48000, 96000, 192000] {
+                    let apart = 20.0 * (gain(rate, hz) / at_home).log10();
+                    assert!(apart.abs() < 0.2, "a {file} Hz file on a {rate} Hz line: {hz} Hz came out {apart:.2} dB apart");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_file_is_loaded_in_the_background_and_a_missing_one_changes_nothing() {
         let rate = 48000u32;
         let dir = std::env::temp_dir().join(format!("linemix-impulse-{}", std::process::id()));
@@ -930,7 +1248,7 @@ mod tests {
         let path = path.to_string_lossy().into_owned();
 
         let mut unit = ConvolveUnit::new(rate);
-        unit.apply(&Effect::Convolve(ConvolveSpec { path: path.clone(), ..Default::default() }));
+        unit.apply(&Effect::Convolve(ConvolveSpec { path: path.clone(), auto_level: false, ..Default::default() }));
         let mut waited = 0;
         while unit.convolver.is_none() && waited < 300 {
             std::thread::sleep(std::time::Duration::from_millis(10));

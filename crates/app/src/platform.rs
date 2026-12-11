@@ -41,10 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
     IsIconic, IsWindowVisible, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG,
-    SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_DESTROY, WM_INPUT,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETICON, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WTS_SESSION_UNLOCK,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETICON, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WNDCLASSEXW, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -87,6 +87,12 @@ pub struct Shared {
     /// Set when the user really wants to exit (as opposed to closing the
     /// window to the tray).
     pub quit: AtomicBool,
+    /// Quit with the cables kept in Windows: no window, no tray icon, no
+    /// keys, until the program is started again (see `Core::rest`).
+    pub resting: AtomicBool,
+    /// Quitting for good, the cables too, whatever the settings say: for the
+    /// installer, which cannot replace a program that runs.
+    pub leaving: AtomicBool,
     pub signals: Arc<Signals>,
     /// The hidden helper window, once it exists.
     helper: AtomicIsize,
@@ -104,6 +110,8 @@ impl Shared {
         Self {
             core: Mutex::new(core),
             quit: AtomicBool::new(false),
+            resting: AtomicBool::new(false),
+            leaving: AtomicBool::new(false),
             signals,
             helper: AtomicIsize::new(0),
             main_window: AtomicIsize::new(0),
@@ -146,6 +154,15 @@ impl Shared {
         self.post(MSG_REBIND);
     }
 
+    /// Quit with the cables kept: the core has stopped its lines (`rest`);
+    /// the tray icon and the keys go too.
+    pub fn rest(&self) {
+        self.quit.store(false, Ordering::Release);
+        self.resting.store(true, Ordering::Release);
+        crate::register_restart(true);
+        self.post(MSG_REST);
+    }
+
     /// Stop the background thread.
     pub fn shutdown(&self) {
         self.post(MSG_SHUTDOWN);
@@ -155,8 +172,14 @@ impl Shared {
         self.signals.repaint();
     }
 
-    /// Bring the main window back from the tray.
+    /// Bring the main window back from the tray, or the whole program back
+    /// after it was quit with its cables kept.
     pub fn show_main_window(&self) {
+        if self.resting.swap(false, Ordering::AcqRel) {
+            self.core.lock().wake();
+            crate::register_restart(false);
+            self.post(MSG_WAKE);
+        }
         if let Some(ctx) = self.signals.ctx.get() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -179,6 +202,13 @@ impl Shared {
         }
     }
 
+    /// Quit for good, the cables too (an update is about to be put in).
+    pub fn leave(&self) {
+        self.leaving.store(true, Ordering::Release);
+        self.resting.store(false, Ordering::Release);
+        self.request_quit();
+    }
+
     fn request_quit(&self) {
         self.quit.store(true, Ordering::Release);
         if let Some(ctx) = self.signals.ctx.get() {
@@ -197,16 +227,37 @@ impl Shared {
 }
 
 const HELPER_CLASS: PCWSTR = w!("OXO.LineMix.Helper");
+
+/// The message the installer sends a running LineMix to have it quit for
+/// good, the cables too, so that its files can be replaced. Registered by
+/// name: the installer knows only the name.
+fn leave_message() -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("OXO.LineMix.Leave")) })
+}
+/// What is answered to it (`LEAVING` in the installer's `install.rs`). A
+/// LineMix from before the message existed answers nothing, and by that
+/// the installer knows not to wait for it to go.
+const LEAVING: isize = 1;
 const MSG_TRAY: u32 = WM_APP + 1;
 const MSG_SHOW: u32 = WM_APP + 2;
 const MSG_REBIND: u32 = WM_APP + 3;
 const MSG_SHUTDOWN: u32 = WM_APP + 4;
 const MSG_ICON: u32 = WM_APP + 5;
+/// Quit with the cables kept, and started again: the tray icon and the keys
+/// go and come back (`intercept` uses `WM_APP + 6` and `+ 7`).
+const MSG_REST: u32 = WM_APP + 9;
+const MSG_WAKE: u32 = WM_APP + 10;
 const MENU_OPEN: usize = 1;
 const MENU_QUIT: usize = 2;
 /// Tray menu items from here up choose a profile, by its place in the list.
 const MENU_PROFILE: usize = 100;
 const TRAY_ID: u32 = 1;
+/// The helper window's timer for what has to be looked at now and again
+/// (`Core::look_around`), and how often it goes off, in milliseconds.
+const LOOK_TIMER: usize = 1;
+const LOOK_EVERY: u32 = 2000;
 
 /// What Windows hands over with `WM_COPYDATA`.
 #[repr(C)]
@@ -332,10 +383,21 @@ unsafe fn run(shared: Arc<Shared>) {
             hooked: (false, false),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
-        listener.add_tray_icon();
+        // Not when started as quit with the cables kept (see `main`).
+        if !listener.shared.resting.load(Ordering::Acquire) {
+            listener.add_tray_icon();
+        }
         listener.update_interception();
         // To put the hooks back after the session was locked.
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        // What is looked at now and again is looked at from here: this
+        // thread runs whether the main window draws or not. Looked at as
+        // the window drew, it was not looked at in the tray, and the last
+        // minutes of an output at 192 kHz stayed in a ring made for 48 kHz,
+        // a quarter of them.
+        if SetTimer(Some(hwnd), LOOK_TIMER, LOOK_EVERY, None) == 0 {
+            log::warn!("no timer for the helper window: MIDI keyboards plugged in later are not found");
+        }
         LISTENER.with(|slot| *slot.borrow_mut() = Some(listener));
         shared.helper.store(hwnd.0 as isize, Ordering::Release);
 
@@ -376,6 +438,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 listener.refresh_icon();
                 true
             }
+            other if other == leave_message() && other != 0 => {
+                // The installer asks: it cannot replace a program that runs.
+                listener.shared.leave();
+                true
+            }
+            MSG_REST => {
+                listener.remove_tray_icon();
+                listener.down.clear();
+                listener.update_interception();
+                true
+            }
+            MSG_WAKE => {
+                listener.add_tray_icon();
+                listener.update_interception();
+                true
+            }
             MSG_TRAY => {
                 match lparam.0 as u32 {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => listener.shared.show_main_window(),
@@ -414,6 +492,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 listener.update_interception();
                 true
             }
+            WM_TIMER if wparam.0 == LOOK_TIMER => {
+                // Not while quit with the cables kept: nothing runs then.
+                if !listener.shared.resting.load(Ordering::Acquire) {
+                    listener.shared.core.lock().look_around();
+                }
+                true
+            }
             MSG_INTERCEPTED => {
                 let combo = Combo::unpack(wparam.0);
                 if lparam.0 == 1 {
@@ -445,14 +530,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 true
             }
             other if other == listener.taskbar_created && other != 0 => {
-                // Explorer restarted; our icon is gone and has to be re-added.
-                listener.add_tray_icon();
+                // Explorer restarted; our icon is gone and has to be re-added
+                // (unless the program was quit with its cables kept).
+                if !listener.shared.resting.load(Ordering::Acquire) {
+                    listener.add_tray_icon();
+                }
                 true
             }
             _ => false,
         }
     });
-    if handled { LRESULT(0) } else { unsafe { DefWindowProcW(hwnd, message, wparam, lparam) } }
+    if handled {
+        LRESULT(if message == leave_message() { LEAVING } else { 0 })
+    } else {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
 }
 
 unsafe fn tray_menu(shared: &Arc<Shared>, owner: HWND) {
@@ -674,7 +766,7 @@ impl Listener {
 
     /// A key seen through Raw Input, or let through by the hook.
     fn key_event(&mut self, key: u16, numpad: bool, pressed: bool) {
-        if is_modifier(key) {
+        if is_modifier(key) || self.shared.resting.load(Ordering::Acquire) {
             return;
         }
         if !pressed {
@@ -732,7 +824,8 @@ impl Listener {
     /// before its hook goes, and goes only after its hook is in, so that no
     /// key is missed in between (one seen by both counts once, see `press`).
     fn update_interception(&mut self) {
-        let wanted = hotkeys::intercepted(&self.shared.core.lock().config);
+        // Quit with the cables kept: no key is held back from anything.
+        let wanted = if self.shared.resting.load(Ordering::Acquire) { Default::default() } else { hotkeys::intercepted(&self.shared.core.lock().config) };
         let covers = intercept::hooked(&wanted);
         self.hooked = (self.hooked.0 && covers.0, self.hooked.1 && covers.1);
         self.update_raw_input();

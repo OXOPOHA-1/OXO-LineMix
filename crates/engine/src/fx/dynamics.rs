@@ -854,11 +854,16 @@ pub struct LimiterSpec {
     /// How far ahead the limiter sees. Longer is cleaner on sharp peaks and
     /// adds this much latency; 0 reacts instantly and adds none.
     pub lookahead_ms: f32,
+    /// Hold the true peaks under the ceiling (the wave between samples, as a
+    /// player or a codec makes it), not only the samples: a quarter of a
+    /// millisecond more delay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub true_peak: bool,
 }
 
 impl Default for LimiterSpec {
     fn default() -> Self {
-        Self { ceiling_db: -1.0, gain_db: 0.0, release_ms: 80.0, lookahead_ms: 1.0 }
+        Self { ceiling_db: -1.0, gain_db: 0.0, release_ms: 80.0, lookahead_ms: 1.0, true_peak: false }
     }
 }
 
@@ -870,7 +875,14 @@ impl LimiterSpec {
             gain_db: finite(self.gain_db, d.gain_db).clamp(-24.0, 36.0),
             release_ms: finite(self.release_ms, d.release_ms).clamp(1.0, 2000.0),
             lookahead_ms: finite(self.lookahead_ms, d.lookahead_ms).clamp(0.0, MAX_LOOKAHEAD_MS),
+            true_peak: self.true_peak,
         }
+    }
+
+    /// The delay it adds, ms (the true peaks' at 48 kHz).
+    pub fn latency_ms(&self) -> f32 {
+        let spec = self.sanitised();
+        spec.lookahead_ms + if spec.true_peak { super::true_peak::DELAY as f32 / 48.0 } else { 0.0 }
     }
 }
 
@@ -878,6 +890,10 @@ impl LimiterSpec {
 /// held for the whole window (a running minimum) and then averaged over the
 /// same window, which turns each step down into a ramp that is complete by
 /// the time the delayed peak comes out. The audio is delayed by `window - 1`.
+/// A new look-ahead crossfades from the old delay to the new over this long, s.
+const LOOKAHEAD_FADE_SECONDS: f32 = 0.005;
+/// How often the limiter's running sum is added up afresh, frames.
+const RETOTAL_FRAMES: u64 = 4096;
 pub(crate) struct LimiterUnit {
     sample_rate: f32,
     spec: LimiterSpec,
@@ -886,18 +902,28 @@ pub(crate) struct LimiterUnit {
     release: f32,
     window: usize,
     counter: u64,
-    /// Delayed audio, a ring of `window` frames.
+    /// Delayed audio, a ring as long as the longest window: a new window
+    /// reads it at another delay, crossfading from the old one over
+    /// `fading` frames more (cleared, the sound dropped out: a click).
     audio: Vec<f32>,
+    old_window: usize,
+    fading: u32,
+    fade_frames: u32,
     /// Candidates for the running minimum, oldest first; values increase.
     minima: Vec<(u64, f32)>,
     minima_head: usize,
     minima_len: usize,
     /// The held gain after release smoothing.
     held: f32,
-    /// The last `window` values of `held`, and their sum.
+    /// The last values of `held` (a ring as long as `audio`), and the sum
+    /// of the last `window` of them.
     history: Vec<f32>,
     sum: f64,
     lowest_gain: f32,
+    /// The true peaks, and whether they are held under the ceiling (the
+    /// meter is always there: switching it on asks for no memory).
+    true_peak: super::true_peak::TruePeak,
+    peaks_true: bool,
 }
 
 impl LimiterUnit {
@@ -912,6 +938,9 @@ impl LimiterUnit {
             window: 1,
             counter: 0,
             audio: vec![0.0; max_window * CHANNELS],
+            old_window: 1,
+            fading: 0,
+            fade_frames: ((LOOKAHEAD_FADE_SECONDS * sample_rate as f32) as u32).max(1),
             minima: vec![(0, 1.0); max_window + 1],
             minima_head: 0,
             minima_len: 0,
@@ -919,6 +948,8 @@ impl LimiterUnit {
             history: vec![1.0; max_window],
             sum: 1.0,
             lowest_gain: 1.0,
+            true_peak: super::true_peak::TruePeak::new(),
+            peaks_true: false,
         };
         unit.configure(&LimiterSpec::default());
         unit
@@ -930,10 +961,20 @@ impl LimiterUnit {
         self.ceiling = db_to_gain(spec.ceiling_db);
         self.drive = db_to_gain(spec.gain_db);
         self.release = smoothing(spec.release_ms, self.sample_rate);
+        // Switched, the delay changes by a quarter of a millisecond: what is
+        // on its way starts afresh.
+        if spec.true_peak != self.peaks_true {
+            self.peaks_true = spec.true_peak;
+            self.true_peak.clear();
+        }
         let window = (frames_for(spec.lookahead_ms, self.sample_rate) + 1).min(self.history.len());
         if window != self.window {
+            let capacity = self.history.len() as u64;
+            // The sum over the new window, of what is already held.
+            self.sum = (0..window as u64).map(|back| f64::from(self.history[((self.counter + capacity - 1 - back) % capacity) as usize])).sum();
+            self.old_window = self.window;
             self.window = window;
-            self.clear();
+            self.fading = if self.counter > 0 { self.fade_frames } else { 0 };
         }
     }
 }
@@ -952,9 +993,13 @@ impl Processor for LimiterUnit {
         let capacity = self.minima.len();
         let mut lowest = self.lowest_gain;
         for frame in stereo.chunks_exact_mut(CHANNELS) {
-            let left = frame[0] * self.drive;
-            let right = frame[1] * self.drive;
-            let peak = left.abs().max(right.abs());
+            let (left, right, peak) = if self.peaks_true {
+                let ([left, right], peak) = self.true_peak.push(frame[0] * self.drive, frame[1] * self.drive);
+                (left, right, peak)
+            } else {
+                let (left, right) = (frame[0] * self.drive, frame[1] * self.drive);
+                (left, right, left.abs().max(right.abs()))
+            };
             let needed = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
 
             // Running minimum of `needed` over the last `window` frames.
@@ -978,12 +1023,14 @@ impl Processor for LimiterUnit {
             // Drop at once, recover slowly.
             self.held = minimum.min(minimum + (self.held - minimum) * self.release);
 
-            let slot = (self.counter % window as u64) as usize;
-            if slot == 0 {
-                // Re-total once per turn of the ring so rounding cannot build up.
-                self.sum = self.history[..window].iter().map(|v| *v as f64).sum();
+            let ring = self.history.len() as u64;
+            let slot = (self.counter % ring) as usize;
+            let leaving = ((self.counter + ring - window as u64) % ring) as usize;
+            if self.counter.is_multiple_of(RETOTAL_FRAMES) {
+                // Re-totalled now and then so rounding cannot build up.
+                self.sum = (1..window as u64).map(|back| f64::from(self.history[((self.counter + ring - back) % ring) as usize])).sum::<f64>() + f64::from(self.history[leaving]);
             }
-            self.sum += self.held as f64 - self.history[slot] as f64;
+            self.sum += self.held as f64 - self.history[leaving] as f64;
             self.history[slot] = self.held;
             let gain = (self.sum / window as f64) as f32;
             lowest = lowest.min(gain);
@@ -991,9 +1038,17 @@ impl Processor for LimiterUnit {
             // Write this frame, read the one from `window - 1` frames ago.
             self.audio[slot * CHANNELS] = left;
             self.audio[slot * CHANNELS + 1] = right;
-            let read = if slot + 1 == window { 0 } else { slot + 1 };
-            frame[0] = (self.audio[read * CHANNELS] * gain).clamp(-self.ceiling, self.ceiling);
-            frame[1] = (self.audio[read * CHANNELS + 1] * gain).clamp(-self.ceiling, self.ceiling);
+            let read = ((self.counter + ring + 1 - window as u64) % ring) as usize * CHANNELS;
+            let (mut out_left, mut out_right) = (self.audio[read], self.audio[read + 1]);
+            if self.fading > 0 {
+                let old = ((self.counter + ring + 1 - self.old_window as u64) % ring) as usize * CHANNELS;
+                let t = 1.0 - self.fading as f32 / self.fade_frames as f32;
+                out_left = self.audio[old] + (out_left - self.audio[old]) * t;
+                out_right = self.audio[old + 1] + (out_right - self.audio[old + 1]) * t;
+                self.fading -= 1;
+            }
+            frame[0] = (out_left * gain).clamp(-self.ceiling, self.ceiling);
+            frame[1] = (out_right * gain).clamp(-self.ceiling, self.ceiling);
             self.counter += 1;
         }
         self.lowest_gain = lowest;
@@ -1003,15 +1058,17 @@ impl Processor for LimiterUnit {
         self.audio.fill(0.0);
         self.history.fill(1.0);
         self.sum = self.window as f64;
+        self.fading = 0;
         self.held = 1.0;
         self.minima_head = 0;
         self.minima_len = 0;
         self.counter = 0;
         self.lowest_gain = 1.0;
+        self.true_peak.clear();
     }
 
     fn latency(&self) -> usize {
-        self.window - 1
+        self.window - 1 + if self.peaks_true { super::true_peak::DELAY } else { 0 }
     }
 
     fn reduction_db(&mut self) -> f32 {
@@ -1024,6 +1081,40 @@ impl Processor for LimiterUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn true_peaks_stay_under_the_ceiling_between_the_samples() {
+        // A quarter of the rate, a quarter turn late: every sample sits at
+        // 0.707 of the wave's top. Pushed 6 dB into a -3 dB ceiling, the
+        // samples are held under it either way; with true peaks, the wave
+        // between them is too.
+        let rate = 48_000u32;
+        let input: Vec<f32> = (0..rate as usize)
+            .flat_map(|n| {
+                let v = 0.7 * (std::f32::consts::FRAC_PI_2 * n as f32 + std::f32::consts::FRAC_PI_4).sin();
+                [v, v]
+            })
+            .collect();
+        let highest_between = |true_peak: bool| {
+            let mut unit = LimiterUnit::new(rate);
+            unit.apply(&Effect::Limiter(LimiterSpec { ceiling_db: -3.0, gain_db: 6.0, release_ms: 50.0, lookahead_ms: 2.0, true_peak }));
+            let mut audio = input.clone();
+            unit.run(&mut audio);
+            // The wave between, read back with the same reconstruction.
+            let mut meter = crate::fx::true_peak::TruePeak::new();
+            let mut most = 0.0f32;
+            for (n, frame) in audio.chunks_exact(2).enumerate() {
+                let (_, peak) = meter.push(frame[0], frame[1]);
+                if n > rate as usize / 2 {
+                    most = most.max(peak);
+                }
+            }
+            20.0 * most.log10()
+        };
+        let (samples_only, true_peaks) = (highest_between(false), highest_between(true));
+        assert!(samples_only > -1.0, "held by its samples, the wave reaches {samples_only:.2} dB");
+        assert!(true_peaks < -2.9, "held by its true peaks, the wave reaches {true_peaks:.2} dB");
+    }
 
     fn sine(rate: u32, freq: f64, amplitude: f32, frames: usize, phase: &mut f64) -> Vec<f32> {
         let mut audio = vec![0.0f32; frames * CHANNELS];
@@ -1451,7 +1542,7 @@ mod tests {
     fn limiter_never_lets_anything_past_the_ceiling() {
         for (rate, lookahead_ms) in [(48000u32, 0.0f32), (48000, 1.0), (44100, 5.0), (192000, 1.5)] {
             let mut unit = LimiterUnit::new(rate);
-            let spec = LimiterSpec { ceiling_db: -3.0, gain_db: 12.0, release_ms: 30.0, lookahead_ms };
+            let spec = LimiterSpec { ceiling_db: -3.0, gain_db: 12.0, release_ms: 30.0, lookahead_ms, true_peak: false };
             unit.apply(&Effect::Limiter(spec));
             let ceiling = db_to_gain(-3.0);
             // Noise with sudden spikes, the worst case for a limiter.
@@ -1537,7 +1628,7 @@ mod tests {
             key: None,
             oversampling: Oversampling::X4,
         }));
-        units[2].apply(&Effect::Limiter(LimiterSpec { ceiling_db: nan, gain_db: nan, release_ms: 0.0, lookahead_ms: 1e9 }));
+        units[2].apply(&Effect::Limiter(LimiterSpec { ceiling_db: nan, gain_db: nan, release_ms: 0.0, lookahead_ms: 1e9, true_peak: true }));
         for unit in &mut units {
             let mut phase = 0.0;
             let mut audio = sine(rate, 440.0, 0.8, 4800, &mut phase);

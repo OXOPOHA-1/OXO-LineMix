@@ -62,7 +62,7 @@ fn main() {
             }
             let mut one = slot.clone();
             one.enabled = true;
-            let alone = ChainSpec { slots: vec![one] };
+            let alone = ChainSpec::from_slots(vec![one]);
             let even = run(&alone, &input, rate, &mut || rate as usize / 100);
             let mut seed = 777u32;
             let ragged = run(&alone, &input, rate, &mut || {

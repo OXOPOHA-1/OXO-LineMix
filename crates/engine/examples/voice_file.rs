@@ -90,7 +90,7 @@ fn main() {
     let stem = std::path::Path::new(input).file_stem().unwrap().to_string_lossy().into_owned();
     for (name, spec) in cases {
         let shared = ChainShared::new();
-        shared.set(&ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Voice(spec), key_id: 0, key: None, key_mode: Default::default() }] });
+        shared.set(&ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Voice(spec), key_id: 0, key: None, key_mode: Default::default() }]));
         let mut state = ChainState::new(rate);
         state.prepare(&shared);
         let mut audio = stereo.clone();

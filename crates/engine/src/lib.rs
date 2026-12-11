@@ -13,6 +13,8 @@ pub mod fx;
 pub mod model;
 pub mod pipe;
 pub mod plugin;
+pub mod midi;
+pub mod rewind;
 pub mod tap;
 mod win;
 
@@ -21,8 +23,10 @@ pub use fx::{ChainShared, ChainState};
 pub use plugin::{PluginEvent, PluginSpec, PluginStatus};
 pub use fx::{
     Band, BandKind, ChainSpec, CompressorSpec, ConvolveSpec, DeclickSpec, DenoiseSpec, EchoSpec, Effect, EqSpec, GateSpec, LevellerSpec,
-    LimiterSpec, MultibandSpec, PitchSpec, ScriptSpec, SlotKeyMode, VoiceCharacter, VoiceSpec, Slot, SpectralSpec, SplitBand, StereoSpec, DelaySpec,
+    ModulationMode, ModulationPreset, ModulationSpec, ChorusKnobs, FlangerKnobs, PhaserKnobs, EnsembleKnobs, TremoloKnobs,
+    AmpCabinet, AmpChannel, AmpChannelKnobs, AmpCircuit, AmpPreset, AmpSpec, LimiterSpec, ReverbPreset, ReverbSpec, FitMode, StripPreset, StripSpec, MultibandSpec, PitchSpec, ScriptSpec, SlotKeyMode, VoiceCharacter, VoiceSpec, Slot, SpectralSpec, SplitBand, StereoSpec, DelaySpec,
 };
+pub use fx::{NoteSource, WobbleFollow, VoiceSynthMode, VoiceSynthPreset, VoiceSynthSpec, VocoderKnobs, FollowerKnobs, VocoderCarrier, SynthWave};
 pub use model::*;
 pub use win::apps::{self, AppInfo};
 pub use win::devices::{DeviceInfo, Flow, FormFactor, list_devices};

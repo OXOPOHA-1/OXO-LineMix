@@ -666,7 +666,8 @@ impl ApoReader {
                 if !crate::share::is_local_path(&path) {
                     path.clear();
                 }
-                self.block().push(Effect::Convolve(ConvolveSpec { path, ..ConvolveSpec::default() }));
+                // As the file it comes from has it: its level left alone.
+                self.block().push(Effect::Convolve(ConvolveSpec { path, auto_level: false, ..ConvolveSpec::default() }));
             }
             "Include" => self.include(value),
             "VSTPlugin" => self.plugin(value),

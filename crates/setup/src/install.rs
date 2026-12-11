@@ -1,12 +1,12 @@
 //! What installing and removing do: files, shortcuts, the entry in Windows'
 //! list of programs, and the cable driver. LineMix goes where programs go,
 //! into Program Files, for everyone on the computer; the installer runs with
-//! administrator rights for that (its manifest asks), and so the driver needs
-//! no second question. Settings stay each user's own, in their APPDATA.
+//! administrator rights for that (it asks as it starts), and so the driver
+//! needs no second question. Settings stay each user's own, in their APPDATA.
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_DWORD, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
@@ -28,6 +28,14 @@ pub const UNINSTALLER: &str = "uninstall.exe";
 /// The driver's installer, as carried, and where it is kept for later.
 pub const DRIVER: &str = "usbip-win2-setup.exe";
 pub const DRIVER_LICENCE: &str = "usbip-win2-LICENSE.txt";
+/// The papers put beside the program: its licence, its notice, and the list
+/// of the libraries built into it. The licence and the notice both send the
+/// reader to that list, and it used to stay behind in the repository.
+const PAPERS: [(&str, &[u8]); 3] = [
+    ("LICENSE.txt", include_bytes!("../../../LICENSE")),
+    ("NOTICE.txt", include_bytes!("../../../NOTICE")),
+    ("THIRD-PARTY.txt", include_bytes!("../../../THIRD-PARTY.md")),
+];
 const SHORTCUT: &str = "OXO LineMix.lnk";
 
 fn wide(text: &str) -> Vec<u16> {
@@ -66,15 +74,60 @@ pub fn driver_installed() -> bool {
 
 /// Whether LineMix is running: it holds its single-instance mutex.
 pub fn linemix_running() -> bool {
+    mutex_there(w!("OXO.LineMix.Instance"))
+}
+
+/// Whether there is a mutex of this name. One made under another account
+/// may not be opened from this one (LineMix runs as the user, the installer
+/// was let in with an administrator's password): Windows then says "access
+/// denied", not "not found". Taken for no mutex, that had the installer
+/// write over a program that was running.
+fn mutex_there(name: PCWSTR) -> bool {
     unsafe {
-        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("OXO.LineMix.Instance")) {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name) {
             Ok(handle) => {
                 let _ = CloseHandle(handle);
                 true
             }
-            Err(_) => false,
+            Err(error) => error.code() == ERROR_ACCESS_DENIED.to_hresult(),
         }
     }
+}
+
+/// What a LineMix that knows the message to leave answers to it (see
+/// `window_proc` in the program's `platform.rs`).
+const LEAVING: usize = 1;
+
+/// Ask a running LineMix to quit for good (its cables too: it may be set to
+/// keep them after quitting, with no icon left to quit it from), and wait
+/// for it to go, a few seconds at most. Returns whether it is gone. It
+/// waits: not for the thread that draws the window.
+pub fn ask_linemix_to_leave() -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW};
+    // A LineMix from before the message existed (1.0.3 and older) answers
+    // nothing to it and stays: that one is given three seconds, not the
+    // whole wait, before the user is told to close it (a copy that leaves
+    // but does not say so has gone by then). An answer that never came
+    // (a LineMix busy just then) leaves it open whether the message will
+    // be read, and is waited for in full.
+    let mut stays = false;
+    unsafe {
+        let message = RegisterWindowMessageW(w!("OXO.LineMix.Leave"));
+        if let Ok(helper) = FindWindowW(w!("OXO.LineMix.Helper"), PCWSTR::null())
+            && !helper.is_invalid()
+            && message != 0
+        {
+            let mut answer = 0usize;
+            let answered = SendMessageTimeoutW(helper, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut answer)).0 != 0;
+            stays = answered && answer != LEAVING;
+        }
+    }
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(if stays { 3 } else { 8 });
+    while linemix_running() && std::time::Instant::now() < give_up {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    !linemix_running()
 }
 
 /// What the user chose.
@@ -129,8 +182,9 @@ pub fn install(
     let exe = folder.join(PROGRAM);
     write_replacing(&exe, program)?;
     write_replacing(&folder.join(UNINSTALLER), uninstaller)?;
-    write_replacing(&folder.join("LICENSE.txt"), include_bytes!("../../../LICENSE"))?;
-    write_replacing(&folder.join("NOTICE.txt"), include_bytes!("../../../NOTICE"))?;
+    for (name, text) in PAPERS {
+        write_replacing(&folder.join(name), text)?;
+    }
     if let Some((_, licence)) = driver {
         write_replacing(&folder.join(DRIVER_LICENCE), licence)?;
     }
@@ -152,15 +206,19 @@ pub fn install(
     let outcome = match (plan.driver, driver) {
         (Driver::Now { restore_point }, Some((installer, _))) => {
             progress(Step::Driver);
-            let temp = std::env::temp_dir().join("OXO-LineMix-Setup");
-            let _ = std::fs::create_dir_all(&temp);
-            let path = temp.join(DRIVER);
-            std::fs::write(&path, installer).map_err(|error| error.to_string())?;
+            // Run from beside the program, where it is kept anyway when it
+            // does not go through, and held from the moment it is written
+            // until it has run. It used to be written under a fixed name
+            // in the folder for temporary files and closed: whatever else
+            // runs as the user could put another file there in between,
+            // to be started as administrator.
+            let path = folder.join(DRIVER);
+            let held = write_and_hold(&path, installer)?;
             let outcome = run_driver_installer(&path, restore_point);
-            let _ = std::fs::remove_file(&path);
-            if outcome != DriverOutcome::Installed {
-                // Kept for the Cables window to offer again.
-                let _ = std::fs::write(folder.join(DRIVER), installer);
+            drop(held);
+            if outcome == DriverOutcome::Installed {
+                // Otherwise kept for the Cables window to offer again.
+                let _ = std::fs::remove_file(&path);
             }
             outcome
         }
@@ -175,9 +233,45 @@ pub fn install(
     Ok(outcome)
 }
 
-/// Write `bytes` to `path`, over whatever is there.
+/// Write `bytes` to `path`, over whatever is there. A file still in use is
+/// tried again for a few seconds: a LineMix that has just quit gives up its
+/// mutex (which is what the installer waits for) a moment before Windows
+/// lets go of its file, and the first try could fail on a program that was
+/// already gone.
 fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match std::fs::write(path, bytes) {
+            Err(error) if in_use(&error) && std::time::Instant::now() < give_up => std::thread::sleep(std::time::Duration::from_millis(100)),
+            result => return result.map_err(|error| format!("{}: {error}", path.display())),
+        }
+    }
+}
+
+/// Whether a file could not be written because something has it open or
+/// runs from it.
+fn in_use(error: &std::io::Error) -> bool {
+    [ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE].iter().any(|code| error.raw_os_error() == Some(code.0 as i32))
+}
+
+/// Write `bytes` to `path` and hold the file open for reading, with nobody
+/// allowed to write to it, delete it or rename it while it is held, then
+/// read it back through that hold: what is held is what was written, and
+/// stays so for as long as the file returned lives. For a file about to be
+/// run. (Held open for writing it could not be started at all.)
+fn write_and_hold(path: &Path, bytes: &[u8]) -> Result<std::fs::File, String> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ: u32 = 1;
+    write_replacing(path, bytes)?;
+    let fail = |error: std::io::Error| format!("{}: {error}", path.display());
+    let mut file = std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(path).map_err(fail)?;
+    let mut held = Vec::with_capacity(bytes.len());
+    file.read_to_end(&mut held).map_err(fail)?;
+    if held != bytes {
+        return Err(fail(std::io::Error::other("the file was changed while it was being written")));
+    }
+    Ok(file)
 }
 
 /// Run the driver's own installer with administrator rights, quietly but
@@ -352,7 +446,7 @@ pub fn uninstall(folder: &Path, settings: bool) {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, PCWSTR(run.as_ptr()), w!("OXO LineMix"));
         }
     }
-    for name in [PROGRAM, DRIVER, DRIVER_LICENCE, "LICENSE.txt", "NOTICE.txt"] {
+    for name in [PROGRAM, DRIVER, DRIVER_LICENCE].into_iter().chain(PAPERS.map(|(name, _)| name)) {
         let _ = std::fs::remove_file(folder.join(name));
     }
     if settings && let Some(appdata) = std::env::var_os("APPDATA") {
@@ -392,7 +486,22 @@ pub fn remove_leftovers(folder: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::usable_folder;
+    use super::{PAPERS, usable_folder};
+
+    #[test]
+    fn every_paper_the_licence_and_the_notice_send_the_reader_to_goes_with_the_program() {
+        // Both name the list of the libraries built in.
+        assert!(include_str!("../../../LICENSE").contains("THIRD-PARTY.md"));
+        assert!(include_str!("../../../NOTICE").contains("THIRD-PARTY.md"));
+        for paper in ["LICENSE.txt", "NOTICE.txt", "THIRD-PARTY.txt"] {
+            assert!(PAPERS.iter().any(|(name, text)| *name == paper && !text.is_empty()), "{paper} is not installed");
+        }
+        // The portable copy is packed by a script of its own: the same papers.
+        let script = include_str!("../../../tools/package.ps1");
+        for (name, _) in PAPERS {
+            assert!(script.contains(&format!("'{name}'")), "the portable copy leaves {name} out");
+        }
+    }
 
     #[test]
     fn a_folder_must_be_a_full_path_below_a_drive_with_proper_names() {
@@ -411,6 +520,96 @@ mod tests {
         ] {
             assert!(!usable_folder(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod running {
+    use super::*;
+
+    #[test]
+    fn a_mutex_this_account_may_not_open_is_there_all_the_same() {
+        use windows::Win32::Security::{
+            ACL, ACL_REVISION, InitializeAcl, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl,
+        };
+        use windows::Win32::System::Threading::CreateMutexW;
+        let name = wide(&format!("OXO.LineMix.Test.{}", std::process::id()));
+        let name = PCWSTR(name.as_ptr());
+        assert!(!mutex_there(name));
+        unsafe {
+            // Nobody on the list of who may open it: as closed to this test
+            // as a mutex of another account is to the installer.
+            let mut nobody = ACL::default();
+            InitializeAcl(&mut nobody, size_of::<ACL>() as u32, ACL_REVISION).unwrap();
+            let mut descriptor = SECURITY_DESCRIPTOR::default();
+            let pointer = PSECURITY_DESCRIPTOR(&mut descriptor as *mut SECURITY_DESCRIPTOR as *mut _);
+            InitializeSecurityDescriptor(pointer, 1).unwrap();
+            SetSecurityDescriptorDacl(pointer, true, Some(&nobody), false).unwrap();
+            let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: pointer.0, bInheritHandle: false.into() };
+            let mutex = CreateMutexW(Some(&attributes), false, name).unwrap();
+            let denied = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, name).unwrap_err();
+            assert_eq!(denied.code(), ERROR_ACCESS_DENIED.to_hresult(), "the test's mutex must be one that cannot be opened");
+            assert!(mutex_there(name));
+            let _ = CloseHandle(mutex);
+        }
+        assert!(!mutex_there(name));
+    }
+}
+
+#[cfg(test)]
+mod writing {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("linemix-setup-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_program_just_gone_whose_file_is_still_in_use_is_written_once_it_is_let_go() {
+        let dir = folder("in-use");
+        let path = dir.join(PROGRAM);
+        std::fs::write(&path, b"the old program").unwrap();
+        // Open for reading with nobody allowed to write: as Windows keeps
+        // the file of a program that runs.
+        let in_use = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(std::fs::write(&path, b"refused").is_err(), "the test's hold must be one that refuses a write");
+        let let_go = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(in_use);
+        });
+        write_replacing(&path, b"the new program").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"the new program");
+        let_go.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_to_is_said_at_once() {
+        let dir = folder("missing");
+        let started = std::time::Instant::now();
+        assert!(write_replacing(&dir.join("no such folder").join(PROGRAM), b"program").is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "only a file in use is waited for");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_written_to_be_run_cannot_be_swapped_while_it_is_held() {
+        let dir = folder("held");
+        let path = dir.join(DRIVER);
+        std::fs::write(&path, b"left from an earlier install").unwrap();
+        let held = write_and_hold(&path, b"the driver's installer").unwrap();
+        assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err(), "written to");
+        assert!(std::fs::remove_file(&path).is_err(), "deleted");
+        assert!(std::fs::rename(&path, dir.join("aside.exe")).is_err(), "moved aside");
+        assert!(std::fs::rename(&dir, dir.with_extension("aside")).is_err(), "its folder moved aside");
+        // Read, and so started, it can be.
+        assert_eq!(std::fs::read(&path).unwrap(), b"the driver's installer");
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

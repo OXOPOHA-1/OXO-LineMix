@@ -203,7 +203,7 @@ fn run(seconds: u64, routes: &[String]) {
     if let Some(source) = graph.sources.first_mut() {
         source.fx.slots = effects;
         if let Some(slots) = branch {
-            source.branches.push(BranchSpec { id: BRANCH, fx: linemix_engine::ChainSpec { slots } });
+            source.branches.push(BranchSpec { id: BRANCH, fx: linemix_engine::ChainSpec::from_slots(slots) });
         }
     }
     if let Some((what, device)) = &listen {

@@ -226,7 +226,7 @@ fn chain(path: &str, rate: u32) -> Result<(), String> {
     println!("in an effect chain:");
     let shared = ChainShared::new();
     let spec = PluginSpec { instance: 1, path: path.to_owned(), ..Default::default() };
-    shared.set(&ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Plugin(spec), key_id: 0, key: None, key_mode: Default::default() }] });
+    shared.set(&ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Plugin(spec), key_id: 0, key: None, key_mode: Default::default() }]));
     let mut chain = ChainState::new(rate);
     chain.prepare(&shared);
     let started = Instant::now();

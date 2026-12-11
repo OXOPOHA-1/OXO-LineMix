@@ -99,7 +99,7 @@ fn main() {
         }
         let mut one = slot.clone();
         one.enabled = true;
-        let alone = ChainSpec { slots: vec![one] };
+        let alone = ChainSpec::from_slots(vec![one]);
         let mut line = format!("{:>2} {:<10} {}", index + 1, label(&slot.effect), if slot.enabled { "on " } else { "off" });
         for level in [-45.0, -30.0, -15.0] {
             let (out, dirt) = run(&alone, level, hz, rate);

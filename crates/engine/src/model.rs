@@ -186,6 +186,9 @@ pub struct GraphSpec {
     /// Sources keep running while everything they feed sleeps (see
     /// [`SinkSpec::sleeps_with`]).
     pub sources_stay_awake: bool,
+    /// Microphones and other capture devices are taken as the device gives
+    /// them, past the effects Windows puts on them, where they allow it.
+    pub raw_capture: bool,
 }
 
 impl Default for GraphSpec {
@@ -197,6 +200,7 @@ impl Default for GraphSpec {
             latency_ms: DEFAULT_LATENCY_MS,
             listen: None,
             sources_stay_awake: false,
+            raw_capture: false,
         }
     }
 }

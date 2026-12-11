@@ -1071,7 +1071,7 @@ mod tests {
         use crate::fx::{ChainShared, ChainSpec, ChainState, Slot};
         let shared = ChainShared::new();
         let spec = PluginSpec { instance: 8, path: "Z:\no such plugin either.dll".into(), name: "Missing".into(), state: String::new(), blocked: false, at_48k: false };
-        shared.set(&ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Plugin(spec), key_id: 0, key: None, key_mode: Default::default() }] });
+        shared.set(&ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Plugin(spec), key_id: 0, key: None, key_mode: Default::default() }]));
         let state = {
             let mut state = ChainState::new(48000);
             state.prepare(&shared);
@@ -1100,7 +1100,7 @@ mod tests {
         use crate::fx::{ChainShared, ChainSpec, ChainState, Slot};
         let shared = ChainShared::new();
         let spec = PluginSpec { instance: 7, path: "Z:\\no such plugin.dll".into(), name: "Missing".into(), state: String::new(), blocked: false, at_48k: false };
-        shared.set(&ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Plugin(spec), key_id: 0, key: None, key_mode: Default::default() }] });
+        shared.set(&ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Plugin(spec), key_id: 0, key: None, key_mode: Default::default() }]));
         let mut state = ChainState::new(48000);
         state.prepare(&shared);
         let original: Vec<f32> = (0..960).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();

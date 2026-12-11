@@ -28,8 +28,10 @@ use crate::pipe::{FanOut, FeedTx, SourceShared};
 /// What a capture stream records.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CaptureTarget {
-    /// A capture endpoint.
-    Endpoint(String),
+    /// A capture endpoint; with `true`, as the device gives it, past the
+    /// sound effects Windows puts on it (noise suppression, levelling: Voice
+    /// Clarity and the like), where the device allows that.
+    Endpoint(String, bool),
     /// What is being played on a render endpoint.
     Loopback(String),
     /// What a process and its children are playing.
@@ -282,7 +284,7 @@ fn run(
         // included. One that has gone quiet for good is a stream Windows
         // has quietly let go of (its sound settings changed under it, say):
         // ended here, so that a new one is opened in its place.
-        if matches!(target, CaptureTarget::Endpoint(_)) && last_real.elapsed() >= STALLED {
+        if matches!(target, CaptureTarget::Endpoint(..)) && last_real.elapsed() >= STALLED {
             log::info!("capture {target:?} stalled: nothing for {} ms", STALLED.as_millis());
             break false;
         }
@@ -472,8 +474,15 @@ pub(super) unsafe fn open(target: &CaptureTarget) -> Result<Stream, OpenError> {
     let event = Event::new().map_err(|e| OpenError::from_win("event", &e))?;
     let (client, format) = unsafe {
         match target {
-            CaptureTarget::Endpoint(id) => open_endpoint(id, 0)?,
-            CaptureTarget::Loopback(id) => open_endpoint(id, AUDCLNT_STREAMFLAGS_LOOPBACK)?,
+            CaptureTarget::Endpoint(id, raw) => match raw {
+                true => open_endpoint(id, 0, true).or_else(|error| {
+                    // Asked as it is and refused: taken as Windows gives it.
+                    log::info!("capture {id}: not as it is ({error:?}); with Windows' effects");
+                    open_endpoint(id, 0, false)
+                })?,
+                false => open_endpoint(id, 0, false)?,
+            },
+            CaptureTarget::Loopback(id) => open_endpoint(id, AUDCLNT_STREAMFLAGS_LOOPBACK, false)?,
             CaptureTarget::Process(pid) => open_process(*pid)?,
             CaptureTarget::Silence => return Err(OpenError::Failed("silence is made, not opened".into())),
         }
@@ -489,11 +498,42 @@ pub(super) unsafe fn open(target: &CaptureTarget) -> Result<Stream, OpenError> {
 /// How much recorded sound Windows keeps for us, in units of 100 ns.
 const CAPTURE_ROOM_100NS: i64 = 2_000_000;
 
-unsafe fn open_endpoint(id: &str, extra_flags: u32) -> Result<(IAudioClient, StreamFormat), OpenError> {
+/// Whether a capture device can give its sound as it is, past Windows'
+/// effects (`System.Devices.AudioDevice.RawProcessingSupported`).
+unsafe fn gives_raw(device: &windows::Win32::Media::Audio::IMMDevice) -> bool {
+    use windows::Win32::System::Com::STGM_READ;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    const RAW_SUPPORTED: PROPERTYKEY = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x8943b373_388c_4395_b557_bc6dbaffafdb), pid: 2 };
+    unsafe {
+        device
+            .OpenPropertyStore(STGM_READ)
+            .and_then(|store| store.GetValue(&RAW_SUPPORTED))
+            .map(|value| bool::try_from(&value).unwrap_or(false))
+            .unwrap_or(false)
+    }
+}
+
+unsafe fn open_endpoint(id: &str, extra_flags: u32, raw: bool) -> Result<(IAudioClient, StreamFormat), OpenError> {
     unsafe {
         let device = devices::open_device(id).map_err(|e| OpenError::from_win("open device", &e))?;
         let client: IAudioClient =
             device.Activate(CLSCTX_ALL, None).map_err(|e| OpenError::from_win("activate", &e))?;
+        if raw {
+            if !gives_raw(&device) {
+                return Err(OpenError::Failed("the device does not give its sound as it is".into()));
+            }
+            // Asked before the format, which may differ as it is.
+            use windows::Win32::Media::Audio::{AUDCLNT_STREAMOPTIONS_RAW, AudioCategory_Other, AudioClientProperties, IAudioClient2};
+            let properties = AudioClientProperties {
+                cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
+                bIsOffload: false.into(),
+                eCategory: AudioCategory_Other,
+                Options: AUDCLNT_STREAMOPTIONS_RAW,
+            };
+            let second: IAudioClient2 = client.cast().map_err(|e| OpenError::from_win("raw", &e))?;
+            second.SetClientProperties(&properties).map_err(|e| OpenError::from_win("raw", &e))?;
+            log::info!("capture {id}: as it is, past Windows' effects");
+        }
         let mix = client.GetMixFormat().map_err(|e| OpenError::from_win("mix format", &e))?;
         let parsed = format::parse(mix);
         let result = match parsed {

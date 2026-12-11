@@ -7,13 +7,15 @@ use crossbeam_channel::Receiver;
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Ui, pos2, vec2};
 use linemix_engine::fx::{
     CROSSFEED_CUTOFF_RANGE_HZ, CROSSFEED_DELAY_RANGE_MS, CURVE_FROM_HZ, CURVE_TO_HZ, CurvePoint, MAX_CHANNEL_DELAY_MS, MAX_CURVE_POINTS,
-    MAX_DELAY_MS, MAX_EFFECTS, MAX_FEEDBACK, MAX_SEMITONES, MAX_TUNE_SPEED_MS, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, MAX_SPLIT_BANDS, MAX_TAPS, MAX_WINDOW_MS, MIN_SPLIT_BANDS, MIN_WINDOW_MS, Oversampling,
+    MAX_AIR_DB, MAX_BODY_DB, MAX_DELAY_MS, MAX_LOW_CUT_HZ, MAX_EFFECTS, MAX_FEEDBACK, MAX_STRIP_GAIN_DB, MAX_TONE_DB, MAX_SEMITONES, MAX_TUNE, MAX_TUNE_SPEED_MS, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, MAX_SPLIT_BANDS, MAX_TAPS, MAX_WINDOW_MS, MIN_SPLIT_BANDS, MIN_WINDOW_MS, Oversampling,
     PRINT_STEP_HZ, Readings,
-    SPECTRUM_BANDS, SpectralMode, SpectralSection, SpectralSize, Take, Tap, ImpulseStatus, WIDEN_RANGE_MS, impulse_status, script_info, spectrum_band_hz,
+    SPECTRUM_BANDS, SpectralMode, SpectralSection, SpectralSize, Take, Tap, ImpulseStatus, WIDEN_RANGE_MS, impulse_outline, impulse_status, script_info, spectrum_band_hz,
 };
 use linemix_engine::{
     ChainSpec, CompressorSpec, ConvolveSpec, DeclickSpec, DelaySpec, DenoiseSpec, PitchSpec, VoiceCharacter, VoiceSpec, EchoSpec, Effect, EqSpec, GateSpec, Id, LevellerSpec,
-    LimiterSpec, ListenStatus, MultibandSpec, PluginSpec, PluginStatus, ScriptSpec, Slot, SpectralSpec, SplitBand, StereoSpec, plugin,
+    ModulationMode, ModulationPreset, ModulationSpec, NoteSource,
+    SynthWave, VocoderCarrier, VoiceSynthMode, VoiceSynthPreset, VoiceSynthSpec, WobbleFollow,
+    AmpCabinet, AmpChannel, AmpCircuit, AmpPreset, AmpSpec, FitMode, LimiterSpec, ListenStatus, ReverbPreset, ReverbSpec, StripPreset, StripSpec, MultibandSpec, PluginSpec, PluginStatus, ScriptSpec, Slot, SpectralSpec, SplitBand, StereoSpec, plugin,
 };
 
 use super::{App, Window};
@@ -22,11 +24,15 @@ use crate::i18n::Strings;
 use crate::import::{self, FileKind, Note};
 use crate::theme::{self, icon};
 use crate::widgets::{self, ButtonKind};
+mod voice_synth;
+use voice_synth::voice_synth_panel;
 
 /// A file dialog that has been opened for the chain of `owner`.
 pub(super) struct PendingImport {
     owner: Id,
     kind: FileKind,
+    /// The effect whose file is being replaced, if not a new one.
+    replace: Option<u64>,
     answer: Receiver<Option<PathBuf>>,
 }
 
@@ -1054,6 +1060,11 @@ pub(super) fn effect_name(effect: &Effect, strings: &Strings) -> &'static str {
         Effect::Declick(_) => strings.fx_declick,
         Effect::Pitch(_) => strings.fx_pitch,
         Effect::Voice(_) => strings.fx_voice,
+        Effect::VoiceSynth(_) => strings.fx_voice_synth,
+        Effect::Strip(_) => strings.fx_strip,
+        Effect::Amp(_) => strings.fx_amp,
+        Effect::Modulation(_) => strings.fx_modulation,
+        Effect::Reverb(_) => strings.fx_reverb,
         Effect::Stereo(_) => strings.fx_stereo,
         Effect::Spectral(_) => strings.fx_spectral,
         Effect::Convolve(_) => strings.fx_convolve,
@@ -1152,6 +1163,9 @@ fn effect_summary(effect: &Effect, strings: &Strings) -> String {
         }
         Effect::Compressor(spec) => format!("{:.0} {db}  ·  {:.1}:1", spec.threshold_db, spec.ratio),
         Effect::Multiband(spec) => format!("{} {}", spec.bands.len(), strings.fx_bands),
+        // As its window says it: one that measures as the ear hears aims
+        // at a loudness, not at a level.
+        Effect::Leveller(spec) if spec.loudness => format!("{:.0} LUFS", spec.target_db),
         Effect::Leveller(spec) => format!("{:.0} {db}", spec.target_db),
         Effect::Echo(spec) => match spec.taps.as_slice() {
             [only] => milliseconds(only.time_ms, strings),
@@ -1181,6 +1195,28 @@ fn effect_summary(effect: &Effect, strings: &Strings) -> String {
             }
             let name = parts.join("  ·  ");
             if spec.amount < 0.995 { format!("{name}  ·  {:.0}%", spec.amount * 100.0) } else { name }
+        }
+        Effect::Strip(spec) => match spec.sanitised().preset() {
+            // The name of no colour alone ("None") read, under the strip's
+            // own name, as a strip that does nothing.
+            Some(StripPreset::Plain) => format!("{}: {}", strings.strip_presets, strings.strip_plain.to_lowercase()),
+            Some(preset) => strip_preset_name(preset, strings).to_owned(),
+            None => format!("{}  ·  {}", strings.fx_strip, strings.strip_own),
+        },
+        Effect::Amp(spec) => spec.preset().map_or(strings.strip_own, |p| strings.amp_presets[p as usize]).to_owned(),
+        Effect::Modulation(spec) => spec.preset().map_or(strings.modulation_modes[spec.mode as usize], |p| strings.modulation_presets[p as usize]).to_owned(),
+        Effect::VoiceSynth(spec) => {
+            // The names follow the order the window shows them in.
+            let mode = if spec.mode == VoiceSynthMode::Follower { 0 } else { 1 };
+            let preset = spec.preset().and_then(|preset| VoiceSynthPreset::ALL.iter().position(|other| *other == preset));
+            preset.map_or(strings.voice_synth_modes[mode], |index| strings.voice_synth_presets[index]).to_owned()
+        }
+        Effect::Reverb(spec) => {
+            let spec = spec.sanitised();
+            match spec.preset() {
+                Some(preset) => reverb_preset_name(preset, strings).to_owned(),
+                None => format!("{}  ·  {:.2} {}", strings.p_reverb_decay, spec.decay_seconds, strings.impulse_seconds),
+            }
         }
         Effect::Pitch(spec) => {
             let spec = spec.sanitised();
@@ -1294,6 +1330,7 @@ mod glyph {
     pub const CODE: &str = "\u{E943}";
     pub const SEARCH: &str = "\u{E721}";
     pub const MUSIC: &str = "\u{EC4F}";
+    pub const STUDIO: &str = "\u{E8D6}";
 }
 
 /// What an effect is for: the headings of the list of effects to add, in
@@ -1351,7 +1388,7 @@ struct Addable {
 
 /// Everything that can be added to a chain, grouped and in the order shown.
 /// Entries of a group stay together, and groups follow the order of [`Group`].
-const ADDABLE: [Addable; 18] = [
+const ADDABLE: [Addable; 23] = [
     Addable {
         group: Group::Sounds,
         glyph: glyph::MUSIC,
@@ -1378,6 +1415,15 @@ const ADDABLE: [Addable; 18] = [
         hint: |s| s.hint_gate,
         aliases: "gate noise gate expander гейт шумовой порог тишина пауза threshold silence pause",
         make: Make::Now(|| Effect::Gate(GateSpec::default())),
+    },
+    Addable {
+        group: Group::Tone,
+        glyph: glyph::MUSIC,
+        name: |s| s.fx_amp,
+        about: |s| s.about_amp,
+        hint: |s| s.hint_amp,
+        aliases: "guitar amp tube rig amplifier overdrive distortion cabinet гитара усилитель комбик лампа перегруз овердрайв дисторшн кабинет",
+        make: Make::Now(|| Effect::Amp(AmpSpec::default())),
     },
     Addable {
         group: Group::Tone,
@@ -1416,6 +1462,24 @@ const ADDABLE: [Addable; 18] = [
         make: Make::Now(|| Effect::Voice(VoiceSpec::default())),
     },
     Addable {
+        group: Group::Tone,
+        glyph: glyph::MUSIC,
+        name: |s| s.fx_voice_synth,
+        about: |s| s.about_voice_synth,
+        hint: |s| s.hint_voice_synth,
+        aliases: "vocoder synth synthesizer robot talkbox midi keyboard wobble dubstep bass lead pad вокодер синт синтезатор робот токбокс миди клавиатура вобл дабстеп бас лид подушка",
+        make: Make::Now(|| Effect::VoiceSynth(VoiceSynthSpec::default())),
+    },
+    Addable {
+        group: Group::Tone,
+        glyph: glyph::STUDIO,
+        name: |s| s.fx_strip,
+        about: |s| s.about_strip,
+        hint: |s| s.hint_strip,
+        aliases: "channel strip канальный стрип канальная линейка vocal chain вокал studio mic microphone condenser tube valve warm broadcast radio presenter vintage air body presence fifine студийный микрофон конденсатор лампа ламповый тёплый теплый радио эфир ефір ведущий винтаж воздух тело присутствие плотность дорогой",
+        make: Make::Now(|| Effect::Strip(StripSpec::default())),
+    },
+    Addable {
         group: Group::Dynamics,
         glyph: glyph::INWARDS,
         name: |s| s.fx_compressor,
@@ -1440,7 +1504,7 @@ const ADDABLE: [Addable; 18] = [
         about: |s| s.about_leveller,
         hint: |s| s.hint_leveller,
         aliases: "leveler leveller agc auto gain normalize loudness автоуровень нормализация громкость",
-        make: Make::Now(|| Effect::Leveller(LevellerSpec::default())),
+        make: Make::Now(|| Effect::Leveller(LevellerSpec { loudness: true, ..LevellerSpec::default() })),
     },
     Addable {
         group: Group::Dynamics,
@@ -1459,6 +1523,24 @@ const ADDABLE: [Addable; 18] = [
         hint: |s| s.hint_echo,
         aliases: "echo delay repeat эхо задержка дилей повтор",
         make: Make::Now(|| Effect::Echo(EchoSpec::default())),
+    },
+    Addable {
+        group: Group::Space,
+        glyph: glyph::ROOM,
+        name: |s| s.fx_reverb,
+        about: |s| s.about_reverb,
+        hint: |s| s.hint_reverb,
+        aliases: "reverb reverberation room hall plate cathedral ambience реверб реверберация комната зал пластина собор пространство",
+        make: Make::Now(|| Effect::Reverb(ReverbSpec::default())),
+    },
+    Addable {
+        group: Group::Space,
+        glyph: glyph::MUSIC,
+        name: |s| s.fx_modulation,
+        about: |s| s.about_modulation,
+        hint: |s| s.hint_modulation,
+        aliases: "modulation chorus flanger phaser ensemble tremolo модуляция модуляція хорус флэнджер фленджер фейзер ансамбль тремоло",
+        make: Make::Now(|| Effect::Modulation(ModulationSpec::default())),
     },
     Addable {
         group: Group::Space,
@@ -1858,6 +1940,7 @@ impl App {
         };
         let owner = pending.owner;
         let pending_kind = pending.kind;
+        let replace = pending.replace;
         self.import = None;
         let kind = pending_kind;
         let Some(path) = answer else { return };
@@ -1880,6 +1963,14 @@ impl App {
             return;
         }
         if kind == FileKind::Impulse {
+            // Another file for the response already there.
+            if let Some(slot_id) = replace {
+                if let Some(Effect::Convolve(spec)) = core.fx_mut(owner).and_then(|chain| chain.slots.iter_mut().find(|slot| slot.id == slot_id)).map(|slot| &mut slot.effect) {
+                    spec.path = path.to_string_lossy().into_owned();
+                    core.commit();
+                }
+                return;
+            }
             if let Some(chain) = core.fx_mut(owner).filter(|chain| chain.slots.len() < MAX_EFFECTS) {
                 let id = chain.free_id();
                 let spec = ConvolveSpec { path: path.to_string_lossy().into_owned(), ..ConvolveSpec::default() };
@@ -2031,6 +2122,10 @@ impl App {
         for (shown, raw) in shown.bands.iter_mut().zip(raw.bands) {
             *shown = raw.max(*shown * fall);
         }
+        // Pitches are not levels: shown as they are (the note strip holds
+        // them over a short gap itself).
+        shown.heard_hz = raw.heard_hz;
+        shown.played_hz = raw.played_hz;
         // Meters move by themselves: the window is drawn again while sound plays.
         self.pane.meters = true;
         *shown
@@ -2480,7 +2575,7 @@ impl App {
             && self.import.is_none()
         {
             let owner_window = self.shared.main_window.load(std::sync::atomic::Ordering::Acquire);
-            self.import = Some(PendingImport { owner: id, kind, answer: import::pick_file(owner_window, kind) });
+            self.import = Some(PendingImport { owner: id, kind, replace: None, answer: import::pick_file(owner_window, kind) });
             self.import_report = None;
         }
         if let Some(slot) = open {
@@ -2628,22 +2723,29 @@ impl App {
             // Levels in and out, and each band's reduction, for the effects
             // that show them.
             let levels = match slot.effect {
-                Effect::Compressor(_) | Effect::Multiband(_) | Effect::Gate(_) if slot.enabled => app.read_readings(ui, core, id, index),
+                Effect::Compressor(_) | Effect::Multiband(_) | Effect::Gate(_) | Effect::VoiceSynth(_) if slot.enabled => app.read_readings(ui, core, id, index),
                 _ => Readings::default(),
             };
-            // The spectral curve draws what passes through it.
+            // The spectral curve draws what passes through it, and so do the
+            // effects whose windows show what comes out.
             let spectrum = match slot.effect {
-                Effect::Spectral(_) if slot.enabled => live_spectrum(ui, core, id, slot_id, index),
+                Effect::Spectral(_) | Effect::Strip(_) | Effect::Amp(_) | Effect::Modulation(_) | Effect::VoiceSynth(_) if slot.enabled => live_spectrum(ui, core, id, slot_id, index),
                 _ => None,
             };
             egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
 
+                let on = slot.enabled;
                 let hint = match &slot.effect {
                     Effect::Denoise(_) => strings.hint_denoise,
                     Effect::Declick(_) => strings.hint_declick,
                     Effect::Pitch(_) => strings.hint_pitch,
                     Effect::Voice(_) => strings.hint_voice,
+                    Effect::Strip(_) => strings.hint_strip,
+                    Effect::Amp(_) => strings.hint_amp,
+                    Effect::Modulation(_) => strings.hint_modulation,
+                    Effect::VoiceSynth(_) => strings.hint_voice_synth,
+                    Effect::Reverb(_) => strings.hint_reverb,
                     Effect::Gate(_) => strings.hint_gate,
                     Effect::Compressor(spec) if is_deesser(spec) => strings.hint_deesser,
                     Effect::Compressor(_) => strings.hint_compressor,
@@ -2669,7 +2771,8 @@ impl App {
                 // nothing down by themselves: they have nothing to show here.
                 let reduction = if slot.enabled { app.pane.reduction.get(index).copied().unwrap_or(0.0) } else { 0.0 };
                 let silent_meter = match &slot.effect {
-                    Effect::Echo(_) | Effect::Delay(_) | Effect::Stereo(_) | Effect::Convolve(_) | Effect::Script(_) | Effect::Pitch(_) | Effect::Voice(_) => true,
+                    Effect::VoiceSynth(_) => true,
+                    Effect::Amp(_) | Effect::Echo(_) | Effect::Reverb(_) | Effect::Modulation(_) | Effect::Delay(_) | Effect::Stereo(_) | Effect::Convolve(_) | Effect::Script(_) | Effect::Pitch(_) | Effect::Voice(_) => true,
                     Effect::Spectral(spec) => !spec.gate.on && !spec.compressor.on && !spec.subtract.on,
                     _ => false,
                 };
@@ -2890,28 +2993,55 @@ impl App {
                         }
                     },
                     Effect::Convolve(spec) => {
-                        let d = ConvolveSpec::default();
-                        let file = std::path::Path::new(&spec.path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                        ui.label(egui::RichText::new(file).font(theme::strong(13.0)).color(theme::col().text));
-                        let failed = matches!(impulse_status(&spec.path), Some(ImpulseStatus::Failed(_)));
-                        let color = if failed { theme::col().warning } else { theme::col().text_dim };
-                        ui.add(egui::Label::new(egui::RichText::new(impulse_text(&spec.path, strings)).font(theme::text(12.0)).color(color)).wrap());
-                        ui.add_space(4.0);
-                        let level = |value: f32| if value <= ConvolveSpec::OFF_DB { strings.off.to_owned() } else { signed_db(value) };
-                        let text = level(spec.wet_db);
-                        param(ui, accent, strings.p_convolved, &mut spec.wet_db, d.wet_db, (ConvolveSpec::OFF_DB, 24.0), Scale::Linear(0.5), &text);
-                        let text = level(spec.dry_db);
-                        param(ui, accent, strings.p_dry, &mut spec.dry_db, d.dry_db, (ConvolveSpec::OFF_DB, 24.0), Scale::Linear(0.5), &text);
-                        let text = signed_db(spec.gain_db);
-                        param(ui, accent, strings.p_ir_gain, &mut spec.gain_db, d.gain_db, (-ConvolveSpec::MAX_GAIN_DB, ConvolveSpec::MAX_GAIN_DB), Scale::Linear(0.5), &text);
-                        let text = or_off(spec.trim_start_ms, ms(spec.trim_start_ms));
-                        param(ui, accent, strings.p_trim_start, &mut spec.trim_start_ms, d.trim_start_ms, (0.5, ConvolveSpec::MAX_TRIM_MS), Scale::LogOrOff, &text);
-                        let text = or_off(spec.trim_end_ms, ms(spec.trim_end_ms));
-                        param(ui, accent, strings.p_trim_end, &mut spec.trim_end_ms, d.trim_end_ms, (0.5, ConvolveSpec::MAX_TRIM_MS), Scale::LogOrOff, &text);
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            widgets::toggle_chip(ui, strings.p_normalise, &mut spec.normalise).on_hover_text(strings.p_normalise_hint);
+                        if impulse_panel(ui, app, accent, strings, spec) && app.import.is_none() {
+                            let owner_window = app.shared.main_window.load(std::sync::atomic::Ordering::Acquire);
+                            app.import = Some(PendingImport { owner: id, kind: FileKind::Impulse, replace: Some(slot_id), answer: import::pick_file(owner_window, FileKind::Impulse) });
+                        }
+                    }
+                    Effect::Strip(spec) => strip_panel(ui, app, accent, strings, spec, spectrum.as_ref()),
+                    Effect::Amp(spec) => {
+                        live_plot(ui, accent, None, spectrum.as_ref());
+                        amp_panel(ui, app, accent, strings, spec)
+                    }
+                    Effect::Modulation(spec) => {
+                        live_plot(ui, accent, None, spectrum.as_ref());
+                        modulation_panel(ui, accent, strings, spec)
+                    }
+                    Effect::VoiceSynth(spec) => {
+                        note_strip(ui, accent, strings, &levels, (id, slot_id));
+                        voice_synth_panel(ui, app, accent, strings, spec, on)
+                    }
+                    Effect::Reverb(spec) => {
+                        let d = ReverbSpec::default();
+                        *spec = spec.sanitised();
+                        widgets::section(ui, strings.fx_presets);
+                        let active = spec.preset();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(8.0);
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for preset in ReverbPreset::ALL {
+                                let mut chosen = active == Some(preset);
+                                if widgets::toggle_chip(ui, reverb_preset_name(preset, strings), &mut chosen).clicked() {
+                                    *spec = ReverbSpec { wet_db: spec.wet_db, dry_db: spec.dry_db, ..preset.spec() };
+                                }
+                            }
                         });
+                        ui.add_space(4.0);
+                        let text = format!("{:.0}%", spec.size * 100.0);
+                        param(ui, accent, strings.p_reverb_size, &mut spec.size, d.size, ReverbSpec::SIZE_RANGE, Scale::Percent(0.01), &text);
+                        let text = format!("{:.2} {}", spec.decay_seconds, strings.impulse_seconds);
+                        param(ui, accent, strings.p_reverb_decay, &mut spec.decay_seconds, d.decay_seconds, ReverbSpec::DECAY_RANGE, Scale::Log, &text);
+                        let text = format!("{:.0}%", spec.damping * 100.0);
+                        param(ui, accent, strings.p_reverb_damping, &mut spec.damping, d.damping, (0.0, 1.0), Scale::Percent(0.01), &text);
+                        let text = ms(spec.pre_delay_ms);
+                        param(ui, accent, strings.p_reverb_pre_delay, &mut spec.pre_delay_ms, d.pre_delay_ms, (0.0, ReverbSpec::MAX_PRE_DELAY_MS), Scale::Linear(0.5), &text);
+                        let text = format!("{:.0}%", spec.width * 100.0);
+                        param(ui, accent, strings.p_width, &mut spec.width, d.width, (0.0, 1.5), Scale::Percent(0.01), &text);
+                        let level = |db| if db <= ReverbSpec::OFF_DB { strings.off.to_owned() } else { signed_db(db) };
+                        let text = level(spec.wet_db);
+                        param(ui, accent, strings.p_reverb_wet, &mut spec.wet_db, d.wet_db, ReverbSpec::LEVEL_RANGE, Scale::Linear(0.5), &text);
+                        let text = level(spec.dry_db);
+                        param(ui, accent, strings.p_dry, &mut spec.dry_db, d.dry_db, ReverbSpec::LEVEL_RANGE, Scale::Linear(0.5), &text);
                     }
                     Effect::Voice(spec) => {
                         let d = VoiceSpec::default();
@@ -2981,7 +3111,7 @@ impl App {
                         // another language: a slider is known by its name,
                         // and the two would move as one.
                         ui.push_id("autotune", |ui| {
-                            param(ui, accent, strings.p_tune, &mut spec.tune, d.tune, (0.0, 1.0), Scale::Percent(0.01), &tune);
+                            param(ui, accent, strings.p_tune, &mut spec.tune, d.tune, (0.0, MAX_TUNE), Scale::Percent(0.01), &tune);
                         });
                         if spec.tune > 0.0 {
                             ui.add_space(2.0);
@@ -3213,7 +3343,9 @@ impl App {
                     }
                     Effect::Leveller(spec) => {
                         let d = LevellerSpec::default();
-                        let text = db(spec.target_db);
+                        // As the ear hears, the target and the floor are loudness.
+                        let level = |value: f32| if spec.loudness { format!("{value:.1} LUFS") } else { db(value) };
+                        let text = level(spec.target_db);
                         param(ui, accent, strings.p_target, &mut spec.target_db, d.target_db, (-50.0, 0.0), Scale::Linear(0.5), &text);
                         let text = signed_db(spec.max_boost_db);
                         param(ui, accent, strings.p_max_boost, &mut spec.max_boost_db, d.max_boost_db, (0.0, 30.0), Scale::Linear(0.5), &text);
@@ -3221,8 +3353,12 @@ impl App {
                         param(ui, accent, strings.p_max_cut, &mut spec.max_cut_db, d.max_cut_db, (0.0, 30.0), Scale::Linear(0.5), &text);
                         let text = ms(spec.speed_ms);
                         param(ui, accent, strings.p_speed, &mut spec.speed_ms, d.speed_ms, (50.0, 10000.0), Scale::Log, &text);
-                        let text = db(spec.floor_db);
+                        let text = level(spec.floor_db);
                         param(ui, accent, strings.p_floor, &mut spec.floor_db, d.floor_db, (-90.0, -10.0), Scale::Linear(1.0), &text);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            widgets::toggle_chip(ui, strings.p_loudness, &mut spec.loudness).on_hover_text(strings.p_loudness_hint);
+                        });
                     }
                     Effect::Echo(spec) => {
                         let (d, dt) = (EchoSpec::default(), Tap::default());
@@ -3341,6 +3477,8 @@ impl App {
                         param(ui, accent, strings.p_echo_all_level, &mut spec.wet_db, d.wet_db, (EchoSpec::OFF_DB, 6.0), Scale::Linear(0.5), &text);
                         let text = if spec.dry_db <= EchoSpec::OFF_DB { strings.off.to_owned() } else { signed_db(spec.dry_db) };
                         param(ui, accent, strings.p_dry, &mut spec.dry_db, d.dry_db, (EchoSpec::OFF_DB, 6.0), Scale::Linear(0.5), &text);
+                        let text = if spec.duck_db <= 0.0 { strings.off.to_owned() } else { format!("\u{2212}{:.0} {}", spec.duck_db, strings.db) };
+                        param(ui, accent, strings.p_echo_duck, &mut spec.duck_db, d.duck_db, (0.0, EchoSpec::MAX_DUCK_DB), Scale::Linear(0.5), &text);
                     }
                     Effect::Compressor(spec) => {
                         // A de-esser starts from its own settings, not a compressor's.
@@ -3514,6 +3652,10 @@ impl App {
                         param(ui, accent, strings.p_release, &mut spec.release_ms, d.release_ms, (5.0, 2000.0), Scale::Log, &text);
                         let text = or_off(spec.lookahead_ms, ms(spec.lookahead_ms));
                         param(ui, accent, strings.p_lookahead, &mut spec.lookahead_ms, d.lookahead_ms, (0.2, 20.0), Scale::LogOrOff, &text);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            widgets::toggle_chip(ui, strings.p_true_peak, &mut spec.true_peak).on_hover_text(strings.p_true_peak_hint);
+                        });
                     }
                     Effect::Eq(_) | Effect::Plugin(_) | Effect::Soundboard(_) => {}
                 }
@@ -3687,6 +3829,24 @@ mod tests {
         assert_eq!(Scale::Bits.nudged((2.0, 24.0), 2.0, 1.0, false), 2.0);
         assert_eq!(Scale::Bits.nudged((2.0, 24.0), 23.0, -1.0, false), 0.0);
     }
+
+    #[test]
+    fn the_line_under_a_leveller_and_a_strip_says_what_their_windows_say() {
+        use linemix_engine::{Effect, LevellerSpec, StripPreset, StripSpec};
+        for strings in crate::i18n::all() {
+            let summary = |effect: Effect| super::effect_summary(&effect, strings);
+            // One that measures as the ear hears aims at a loudness.
+            let leveller = |loudness| summary(Effect::Leveller(LevellerSpec { loudness, ..LevellerSpec::default() }));
+            assert_eq!(leveller(true), "-20 LUFS");
+            assert_eq!(leveller(false), format!("-20 {}", strings.db));
+            // A strip as it is added has no colour: said as that, not as a
+            // bare "None" under the strip's name.
+            let plain = summary(Effect::Strip(StripSpec::default()));
+            assert!(plain.starts_with(strings.strip_presets) && plain != strings.strip_plain, "{plain:?}");
+            let bright = summary(Effect::Strip(StripSpec::default().with_preset(StripPreset::Bright)));
+            assert_eq!(bright, strings.strip_bright);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3694,7 +3854,7 @@ mod picker_tests {
     use super::{ADDABLE, Make, Picker, best_match, effect_picker, found, matches_query, step};
     use crate::i18n;
     use egui::{Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
-    use linemix_engine::Effect;
+    use linemix_engine::{AmpPreset, Effect, VoiceSynthPreset};
 
     /// One frame of the open list, with these keys pressed and this text
     /// typed, in a chain with room or without; what was chosen.
@@ -3818,7 +3978,16 @@ mod picker_tests {
         assert_eq!(best("Gate"), Some(entry("Гейт")));
         assert_eq!(best("эквал"), Some(entry("Эквалайзер")));
         assert_eq!(best("apo"), Some(entry("Из Equalizer APO или Peace…")));
-        assert_eq!(best("ревер"), Some(entry("Импульс (WAV)…")));
+        assert_eq!(best("ревер"), Some(entry("Реверберация")));
+        assert_eq!(best("tube rig"), Some(entry("Гитарный усилитель")));
+        assert_eq!(best("комбик"), Some(entry("Гитарный усилитель")));
+        for alias in ["chorus", "flanger", "phaser", "ensemble", "tremolo", "хорус", "флэнджер", "фленджер", "фейзер", "тремоло", "модуляция"] {
+            assert_eq!(best(alias), Some(entry("Модуляция")));
+        }
+        assert_eq!(best("reverb"), Some(entry("Реверберация")));
+        for alias in ["vocoder", "synth", "talkbox", "вокодер", "синтезатор"] {
+            assert_eq!(best(alias), Some(entry("Синтезатор")));
+        }
         assert_eq!(best(""), None);
         // What cannot be chosen is passed over.
         let shown = found("компрессор");
@@ -3850,7 +4019,11 @@ mod picker_tests {
             Make::Now(make) => make(),
             Make::File(_) => panic!("{name:?} asks for a file"),
         };
+        assert!(matches!(made("Гитарный усилитель"), Effect::Amp(spec) if spec.preset() == Some(AmpPreset::Crunch)));
         assert!(matches!(made("Эхо"), Effect::Echo(_)));
+        assert!(matches!(made("Синтезатор"), Effect::VoiceSynth(spec) if spec.preset() == Some(VoiceSynthPreset::SynthLead)));
+        assert!(matches!(made("Модуляция"), Effect::Modulation(spec) if spec == Default::default()));
+        assert!(matches!(made("Реверберация"), Effect::Reverb(spec) if spec == Default::default()));
         assert!(matches!(made("Эквалайзер"), Effect::Eq(spec) if spec.enabled));
         assert!(matches!(made("Де-эссер"), Effect::Compressor(spec) if super::is_deesser(&spec)));
         assert!(matches!(made("Компрессор"), Effect::Compressor(spec) if !super::is_deesser(&spec)));
@@ -3920,6 +4093,478 @@ fn percent(load: f32) -> String {
         format!("{value:.1}%")
     } else {
         format!("{value:.0}%")
+    }
+}
+
+/// The channel strip: the fit to the microphone and the colour, the four
+/// settings most often wanted, and the rest folded away.
+fn strip_panel(ui: &mut Ui, app: &mut App, accent: Color32, strings: &Strings, spec: &mut StripSpec, spectrum: Option<&Spectrum>) {
+    let d = StripSpec::default();
+    *spec = spec.sanitised();
+    // What the strip does to the voice's tone (the fit as last found and
+    // the colour), over what comes out.
+    let voicing = spec.voicing();
+    live_plot(ui, accent, Some(&|hz: &[f32]| voicing.curve_db(hz, 48_000.0, 0)), spectrum);
+    let db = |value: f32| format!("{value:+.1} {}", strings.db);
+    let share = |value: f32| if value <= 0.0 { strings.off.to_owned() } else { format!("{:.0}%", value * 100.0) };
+
+    // The fit: followed, kept, or off.
+    let fit = if spec.fit <= 0.0 { 2 } else if spec.fit_mode == FitMode::Keep { 1 } else { 0 };
+    let hint = [strings.fit_follow_hint, strings.fit_keep_hint, strings.fit_off_hint][fit];
+    if let Some(chosen) = choice_param(ui, strings.fit_section, hint, &[strings.fit_follow, strings.fit_keep, strings.fit_off], fit) {
+        match chosen {
+            2 => spec.fit = 0.0,
+            mode => {
+                spec.fit_mode = if mode == 1 { FitMode::Keep } else { FitMode::Follow };
+                if spec.fit <= 0.0 {
+                    spec.fit = 1.0;
+                }
+            }
+        }
+    }
+    // What the choice does, in words, under it.
+    {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 0.0), Sense::hover());
+        let (label_width, _, _) = row_columns(row);
+        ui.horizontal(|ui| {
+            ui.add_space(label_width);
+            ui.add(egui::Label::new(egui::RichText::new(hint).font(theme::text(11.5)).color(theme::col().text_dim)).wrap());
+        });
+    }
+    // Measured afresh on request, when it is fixed.
+    if spec.fit > 0.0 && spec.fit_mode == FitMode::Keep {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let (label_width, _, _) = row_columns(row);
+        let place = Rect::from_min_max(pos2(row.left() + label_width, row.top()), row.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
+            let (label, kind) = if spec.fit_measure { (strings.fit_listening, ButtonKind::Primary) } else { (strings.fit_measure, ButtonKind::Normal) };
+            if widgets::button(ui, label, kind).on_hover_text(strings.fit_measure_hint).clicked() {
+                spec.fit_measure = !spec.fit_measure;
+            }
+        });
+    }
+
+    // The colour, if any.
+    let colour = spec.preset().and_then(|preset| StripPreset::ALL.iter().position(|p| *p == preset)).unwrap_or(usize::MAX);
+    let names: Vec<&str> = StripPreset::ALL.iter().map(|preset| strip_preset_name(*preset, strings)).collect();
+    if let Some(chosen) = choice_param(ui, strings.strip_presets, "", &names, colour) {
+        *spec = spec.with_preset(StripPreset::ALL[chosen]);
+    }
+    ui.add_space(4.0);
+
+    let text = if spec.low_cut_hz <= 0.0 { strings.off.to_owned() } else { format!("{:.0} {}", spec.low_cut_hz, strings.hz) };
+    param(ui, accent, strings.p_strip_low_cut, &mut spec.low_cut_hz, d.low_cut_hz, (0.0, MAX_LOW_CUT_HZ), Scale::Linear(1.0), &text);
+    let text = share(spec.sibilance);
+    param(ui, accent, strings.p_strip_sibilance, &mut spec.sibilance, d.sibilance, (0.0, 1.0), Scale::Percent(0.01), &text);
+    let text = share(spec.density);
+    param(ui, accent, strings.p_strip_density, &mut spec.density, d.density, (0.0, 1.0), Scale::Percent(0.01), &text);
+    let text = db(spec.gain_db);
+    param(ui, accent, strings.volume, &mut spec.gain_db, d.gain_db, (-MAX_STRIP_GAIN_DB, MAX_STRIP_GAIN_DB), Scale::Linear(0.1), &text);
+
+    // The rest, folded away until asked for.
+    if fold(ui, strings.strip_fine, &mut app.strip_fine) {
+        if spec.fit > 0.0 {
+            let text = format!("{:.0}%", spec.fit * 100.0);
+            param(ui, accent, strings.p_strip_fit, &mut spec.fit, d.fit, (0.0, 1.0), Scale::Percent(0.01), &text);
+        }
+        let text = db(spec.body_db);
+        param(ui, accent, strings.p_strip_body, &mut spec.body_db, d.body_db, (-MAX_BODY_DB, MAX_BODY_DB), Scale::Linear(0.1), &text);
+        let text = if spec.clean_db <= 0.0 { strings.off.to_owned() } else { format!("\u{2212}{:.1} {}", spec.clean_db, strings.db) };
+        param(ui, accent, strings.p_strip_clean, &mut spec.clean_db, d.clean_db, (0.0, MAX_TONE_DB), Scale::Linear(0.1), &text);
+        let text = db(spec.presence_db);
+        param(ui, accent, strings.p_strip_presence, &mut spec.presence_db, d.presence_db, (-MAX_TONE_DB, MAX_TONE_DB), Scale::Linear(0.1), &text);
+        let text = db(spec.air_db);
+        param(ui, accent, strings.p_strip_air, &mut spec.air_db, d.air_db, (-MAX_TONE_DB, MAX_AIR_DB), Scale::Linear(0.1), &text);
+        let text = share(spec.tube);
+        param(ui, accent, strings.p_strip_tube, &mut spec.tube, d.tube, (0.0, 1.0), Scale::Percent(0.01), &text);
+    }
+}
+
+fn modulation_panel(ui: &mut Ui, accent: Color32, strings: &Strings, spec: &mut ModulationSpec) {
+    *spec = spec.sanitised();
+    // The five modes across the whole width: their names need the room.
+    let mode = ModulationMode::ALL.iter().position(|mode| *mode == spec.mode).unwrap_or(0);
+    if let Some(chosen) = widgets::segmented(ui, &strings.modulation_modes, mode) {
+        spec.mode = ModulationMode::ALL[chosen];
+    }
+    widgets::section(ui, strings.fx_presets);
+    let (active, mode) = (spec.preset(), spec.mode);
+    ui.horizontal_wrapped(|ui| {
+        for (preset, name) in ModulationPreset::ALL.into_iter().zip(strings.modulation_presets).filter(|(preset, _)| preset.mode() == mode) {
+            if widgets::choice_chip(ui, name, active == Some(preset)).clicked() { preset.apply_to(spec); }
+        }
+    });
+    ui.add_space(4.0);
+    let default = ModulationSpec::default();
+    let mut slider = |label, value: &mut f32, reset, range, scale, unit: &str| {
+        let text = match scale {
+            Scale::Percent(_) => format!("{:.0}%", *value * 100.0),
+            _ if unit.is_empty() => format!("{value:.0}"),
+            _ if unit == strings.ms => milliseconds(*value, strings),
+            _ if *value < 10.0 => format!("{value:.2} {unit}"),
+            _ => format!("{value:.1} {unit}"),
+        };
+        param(ui, accent, label, value, reset, range, scale, &text);
+    };
+    let percent = Scale::Percent(0.01);
+    match spec.mode {
+        ModulationMode::Chorus => {
+            let (k, d) = (&mut spec.chorus, default.chorus);
+            slider(strings.modulation_rate, &mut k.rate_hz, d.rate_hz, ModulationSpec::RATE, Scale::Log, strings.hz);
+            slider(strings.modulation_depth, &mut k.depth_ms, d.depth_ms, ModulationSpec::DEPTH_MS, Scale::Linear(0.05), strings.ms);
+            slider(strings.fx_delay, &mut k.delay_ms, d.delay_ms, ModulationSpec::CHORUS_DELAY, Scale::Linear(0.05), strings.ms);
+            slider(strings.p_feedback, &mut k.feedback, d.feedback, ModulationSpec::CHORUS_FEEDBACK, percent, "");
+            slider(strings.modulation_voices, &mut k.voices, d.voices, ModulationSpec::VOICES, Scale::Linear(1.0), "");
+            slider(strings.modulation_spread, &mut k.spread, d.spread, ModulationSpec::UNIT, percent, "");
+            slider(strings.modulation_mix, &mut k.mix, d.mix, ModulationSpec::UNIT, percent, "");
+        }
+        ModulationMode::Flanger => {
+            let (k, d) = (&mut spec.flanger, default.flanger);
+            slider(strings.modulation_rate, &mut k.rate_hz, d.rate_hz, ModulationSpec::RATE, Scale::Log, strings.hz);
+            slider(strings.modulation_depth, &mut k.depth_ms, d.depth_ms, ModulationSpec::DEPTH_MS, Scale::Linear(0.05), strings.ms);
+            slider(strings.fx_delay, &mut k.delay_ms, d.delay_ms, ModulationSpec::FLANGER_DELAY, Scale::Linear(0.05), strings.ms);
+            slider(strings.p_feedback, &mut k.feedback, d.feedback, ModulationSpec::FEEDBACK, percent, "");
+            slider(strings.modulation_spread, &mut k.spread, d.spread, ModulationSpec::UNIT, percent, "");
+            slider(strings.modulation_mix, &mut k.mix, d.mix, ModulationSpec::UNIT, percent, "");
+        }
+        ModulationMode::Phaser => {
+            let (k, d) = (&mut spec.phaser, default.phaser);
+            slider(strings.modulation_rate, &mut k.rate_hz, d.rate_hz, ModulationSpec::RATE, Scale::Log, strings.hz);
+            slider(strings.modulation_depth, &mut k.depth, d.depth, ModulationSpec::UNIT, percent, "");
+            slider(strings.modulation_center, &mut k.center_hz, d.center_hz, ModulationSpec::CENTER_HZ, Scale::Log, strings.hz);
+            slider(strings.p_feedback, &mut k.feedback, d.feedback, ModulationSpec::FEEDBACK, percent, "");
+            slider(strings.modulation_stages, &mut k.stages, d.stages, ModulationSpec::STAGES, Scale::Linear(1.0), "");
+            slider(strings.modulation_spread, &mut k.spread, d.spread, ModulationSpec::UNIT, percent, "");
+            slider(strings.modulation_mix, &mut k.mix, d.mix, ModulationSpec::UNIT, percent, "");
+        }
+        ModulationMode::Ensemble => {
+            let (k, d) = (&mut spec.ensemble, default.ensemble);
+            slider(strings.modulation_rate, &mut k.rate_hz, d.rate_hz, ModulationSpec::RATE, Scale::Log, strings.hz);
+            slider(strings.modulation_depth, &mut k.depth, d.depth, ModulationSpec::UNIT, percent, "");
+            slider(strings.p_width, &mut k.width, d.width, ModulationSpec::WIDTH, percent, "");
+            slider(strings.modulation_mix, &mut k.mix, d.mix, ModulationSpec::UNIT, percent, "");
+        }
+        ModulationMode::Tremolo => {
+            let (k, d) = (&mut spec.tremolo, default.tremolo);
+            slider(strings.modulation_rate, &mut k.rate_hz, d.rate_hz, ModulationSpec::RATE, Scale::Log, strings.hz);
+            slider(strings.modulation_depth, &mut k.depth, d.depth, ModulationSpec::UNIT, percent, "");
+            slider(strings.modulation_spread, &mut k.spread, d.spread, ModulationSpec::UNIT, percent, "");
+            slider(strings.modulation_mix, &mut k.mix, d.mix, ModulationSpec::UNIT, percent, "");
+        }
+    }
+}
+
+/// An effect's curve: its gain, dB, at each frequency asked.
+type CurveAt<'a> = &'a dyn Fn(&[f32]) -> Vec<f32>;
+
+/// The picture at the top of an effect's window: what comes out, as a
+/// live spectrum, and, if given, the effect's own curve over it (dB at the
+/// frequencies asked, against its 0 dB line), as the equaliser draws.
+fn live_plot(ui: &mut Ui, accent: Color32, curve: Option<CurveAt<'_>>, spectrum: Option<&Spectrum>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), if curve.is_some() { 150.0 } else { 110.0 }), Sense::hover());
+    let plot = rect.shrink2(vec2(8.0, 8.0));
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), theme::col().background);
+    let span = (CURVE_TO_HZ / CURVE_FROM_HZ).ln();
+    let x = |hz: f32| plot.left() + (hz / CURVE_FROM_HZ).ln() / span * plot.width();
+    let faint = egui::Stroke::new(1.0, theme::col().border.gamma_multiply(0.55));
+    for (hz, label) in [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1000.0, "1k"), (2000.0, "2k"), (5000.0, "5k"), (10_000.0, "10k"), (20_000.0, "20k")] {
+        painter.vline(x(hz), rect.y_range(), faint);
+        painter.text(pos2(x(hz) + 3.0, rect.bottom() - 3.0), Align2::LEFT_BOTTOM, label, theme::text(9.5), theme::col().text_faint);
+    }
+    if let Some(spectrum) = spectrum {
+        draw_spectrum(&painter, spectrum, plot.bottom(), x, |db| plot.bottom() - (db + 100.0) / 100.0 * plot.height());
+    }
+    if let Some(curve) = curve {
+        let range = 12.0;
+        let y = |db: f32| plot.center().y - db.clamp(-range, range) / range * plot.height() / 2.0;
+        painter.hline(rect.x_range(), y(0.0), egui::Stroke::new(1.0, theme::col().border));
+        for db in [-6.0f32, 6.0] {
+            painter.hline(rect.x_range(), y(db), faint);
+            painter.text(pos2(rect.left() + 4.0, y(db) - 1.0), Align2::LEFT_BOTTOM, format!("{db:+.0}"), theme::text(9.5), theme::col().text_faint);
+        }
+        let steps = 160;
+        let freqs: Vec<f32> = (0..=steps).map(|step| CURVE_FROM_HZ * (span * step as f32 / steps as f32).exp()).collect();
+        let points: Vec<egui::Pos2> = freqs.iter().zip(curve(&freqs)).map(|(hz, db)| pos2(x(*hz), y(db))).collect();
+        fill_under(&painter, &points, y(0.0), accent.gamma_multiply(0.12));
+        painter.add(egui::Shape::line(points, egui::Stroke::new(2.0, accent)));
+    }
+    ui.add_space(4.0);
+}
+
+/// The note a synth hears and the one it plays, on a keyboard that stands
+/// still (five octaves, C1 to B5: a low voice an octave down to a whistle):
+/// the key played is lit, the note heard is a mark over its key. (Moved to
+/// keep the note in view, the keyboard put every note in the same place.)
+fn note_strip(ui: &mut Ui, accent: Color32, strings: &Strings, levels: &Readings, window: (Id, u64)) {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    const LOW: f32 = 24.0;
+    const KEYS: usize = 60;
+    // Each window's own: two synths open at once showed each other's notes.
+    let key = egui::Id::unique("linemix-synth-notes").with(window);
+    // Each note is held for a moment after its last reading, so a short
+    // gap between readings does not blink; each on its own clock, so one
+    // still coming does not keep the other lit for ever.
+    const HOLD_SECONDS: f64 = 0.3;
+    let mut held: [(f32, f64); 2] = ui.data(|data| data.get_temp(key)).unwrap_or_default();
+    let now = ui.input(|i| i.time);
+    for ((hz, seen), reading) in held.iter_mut().zip([levels.heard_hz, levels.played_hz]) {
+        if reading > 0.0 {
+            (*hz, *seen) = (reading, now);
+        } else if now - *seen >= HOLD_SECONDS {
+            *hz = 0.0;
+        }
+    }
+    ui.data_mut(|data| data.insert_temp(key, held));
+    let (heard, played) = (held[0].0, held[1].0);
+    let note = |hz: f32| if hz > 0.0 { Some(69.0 + 12.0 * (hz / 440.0).log2()) } else { None };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 74.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), theme::col().background);
+    let name = |n: f32| {
+        let nearest = n.round();
+        format!("{}{}", NAMES[nearest.rem_euclid(12.0) as usize], (nearest / 12.0).floor() as i32 - 1)
+    };
+    let text = match (note(heard), note(played)) {
+        (Some(h), Some(p)) => format!("{} {}   \u{2192}   {} {}", strings.synth_heard, name(h), strings.synth_played, name(p)),
+        (Some(h), None) => format!("{} {}", strings.synth_heard, name(h)),
+        (None, Some(p)) => format!("{} {}", strings.synth_played, name(p)),
+        (None, None) => strings.synth_silent.to_owned(),
+    };
+    painter.text(pos2(rect.left() + 12.0, rect.top() + 14.0), Align2::LEFT_CENTER, text, theme::text(12.5), theme::col().text);
+    let keys = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top() + 28.0), pos2(rect.right() - 10.0, rect.bottom() - 8.0));
+    let is_black = |n: f32| [1, 3, 6, 8, 10].contains(&(n.rem_euclid(12.0) as i32));
+    let whites: Vec<f32> = (0..KEYS).map(|k| LOW + k as f32).filter(|n| !is_black(*n)).collect();
+    let width = keys.width() / whites.len() as f32;
+    // A note off the keyboard is shown on its nearest end.
+    let at_key = |n: f32| n.round().clamp(LOW, LOW + KEYS as f32 - 1.0);
+    let (heard_key, played_key) = (note(heard).map(at_key), note(played).map(at_key));
+    let mut centre_of = [0.0f32; KEYS];
+    for (index, n) in whites.iter().enumerate() {
+        let key_rect = Rect::from_min_size(pos2(keys.left() + index as f32 * width, keys.top() + 6.0), vec2(width - 1.0, keys.height() - 6.0));
+        centre_of[(*n - LOW) as usize] = key_rect.center().x;
+        let fill = if played_key == Some(*n) { accent } else { theme::col().raised };
+        painter.rect_filled(key_rect, CornerRadius::same(2), fill);
+        // The Cs are named, to tell the octaves apart.
+        if n.rem_euclid(12.0) == 0.0 {
+            let ink = if played_key == Some(*n) { theme::on_control() } else { theme::col().text_faint };
+            painter.text(pos2(key_rect.center().x, key_rect.bottom() - 2.0), Align2::CENTER_BOTTOM, format!("{}", (*n / 12.0) as i32 - 1), theme::text(8.5), ink);
+        }
+    }
+    for (index, n) in whites.iter().enumerate() {
+        let black = n + 1.0;
+        if is_black(black) && black < LOW + KEYS as f32 {
+            let key_rect = Rect::from_min_size(pos2(keys.left() + (index as f32 + 0.68) * width, keys.top() + 6.0), vec2(width * 0.62, (keys.height() - 6.0) * 0.58));
+            centre_of[(black - LOW) as usize] = key_rect.center().x;
+            let fill = if played_key == Some(black) { accent } else { theme::col().background };
+            painter.rect_filled(key_rect, CornerRadius::same(2), fill);
+        }
+    }
+    // The note heard: a mark over its key.
+    if let Some(n) = heard_key {
+        let x = centre_of[(n - LOW) as usize];
+        painter.rect_filled(Rect::from_center_size(pos2(x, keys.top() + 2.0), vec2(width.max(4.0) - 1.0, 3.0)), CornerRadius::same(1), theme::col().text);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    ui.add_space(4.0);
+}
+
+/// A row with a name at the left, like a slider's, and a drop-down list in
+/// the rest of it. Returns the newly chosen one.
+fn select_param(ui: &mut Ui, label: &str, options: &[&str], selected: usize) -> Option<usize> {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let (label_width, _, _) = row_columns(row);
+    let galley = widgets::elided(ui, label, theme::text(13.0), theme::col().text, label_width - 10.0);
+    ui.painter().galley(pos2(row.left(), row.center().y - galley.size().y / 2.0), galley, theme::col().text);
+    let field = Rect::from_min_max(pos2(row.left() + label_width, row.top() + 2.0), pos2(row.right(), row.bottom() - 2.0));
+    let shown = options.get(selected).copied().unwrap_or_default();
+    let id = ui.scope_id().with(("select-param", label));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(field), |ui| widgets::select(ui, id, field.width(), shown, options, &[], Some(selected))).inner
+}
+
+/// The guitar amp, laid out like the amp itself and the same whatever is
+/// chosen (nothing moves when a channel or a sound is switched): the sound,
+/// the channel and its preamp, its tone knobs, the cabinet, the pedal in
+/// front, the gate; the input level and the amp's finer knobs folded away.
+fn amp_panel(ui: &mut Ui, app: &mut App, accent: Color32, strings: &Strings, spec: &mut AmpSpec) {
+    *spec = spec.sanitised();
+    let default = AmpSpec::default();
+    let signed_db = |value: f32| format!("{value:+.1} {}", strings.db);
+    let percent = |ui: &mut Ui, label, v: &mut f32, reset| {
+        let text = format!("{:.0}%", *v * 100.0);
+        param(ui, accent, label, v, reset, (0.0, 1.0), Scale::Percent(0.01), &text);
+    };
+
+    let sound = spec.preset().map_or(usize::MAX, |preset| preset as usize);
+    if let Some(chosen) = choice_param(ui, strings.fx_presets, "", &strings.amp_presets, sound) {
+        AmpPreset::ALL[chosen].apply_to(spec);
+    }
+    let channels = [AmpChannel::Clean, AmpChannel::Lead];
+    let channel = channels.iter().position(|c| *c == spec.channel).unwrap_or(0);
+    if let Some(chosen) = choice_param(ui, strings.amp_channel, "", &[strings.amp_presets[0], strings.amp_presets[2]], channel) {
+        spec.channel = channels[chosen];
+    }
+    let (knobs, reset) = match spec.channel {
+        AmpChannel::Clean => (&mut spec.clean, default.clean),
+        AmpChannel::Lead => (&mut spec.lead, default.lead),
+    };
+    let circuit = AmpCircuit::ALL.iter().position(|c| *c == knobs.circuit).unwrap_or(0);
+    if let Some(chosen) = select_param(ui, strings.amp_circuit, &strings.amp_circuits, circuit) {
+        knobs.circuit = AmpCircuit::ALL[chosen];
+    }
+    let text = format!("{:.1}", knobs.gain);
+    param(ui, accent, strings.amp_gain, &mut knobs.gain, reset.gain, (0.0, 10.0), Scale::Linear(0.1), &text);
+    percent(ui, strings.amp_bass, &mut knobs.bass, reset.bass);
+    percent(ui, strings.amp_middle, &mut knobs.middle, reset.middle);
+    percent(ui, strings.amp_treble, &mut knobs.treble, reset.treble);
+    percent(ui, strings.amp_master, &mut knobs.master, reset.master);
+
+    let cabinet = AmpCabinet::ALL.iter().position(|c| *c == spec.cabinet).unwrap_or(0);
+    if let Some(chosen) = select_param(ui, strings.amp_cabinet, &strings.amp_cabinets, cabinet) {
+        spec.cabinet = AmpCabinet::ALL[chosen];
+    }
+
+    let pedal = usize::from(spec.pedal);
+    if let Some(chosen) = choice_param(ui, strings.amp_pedal, "", &[strings.fit_off, strings.amp_pedal_on], pedal) {
+        spec.pedal = chosen == 1;
+    }
+    percent(ui, strings.amp_drive, &mut spec.drive, default.drive);
+    percent(ui, strings.amp_tone, &mut spec.pedal_tone, default.pedal_tone);
+    let text = signed_db(spec.pedal_level_db);
+    param(ui, accent, strings.amp_level, &mut spec.pedal_level_db, default.pedal_level_db, AmpSpec::PEDAL_DB, Scale::Linear(0.5), &text);
+
+    let text = if spec.gate_db == AmpSpec::GATE_DB.0 { strings.off.to_owned() } else { signed_db(spec.gate_db) };
+    param(ui, accent, strings.amp_gate, &mut spec.gate_db, default.gate_db, AmpSpec::GATE_DB, Scale::Linear(0.5), &text);
+
+    if fold(ui, strings.strip_fine, &mut app.amp_fine) {
+        let text = format!("{:.2} V", spec.input_volts);
+        param(ui, accent, strings.amp_input, &mut spec.input_volts, default.input_volts, AmpSpec::VOLTS, Scale::Log, &text);
+        let (knobs, reset) = match spec.channel {
+            AmpChannel::Clean => (&mut spec.clean, default.clean),
+            AmpChannel::Lead => (&mut spec.lead, default.lead),
+        };
+        percent(ui, strings.amp_presence, &mut knobs.presence, reset.presence);
+        percent(ui, strings.amp_resonance, &mut knobs.resonance, reset.resonance);
+    }
+}
+
+/// An impulse response: its file (another can be chosen), its shape with
+/// what is trimmed off shaded, the levels, and the finer settings folded
+/// away. Returns whether another file was asked for.
+fn impulse_panel(ui: &mut Ui, app: &mut App, accent: Color32, strings: &Strings, spec: &mut ConvolveSpec) -> bool {
+    let d = ConvolveSpec::default();
+    let signed_db = |value: f32| format!("{value:+.1} {}", strings.db);
+    let level = |value: f32| if value <= ConvolveSpec::OFF_DB { strings.off.to_owned() } else { signed_db(value) };
+
+    // The file, what is known of it, and a way to another.
+    let mut asked = false;
+    let file = std::path::Path::new(&spec.path).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(file).font(theme::strong(13.0)).color(theme::col().text));
+            let failed = matches!(impulse_status(&spec.path), Some(ImpulseStatus::Failed(_)));
+            let color = if failed { theme::col().warning } else { theme::col().text_dim };
+            ui.add(egui::Label::new(egui::RichText::new(impulse_text(&spec.path, strings)).font(theme::text(11.5)).color(color)).wrap());
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            asked = widgets::button(ui, strings.impulse_choose, ButtonKind::Normal).clicked();
+        });
+    });
+    ui.add_space(4.0);
+
+    // Its shape over time, what is trimmed off shaded.
+    let key = egui::Id::unique("linemix-impulse-outline").with(&spec.path);
+    // Read once for a file (kept under the same type it is asked for by:
+    // kept as another, it was never found and the file was read again
+    // every frame).
+    type Outline = Option<(Vec<f32>, f32)>;
+    let outline: Outline = ui.data(|data| data.get_temp::<Outline>(key)).unwrap_or_else(|| {
+        let found: Outline = impulse_outline(&spec.path, 240).ok();
+        ui.data_mut(|data| data.insert_temp::<Outline>(key, found.clone()));
+        found
+    });
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, CornerRadius::same(10), theme::col().background);
+    let plot = rect.shrink2(vec2(8.0, 8.0));
+    if let Some((outline, seconds)) = &outline {
+        let x = |at: f32| plot.left() + at * plot.width();
+        let y = |db: f32| plot.bottom() - (db + 60.0).max(0.0) / 60.0 * plot.height();
+        let points: Vec<egui::Pos2> = outline.iter().enumerate().map(|(n, db)| pos2(x(n as f32 / (outline.len() - 1).max(1) as f32), y(*db))).collect();
+        fill_under(&painter, &points, plot.bottom(), accent.gamma_multiply(0.18));
+        painter.add(egui::Shape::line(points, egui::Stroke::new(1.5, accent)));
+        let shade = theme::col().background.gamma_multiply(0.75);
+        let start = (spec.trim_start_ms / 1000.0 / seconds).clamp(0.0, 1.0);
+        let end = (spec.trim_end_ms / 1000.0 / seconds).clamp(0.0, 1.0);
+        if start > 0.0 {
+            painter.rect_filled(Rect::from_min_max(plot.left_top(), pos2(x(start), plot.bottom())), CornerRadius::ZERO, shade);
+        }
+        if end > 0.0 {
+            painter.rect_filled(Rect::from_min_max(pos2(x(1.0 - end), plot.top()), plot.right_bottom()), CornerRadius::ZERO, shade);
+        }
+        painter.text(pos2(rect.right() - 6.0, rect.bottom() - 3.0), Align2::RIGHT_BOTTOM, format!("{seconds:.2} {}", strings.impulse_seconds), theme::text(9.5), theme::col().text_faint);
+    } else {
+        painter.text(rect.center(), Align2::CENTER_CENTER, strings.impulse_no_picture, theme::text(11.5), theme::col().text_faint);
+    }
+    ui.add_space(4.0);
+
+    let text = level(spec.wet_db);
+    param(ui, accent, strings.p_convolved, &mut spec.wet_db, d.wet_db, (ConvolveSpec::OFF_DB, 24.0), Scale::Linear(0.5), &text);
+    let text = level(spec.dry_db);
+    param(ui, accent, strings.p_dry, &mut spec.dry_db, d.dry_db, (ConvolveSpec::OFF_DB, 24.0), Scale::Linear(0.5), &text);
+    if fold(ui, strings.strip_fine, &mut app.impulse_fine) {
+        let ms = |value: f32| milliseconds(value, strings);
+        let or_off = |value: f32, text: String| if value <= 0.0 { strings.off.to_owned() } else { text };
+        let text = signed_db(spec.gain_db);
+        param(ui, accent, strings.p_ir_gain, &mut spec.gain_db, d.gain_db, (-ConvolveSpec::MAX_GAIN_DB, ConvolveSpec::MAX_GAIN_DB), Scale::Linear(0.5), &text);
+        let text = or_off(spec.trim_start_ms, ms(spec.trim_start_ms));
+        param(ui, accent, strings.p_trim_start, &mut spec.trim_start_ms, d.trim_start_ms, (0.5, ConvolveSpec::MAX_TRIM_MS), Scale::LogOrOff, &text);
+        let text = or_off(spec.trim_end_ms, ms(spec.trim_end_ms));
+        param(ui, accent, strings.p_trim_end, &mut spec.trim_end_ms, d.trim_end_ms, (0.5, ConvolveSpec::MAX_TRIM_MS), Scale::LogOrOff, &text);
+        let auto = usize::from(spec.auto_level);
+        if let Some(chosen) = choice_param(ui, strings.p_auto_level, strings.p_auto_level_hint, &[strings.fit_off, strings.amp_pedal_on], auto) {
+            spec.auto_level = chosen == 1;
+        }
+        let normalise = usize::from(spec.normalise);
+        if let Some(chosen) = choice_param(ui, strings.p_normalise, strings.p_normalise_hint, &[strings.fit_off, strings.amp_pedal_on], normalise) {
+            spec.normalise = chosen == 1;
+        }
+    }
+    asked
+}
+
+/// A folding heading: clicked, it opens or closes what is under it.
+/// Returns whether it is open.
+fn fold(ui: &mut Ui, title: &str, open: &mut bool) -> bool {
+    ui.add_space(2.0);
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        *open = !*open;
+    }
+    let ink = if response.hovered() { theme::col().text } else { theme::col().text_dim };
+    let arrow = if *open { icon::UP } else { icon::DOWN };
+    ui.painter().text(pos2(row.left() + 10.0, row.center().y), Align2::LEFT_CENTER, arrow, theme::icons(10.0), ink);
+    ui.painter().text(pos2(row.left() + 28.0, row.center().y), Align2::LEFT_CENTER, title, theme::text(12.5), ink);
+    *open
+}
+
+fn reverb_preset_name(preset: ReverbPreset, strings: &Strings) -> &'static str {
+    match preset {
+        ReverbPreset::SmallRoom => strings.reverb_small_room,
+        ReverbPreset::Room => strings.reverb_room,
+        ReverbPreset::Hall => strings.reverb_hall,
+        ReverbPreset::BrightPlate => strings.reverb_plate,
+        ReverbPreset::Cathedral => strings.reverb_cathedral,
+    }
+}
+
+fn strip_preset_name(preset: StripPreset, strings: &Strings) -> &'static str {
+    match preset {
+        StripPreset::Plain => strings.strip_plain,
+        StripPreset::Bright => strings.strip_bright,
+        StripPreset::Warm => strings.strip_warm,
     }
 }
 

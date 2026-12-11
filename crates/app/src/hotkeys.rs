@@ -106,7 +106,7 @@ impl Hotkeys {
         let hits: Vec<(Id, HotkeyMode)> = config
             .bindings()
             // Sounds are played by `Core`, profiles switched there too.
-            .filter(|(id, h)| h.combo == combo && !config.is_profile(*id) && !config.is_pad(*id))
+            .filter(|(id, h)| h.combo == combo && !config.is_profile(*id) && !config.is_pad(*id) && *id != crate::config::REWIND_KEY)
             .map(|(id, h)| (id, h.mode))
             .collect();
         if hits.is_empty() {
@@ -274,9 +274,15 @@ pub fn refusal(combo: &Combo) -> Option<Refusal> {
 }
 
 /// The combinations to swallow: those with "intercept" set that may be.
+/// Not the key that saves the last minutes while none are kept: it does
+/// nothing then, and was held back from every other program all the same.
 pub fn intercepted(config: &Config) -> Vec<Combo> {
-    let mut combos: Vec<Combo> =
-        config.bindings().filter(|(_, h)| h.block && refusal(&h.combo).is_none()).map(|(_, h)| h.combo).collect();
+    let mut combos: Vec<Combo> = config
+        .bindings()
+        .filter(|(_, h)| h.block && refusal(&h.combo).is_none())
+        .filter(|(id, h)| *id != crate::config::REWIND_KEY || config.saves_last_minutes(h.combo))
+        .map(|(_, h)| h.combo)
+        .collect();
     combos.sort_by_key(|c| c.pack());
     combos.dedup();
     combos
@@ -883,6 +889,31 @@ mod tests {
         config.links[1].hotkey = block(F13);
         config.links[2].hotkey = bind(F14, HotkeyMode::Toggle);
         config.links[3].hotkey = block(0x14);
+        assert_eq!(intercepted(&config), [key(F13)]);
+    }
+
+    #[test]
+    fn the_key_that_saves_the_last_minutes_is_nobodys_while_none_are_kept() {
+        // F13 saves the last minutes, kept to LineMix, and mutes a cable.
+        let (mut config, _) = switch();
+        config.settings.rewind_key = Some(Hotkey { combo: key(F13), mode: HotkeyMode::Toggle, block: true, cue: false });
+        config.links[4].hotkey = bind(F13, HotkeyMode::Toggle);
+        let muted = |config: &Config| config.links[4].muted;
+        // No output's minutes are kept: the key is not the saving's, other
+        // programs get it, and the cable answers it.
+        assert!(!config.saves_last_minutes(key(F13)));
+        assert!(intercepted(&config).is_empty());
+        let mut keys = Hotkeys::default();
+        assert_eq!(keys.press(&mut config, key(F13)), Some(true));
+        assert!(muted(&config));
+        // The same with an output named that is no longer there.
+        config.settings.rewind_sink = Some(99);
+        assert!(!config.saves_last_minutes(key(F13)));
+        assert!(intercepted(&config).is_empty());
+        // Kept: the key saves (and does nothing else, see `Core::key_down`),
+        // and is LineMix's alone as asked.
+        config.settings.rewind_sink = Some(2);
+        assert!(config.saves_last_minutes(key(F13)) && !config.saves_last_minutes(key(F14)));
         assert_eq!(intercepted(&config), [key(F13)]);
     }
 }

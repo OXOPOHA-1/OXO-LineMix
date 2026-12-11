@@ -38,6 +38,7 @@ const FOOTER: f32 = 72.0;
 const MARGIN: f32 = 32.0;
 
 fn main() {
+    load_libraries_from_windows_alone();
     let arguments: Vec<String> = std::env::args().collect();
     // LineMix goes into Program Files, so the installer works as
     // administrator: Windows asks once, here, before any window opens.
@@ -95,8 +96,8 @@ struct Setup {
     lang: Lang,
     removing: bool,
     page: Page,
-    exe: PathBuf,
-    carried: Option<(Vec<Carried>, u64)>,
+    /// What the installer carries, and the installer without it.
+    carried: Option<(Vec<Carried>, Vec<u8>)>,
     /// Where LineMix already is, if it is.
     existing: Option<PathBuf>,
     accepted: bool,
@@ -117,7 +118,7 @@ struct Setup {
 }
 
 impl Setup {
-    fn new(cc: &eframe::CreationContext<'_>, exe: PathBuf, carried: Option<(Vec<Carried>, u64)>, removing: bool) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, exe: PathBuf, carried: Option<(Vec<Carried>, Vec<u8>)>, removing: bool) -> Self {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, theme::Theme::Graphite, theme::DEFAULT_ACCENT);
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -150,7 +151,6 @@ impl Setup {
             } else {
                 Page::Welcome
             },
-            exe,
             carried,
             existing,
             accepted: false,
@@ -179,12 +179,12 @@ impl Setup {
         self.carried.as_ref()?.0.iter().find(|file| file.name == name).map(|file| file.bytes.as_slice())
     }
 
-    /// Start installing on a thread of its own.
+    /// Start installing on a thread of its own. A LineMix that runs is
+    /// asked to leave there too: that waits for it, seconds at the longest,
+    /// and asked from here the window stood still for as long.
     fn start_install(&mut self, ctx: &egui::Context) {
-        if install::linemix_running() {
-            self.page = Page::Failed(self.text().running.to_owned());
-            return;
-        }
+        let running = self.text().running.to_owned();
+        let broken = self.text().broken.to_owned();
         let plan = Plan {
             folder: PathBuf::from(self.folder.trim()),
             desktop: self.desktop,
@@ -200,13 +200,15 @@ impl Setup {
         let program = self.carried(install::PROGRAM).unwrap_or_default().to_vec();
         let driver = self.carried(install::DRIVER).map(<[u8]>::to_vec);
         let licence = self.carried(install::DRIVER_LICENCE).map(<[u8]>::to_vec).unwrap_or_default();
-        let uninstaller = payload::bare(&self.exe, self.carried.as_ref().map(|(_, start)| *start));
+        // The installer without what it carries, as it was read at the start.
+        let uninstaller = self.carried.as_ref().map(|(_, bare)| bare.clone());
         let (sender, receiver) = crossbeam::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let result = match uninstaller {
-                Err(error) => Err(error.to_string()),
-                Ok(uninstaller) => {
+                None => Err(broken),
+                Some(_) if install::linemix_running() && !install::ask_linemix_to_leave() => Err(running),
+                Some(uninstaller) => {
                     let progress = |step| {
                         let _ = sender.send(Report::Step(step));
                         ctx.request_repaint();
@@ -225,17 +227,19 @@ impl Setup {
     }
 
     fn start_remove(&mut self, ctx: &egui::Context) {
-        if install::linemix_running() {
-            self.page = Page::Failed(self.text().running.to_owned());
-            return;
-        }
+        let running = self.text().running.to_owned();
         let folder = PathBuf::from(&self.folder);
         let settings = self.remove_settings;
         let (sender, receiver) = crossbeam::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            install::uninstall(&folder, settings);
-            let _ = sender.send(Report::Removed);
+            let report = if install::linemix_running() && !install::ask_linemix_to_leave() {
+                Report::Finished(Err(running))
+            } else {
+                install::uninstall(&folder, settings);
+                Report::Removed
+            };
+            let _ = sender.send(report);
             ctx.request_repaint();
         });
         self.work = Some(receiver);
@@ -771,6 +775,22 @@ unsafe fn folder_dialog() -> Option<PathBuf> {
     }
 }
 
+/// The installer works as administrator, and lies where it was downloaded
+/// to (an update, in the folder for temporary files), which others may be
+/// able to write to: a library lying beside it must not be taken for one
+/// of Windows'. Libraries asked for by name from here on are looked for in
+/// System32 alone; those the installer is linked to are seen to when it is
+/// built (`build.rs`).
+fn load_libraries_from_windows_alone() {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        // The window's library lets this variable name another file to be
+        // loaded as OpenGL; nobody has a reason to tell the installer so.
+        std::env::remove_var("GLUTIN_WGL_OPENGL_DLL");
+    }
+}
+
 /// Whether this process has administrator rights.
 fn elevated() -> bool {
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
@@ -798,5 +818,37 @@ fn round_corners(hwnd: isize) {
     let preference = DWMWCP_ROUND;
     unsafe {
         let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, &preference as *const _ as *const _, size_of_val(&preference) as u32);
+    }
+}
+
+/// The test program is built as the installer is (`build.rs`), so what
+/// Windows mapped of it says how the installer was linked.
+#[cfg(all(test, target_env = "msvc"))]
+mod built {
+    use windows::Win32::System::LibraryLoader::{FindResourceW, GetModuleHandleW};
+    use windows::Win32::UI::WindowsAndMessaging::RT_MANIFEST;
+    use windows::core::PCWSTR;
+
+    #[test]
+    fn the_libraries_it_is_linked_to_are_looked_for_in_system32_alone() {
+        unsafe {
+            let image = GetModuleHandleW(None).unwrap().0 as *const u8;
+            let number = |at: *const u8| (at as *const u32).read_unaligned() as usize;
+            // The header of a 64-bit program: its optional part starts 24
+            // bytes in, the table of directories 112 further, and the
+            // tenth of them is the load configuration, where the flags
+            // for the libraries it depends on are a u16 at 78.
+            let header = image.add(number(image.add(0x3C)));
+            let load_configuration = number(header.add(24 + 112 + 10 * 8));
+            assert_ne!(load_configuration, 0, "no load configuration at all");
+            let flags = (image.add(load_configuration + 78) as *const u16).read_unaligned();
+            assert_eq!(flags, 0x800, "LOAD_LIBRARY_SEARCH_SYSTEM32");
+        }
+    }
+
+    #[test]
+    fn a_manifest_inside_it_keeps_windows_from_reading_one_beside_it() {
+        let manifest = unsafe { FindResourceW(None, PCWSTR(1 as _), RT_MANIFEST) };
+        assert!(!manifest.is_invalid());
     }
 }

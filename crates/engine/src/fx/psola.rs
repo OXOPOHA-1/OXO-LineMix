@@ -40,6 +40,13 @@ const BURST: f32 = 31.6;
 /// How far past halfway to another note, semitones, a voice goes before
 /// autotune lets go of the one it is singing.
 const TUNE_HOLD: f32 = 0.2;
+/// The note autotune pulls to is chosen by where the voice sits over about
+/// this long, s: a vibrato (some 40 cents either way, five or six times a
+/// second) swings past the hold and, chosen moment by moment, the note
+/// flipped to its neighbour and back with every swing, a warble that put the
+/// voice off the notes as often as on them. A step to another note is still
+/// followed within about 60 ms.
+const TUNE_CENTRE_SECONDS: f32 = 0.05;
 /// How long a stretch of voice the floor takes the register over, s.
 const REGISTER_SECONDS: f32 = 0.5;
 /// How far below the floor a single note may dip before it is raised on
@@ -127,6 +134,14 @@ pub(crate) struct Psola {
     tune_speed: f32,
     tune_target: f32,
     tune_offset: f32,
+    /// Where the voice sits, smoothed (a note, 0 for none yet).
+    tune_centre: f32,
+    /// How far past the middle between two notes the voice must go to be
+    /// pulled to the other, and over how long where it sits is smoothed, s:
+    /// [`TUNE_HOLD`] and [`TUNE_CENTRE_SECONDS`], less as autotune is made
+    /// harder.
+    tune_hold: f32,
+    tune_centre_seconds: f32,
     /// How loud the last look heard it (energy of the copy the period is
     /// looked for on), and whether this one heard a sound start.
     last_energy: f32,
@@ -185,6 +200,9 @@ impl Psola {
             tune_speed: 0.0,
             tune_target: 0.0,
             tune_offset: 0.0,
+            tune_centre: 0.0,
+            tune_hold: TUNE_HOLD,
+            tune_centre_seconds: TUNE_CENTRE_SECONDS,
             last_energy: 0.0,
             burst: false,
         }
@@ -233,6 +251,17 @@ impl Psola {
         self.tune_speed = if speed.is_finite() { speed.clamp(0.0, 2.0) } else { 0.0 };
     }
 
+    /// Autotune made harder than landing on the notes, 0 to 1: the note is
+    /// chosen from the voice as it is rather than smoothed, and left as
+    /// soon as the voice is past halfway to another. At 1 a slide or the
+    /// tune of speech goes up and down in clean steps, and a vibrato near
+    /// the middle flips between two notes: the hard sound of rap.
+    pub(crate) fn tune_hardness(&mut self, hardness: f32) {
+        let hardness = if hardness.is_finite() { hardness.clamp(0.0, 1.0) } else { 0.0 };
+        self.tune_hold = TUNE_HOLD * (1.0 - hardness);
+        self.tune_centre_seconds = TUNE_CENTRE_SECONDS * (1.0 - hardness);
+    }
+
     /// Frames of delay.
     pub(crate) fn latency(&self) -> usize {
         self.latency
@@ -257,6 +286,7 @@ impl Psola {
         self.register = 0.0;
         self.tune_target = 0.0;
         self.tune_offset = 0.0;
+        self.tune_centre = 0.0;
         self.tracked_at = 0;
         self.track.fill(0.0);
         self.low = [0.0; 4];
@@ -412,29 +442,37 @@ impl Psola {
     /// frames apart, toward the note it is pulled to.
     fn tuned(&mut self, hz: f32, spacing: f32) -> f32 {
         let note = 69.0 + 12.0 * (hz.max(1.0) / 440.0).log2();
+        let seconds = spacing / self.rate as f32;
+        self.tune_centre = if self.tune_centre > 0.0 && self.tune_centre_seconds > 0.0 {
+            self.tune_centre + (note - self.tune_centre) * (1.0 - (-seconds / self.tune_centre_seconds).exp())
+        } else {
+            note
+        };
+        let centre = self.tune_centre;
         let allowed = |n: f32| self.tune_notes & (1 << ((n as i32).rem_euclid(12))) != 0;
         // The note being sung is kept until the voice is well past halfway to
         // another: near the middle it would flip from one to the other, a
         // warble.
-        if self.tune_target <= 0.0 || (note - self.tune_target).abs() > 0.5 + TUNE_HOLD || !allowed(self.tune_target) {
-            let round = note.round();
+        if self.tune_target <= 0.0 || (centre - self.tune_target).abs() > 0.5 + self.tune_hold || !allowed(self.tune_target) {
+            let round = centre.round();
             let mut best = round;
             let mut distance = f32::MAX;
             for step in 0..=6 {
                 for candidate in [round - step as f32, round + step as f32] {
-                    if allowed(candidate) && (candidate - note).abs() < distance {
-                        distance = (candidate - note).abs();
+                    if allowed(candidate) && (candidate - centre).abs() < distance {
+                        distance = (candidate - centre).abs();
                         best = candidate;
                     }
                 }
             }
             self.tune_target = best;
         }
+        // The voice itself, moment by moment, is pulled to the note: its
+        // vibrato goes too, as far as the strength and speed say.
         let wanted = (self.tune_target - note) * self.tune;
         self.tune_offset = if self.tune_speed <= 0.0 {
             wanted
         } else {
-            let seconds = spacing / self.rate as f32;
             self.tune_offset + (wanted - self.tune_offset) * (1.0 - (-seconds / self.tune_speed).exp())
         };
         2f32.powf(self.tune_offset / 12.0)
@@ -551,6 +589,7 @@ impl Psola {
             // A new phrase finds its own note.
             self.tune_target = 0.0;
             self.tune_offset = 0.0;
+            self.tune_centre = 0.0;
         }
         // Between this pulse and the one before it, when the voice went on
         // through both: the places up to this pulse are laid now, each from
@@ -644,8 +683,14 @@ fn is_peak(scores: &[f32], lag: usize) -> bool {
 /// The period to use from the last three found: the middle of those that
 /// heard one, when at least two did; else none.
 fn steady(found: [f32; 3]) -> f32 {
-    let mut voiced: Vec<f32> = found.iter().copied().filter(|period| *period > 0.0).collect();
-    match voiced.len() {
+    // In place, in order (it runs on the sound's thread: no list made).
+    let mut voiced = [0.0f32; 3];
+    let mut count = 0;
+    for period in found.into_iter().filter(|period| *period > 0.0) {
+        voiced[count] = period;
+        count += 1;
+    }
+    match count {
         3 => {
             voiced.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             voiced[1]
@@ -659,7 +704,7 @@ fn steady(found: [f32; 3]) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A voice: pulses at `hz` through one clear resonance (a formant) at
@@ -768,6 +813,135 @@ mod tests {
             psola.run(block);
         }
         audio.chunks_exact(CHANNELS).map(|frame| frame[0]).collect()
+    }
+
+    /// A sung line: pulses whose pitch follows `hz(t)`, through a formant.
+    pub(crate) fn sung(rate: u32, seconds: f32, hz: impl Fn(f32) -> f32) -> Vec<f32> {
+        let frames = (rate as f32 * seconds) as usize;
+        let mut out = vec![0.0f32; frames];
+        let mut phase = 0.0f32;
+        let width = rate as f32 * 0.0015;
+        let mut since = f32::MAX;
+        for (n, value) in out.iter_mut().enumerate() {
+            phase += hz(n as f32 / rate as f32) / rate as f32;
+            if phase >= 1.0 {
+                phase -= 1.0;
+                since = 0.0;
+            }
+            if since < width {
+                *value = (PI * since / width).sin().powi(2);
+            }
+            since += 1.0;
+        }
+        let band = super::super::eq::Band::new(super::super::eq::BandKind::BandPass, 1000.0, 0.0, 6.0);
+        let c = super::super::eq::coefficients(&band, f64::from(rate));
+        let (mut s1, mut s2) = (0.0f64, 0.0f64);
+        for value in out.iter_mut() {
+            let x = f64::from(*value);
+            let y = c[0] * x + s1;
+            s1 = c[1] * x - c[3] * y + s2;
+            s2 = c[2] * x - c[4] * y;
+            *value += y as f32 * 4.0;
+        }
+        let peak = out.iter().fold(0.0f32, |most, v| most.max(v.abs()));
+        out.iter().flat_map(|v| [v / peak * 0.5, v / peak * 0.5]).collect()
+    }
+
+    /// The pitch, Hz, of 40 ms windows every 10 ms.
+    pub(crate) fn contour(mono: &[f32], rate: u32) -> Vec<f32> {
+        let size = rate as usize / 25;
+        let hop = rate as usize / 100;
+        (0..(mono.len() - size - rate as usize / 60) / hop)
+            .map(|i| {
+                let part = &mono[i * hop..i * hop + size + rate as usize / 60];
+                let score = |lag: usize| -> f32 {
+                    let (mut c, mut a, mut b) = (0.0f32, 0.0f32, 0.0f32);
+                    for j in 0..size {
+                        c += part[j + lag] * part[j];
+                        a += part[j + lag] * part[j + lag];
+                        b += part[j] * part[j];
+                    }
+                    c / (a * b).sqrt().max(1e-12)
+                };
+                let lags = (rate as usize / 600)..(rate as usize / 60);
+                let scores: Vec<(usize, f32)> = lags.map(|lag| (lag, score(lag))).collect();
+                let best = scores.iter().map(|(_, s)| *s).fold(0.0f32, f32::max);
+                // The first lag nearly as good as the best (not a period
+                // twice over), then up to the top of its peak.
+                let mut i = scores.iter().position(|(_, s)| *s >= 0.95 * best).unwrap();
+                while i + 1 < scores.len() && scores[i + 1].1 > scores[i].1 {
+                    i += 1;
+                }
+                // Refined between neighbours.
+                let (a, b, c) = (scores[i.saturating_sub(1)].1, scores[i].1, scores[(i + 1).min(scores.len() - 1)].1);
+                let shift = if (a - 2.0 * b + c).abs() > 1e-9 { 0.5 * (a - c) / (a - 2.0 * b + c) } else { 0.0 };
+                rate as f32 / (scores[i].0 as f32 + shift.clamp(-0.5, 0.5))
+            })
+            .collect()
+    }
+
+    /// A sung line: a note 30 cents sharp of A3, then 30 cents flat of C#4
+    /// after a slide, both with a vibrato of 40 cents at 5.5 Hz.
+    pub(crate) fn sung_line(rate: u32) -> Vec<f32> {
+        sung(rate, 2.0, |t: f32| {
+            let note = if t < 0.8 { 57.3 } else if t < 1.0 { 57.3 + (t - 0.8) / 0.2 * 3.4 } else { 60.7 };
+            let vibrato = 0.4 * (std::f32::consts::TAU * 5.5 * t).sin();
+            440.0 * 2f32.powf((note + vibrato - 69.0) / 12.0)
+        })
+    }
+
+    /// How far a sung line (left channel of `stereo`, or mono) is from the
+    /// nearest notes over its held parts, cents, root mean square.
+    pub(crate) fn off_the_notes(mono: &[f32], rate: u32) -> f32 {
+        let cents = |hz: f32| {
+            let note = 69.0 + 12.0 * (hz / 440.0).log2();
+            (note - note.round()) * 100.0
+        };
+        // Past the first 150 ms of each held note.
+        let pitch = contour(mono, rate);
+        let held: Vec<f32> = pitch.iter().enumerate().filter(|(i, _)| (25..75).contains(i) || (120..190).contains(i)).map(|(_, hz)| cents(*hz)).collect();
+        (held.iter().map(|c| c * c).sum::<f32>() / held.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn harder_autotune_steps_to_the_next_note_sooner() {
+        // A voice steps up a whole tone, A3 to B3: pulled at once, autotune
+        // at 100% still smooths where the voice sits over 50 ms before it
+        // lets go of A; made hard, it is on B within a pulse or two.
+        let rate = 48_000;
+        let input = sung(rate, 1.6, |t: f32| if t < 1.0 { 220.0 } else { 246.94 });
+        let reached = |hardness: f32| {
+            let mut psola = Psola::new(rate);
+            psola.set(1.0, 1.0, 0.0);
+            psola.tune(1.0, 0x0fff, 0.0);
+            psola.tune_hardness(hardness);
+            let mut audio = input.clone();
+            for block in audio.chunks_mut(480 * CHANNELS) {
+                psola.run(block);
+            }
+            let mono: Vec<f32> = audio.chunks_exact(CHANNELS).map(|frame| frame[0]).collect();
+            // 10 ms a look; the step is at look 100 (plus the shifter's delay).
+            let pitch = contour(&mono, rate);
+            let first = pitch.iter().enumerate().skip(95).find(|(_, hz)| (12.0 * (**hz / 246.94).log2()).abs() < 0.3).map(|(at, _)| at).unwrap();
+            first as f32 * 10.0 - 1000.0
+        };
+        let (soft, hard) = (reached(0.0), reached(1.0));
+        assert!(hard + 15.0 < soft, "on the new note {hard} ms after the step made hard, {soft} ms at 100%");
+    }
+
+    #[test]
+    fn autotune_holds_its_note_through_a_vibrato() {
+        // Chosen moment by moment, the note flipped to its neighbour with
+        // every swing of the vibrato: at full strength the voice stayed 26
+        // cents off the notes, near the 29 it was sung.
+        let rate = 48_000;
+        let input = sung_line(rate);
+        let sung_off = off_the_notes(&input.iter().step_by(2).copied().collect::<Vec<_>>(), rate);
+        assert!(sung_off > 25.0, "the line is sung {sung_off:.1} cents off");
+        let hard = off_the_notes(&run_tuned(rate, 1.0, 0x0fff, 0.0, &input), rate);
+        assert!(hard < 2.0, "pulled at once: {hard:.1} cents off");
+        let soft = off_the_notes(&run_tuned(rate, 1.0, 0x0fff, 0.02, &input), rate);
+        assert!(soft < 0.6 * sung_off && soft > hard, "pulled in 20 ms: {soft:.1} cents off");
     }
 
     #[test]

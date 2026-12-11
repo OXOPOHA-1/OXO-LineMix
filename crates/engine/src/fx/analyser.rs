@@ -160,3 +160,32 @@ mod tests {
         }
     }
 }
+
+/// A live spectrum an effect keeps for its window: made the first time the
+/// window opens, fed only while it is open.
+#[derive(Default)]
+pub(crate) struct Watched {
+    on: bool,
+    analyser: Option<Box<Analyser>>,
+}
+
+impl Watched {
+    pub(crate) fn watch(&mut self, on: bool, sample_rate: u32) {
+        self.on = on;
+        if on && self.analyser.is_none() {
+            self.analyser = Some(Box::new(Analyser::new(sample_rate)));
+        }
+    }
+
+    pub(crate) fn push(&mut self, stereo: &[f32]) {
+        if self.on
+            && let Some(analyser) = &mut self.analyser
+        {
+            analyser.push(stereo);
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<&[f32; SPECTRUM_BANDS]> {
+        self.analyser.as_mut()?.take()
+    }
+}

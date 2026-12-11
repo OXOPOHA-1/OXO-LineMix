@@ -108,20 +108,44 @@ unsafe fn write_sample(kind: SampleKind, at: *mut u8, value: f32) {
         match kind {
             SampleKind::F32 => std::ptr::write_unaligned(at as *mut f32, value),
             SampleKind::I16 => {
-                std::ptr::write_unaligned(at as *mut i16, (value.clamp(-1.0, 1.0) * 32767.0) as i16);
+                // Rounded, with a triangular dither of a step either way: cut
+                // towards zero, a quiet tail turned into steps and went dead
+                // a step before silence.
+                let raw = (value.clamp(-1.0, 1.0) * 32767.0 + dither()).round().clamp(-32768.0, 32767.0);
+                std::ptr::write_unaligned(at as *mut i16, raw as i16);
             }
             SampleKind::I24 => {
-                let raw = (value.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
+                let raw = (value.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
                 *at = raw as u8;
                 *at.add(1) = (raw >> 8) as u8;
                 *at.add(2) = (raw >> 16) as u8;
             }
             SampleKind::I32 => {
-                let raw = (value.clamp(-1.0, 1.0) as f64 * 2_147_483_647.0) as i32;
+                let raw = (value.clamp(-1.0, 1.0) as f64 * 2_147_483_647.0).round() as i32;
                 std::ptr::write_unaligned(at as *mut i32, raw);
             }
         }
     }
+}
+
+/// Triangular noise of one step either way (the difference of two even
+/// ones), from a generator kept per thread: the cheapest dither that makes
+/// a 16-bit quantiser's error independent of the sound.
+fn dither() -> f32 {
+    thread_local! {
+        static SEED: std::cell::Cell<u32> = const { std::cell::Cell::new(0x9e37_79b9) };
+    }
+    SEED.with(|seed| {
+        let next = || {
+            let mut x = seed.get();
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            seed.set(x);
+            x as f32 / u32::MAX as f32
+        };
+        next() - next()
+    })
 }
 
 fn sample_bytes(format: &StreamFormat) -> usize {
@@ -208,6 +232,27 @@ pub(crate) unsafe fn encode_from_stereo(format: &StreamFormat, stereo: &[f32], o
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_sound_is_rounded_not_cut_towards_zero() {
+        // A third of a 16-bit step, written many times, comes out a third of
+        // a step on average (dither); 24 bits round to the nearest step.
+        let mut sum = 0i64;
+        let mut cell = [0u8; 2];
+        for _ in 0..20_000 {
+            unsafe { write_sample(SampleKind::I16, cell.as_mut_ptr(), 0.3 / 32767.0) };
+            sum += i64::from(i16::from_le_bytes(cell));
+        }
+        let mean = sum as f64 / 20_000.0;
+        assert!((mean - 0.3).abs() < 0.03, "{mean}");
+        let mut cell = [0u8; 3];
+        unsafe { write_sample(SampleKind::I24, cell.as_mut_ptr(), -0.6 / 8_388_607.0) };
+        let raw = i32::from_le_bytes([cell[0], cell[1], cell[2], if cell[2] & 0x80 != 0 { 0xff } else { 0 }]);
+        assert_eq!(raw, -1);
+        let mut cell = [0u8; 4];
+        unsafe { write_sample(SampleKind::I32, cell.as_mut_ptr(), 1.0) };
+        assert_eq!(i32::from_le_bytes(cell), 2_147_483_647);
+    }
 
     #[test]
     fn a_pair_of_an_interface_inputs_is_taken_as_it_is() {

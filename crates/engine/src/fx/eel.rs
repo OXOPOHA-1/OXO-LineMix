@@ -430,7 +430,7 @@ fn tokenise(code: &str) -> Result<Vec<Token>, String> {
                 let value = match word.as_str() {
                     "pi" => std::f64::consts::PI,
                     "e" => std::f64::consts::E,
-                    "phi" => 1.618_033_988_749_895,
+                    "phi" => std::f64::consts::GOLDEN_RATIO,
                     hex if hex.starts_with('x') => {
                         i64::from_str_radix(&hex[1..], 16).map_err(|_| format!("a bad number ${word}"))? as f64
                     }

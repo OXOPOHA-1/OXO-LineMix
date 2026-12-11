@@ -19,11 +19,19 @@ pub struct Carried {
     pub bytes: Vec<u8>,
 }
 
-/// The files carried by the executable at `exe`, and where they start (the
-/// length of the installer without them). `None` if it carries none.
-pub fn read(exe: &Path) -> Option<(Vec<Carried>, u64)> {
-    let mut file = std::fs::File::open(exe).ok()?;
-    let length = file.metadata().ok()?.len();
+/// The files carried by the executable at `exe`, and the installer without
+/// them: the uninstaller. `None` if it carries none.
+///
+/// The file is read once, here, as the installer starts. The uninstaller
+/// used to be read from the same path again when the work began, minutes
+/// later: started as an update, the installer lies in the folder for
+/// temporary files, and by then LineMix, which held the file, had been
+/// asked to leave, so that another file put there in its place would have
+/// gone into Program Files as `uninstall.exe`.
+pub fn read(exe: &Path) -> Option<(Vec<Carried>, Vec<u8>)> {
+    let mut whole = std::fs::read(exe).ok()?;
+    let mut file = std::io::Cursor::new(&whole);
+    let length = whole.len() as u64;
     if length < TRAILER {
         return None;
     }
@@ -55,16 +63,8 @@ pub fn read(exe: &Path) -> Option<(Vec<Carried>, u64)> {
         file.read_exact(&mut bytes).ok()?;
         files.push(Carried { name: String::from_utf8(name).ok()?, bytes });
     }
-    Some((files, start))
-}
-
-/// The installer without what it carries: the uninstaller.
-pub fn bare(exe: &Path, start: Option<u64>) -> std::io::Result<Vec<u8>> {
-    let mut bytes = std::fs::read(exe)?;
-    if let Some(start) = start {
-        bytes.truncate(start as usize);
-    }
-    Ok(bytes)
+    whole.truncate(start as usize);
+    Some((files, whole))
 }
 
 /// Append `files` to the executable `exe`. The packaging script
@@ -97,11 +97,26 @@ mod tests {
         std::fs::write(&exe, b"MZ the installer itself").unwrap();
         assert!(read(&exe).is_none());
         pack(&exe, &[("linemix.exe".into(), b"program".to_vec()), ("driver.exe".into(), vec![7; 1000])]).unwrap();
-        let (files, start) = read(&exe).unwrap();
+        let (files, bare) = read(&exe).unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!((files[0].name.as_str(), files[0].bytes.as_slice()), ("linemix.exe", &b"program"[..]));
         assert_eq!(files[1].bytes, vec![7; 1000]);
-        assert_eq!(bare(&exe, Some(start)).unwrap(), b"MZ the installer itself");
+        assert_eq!(bare, b"MZ the installer itself");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_uninstaller_is_the_installer_as_it_was_read_whatever_lies_at_its_path_later() {
+        let dir = std::env::temp_dir().join(format!("linemix-payload-later-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("setup.exe");
+        std::fs::write(&exe, b"MZ the installer itself").unwrap();
+        pack(&exe, &[("linemix.exe".into(), b"program".to_vec())]).unwrap();
+        let (_, bare) = read(&exe).unwrap();
+        // Another file under the installer's name, with files of its own.
+        std::fs::write(&exe, b"MZ somebody else's program").unwrap();
+        pack(&exe, &[("linemix.exe".into(), b"program".to_vec())]).unwrap();
+        assert_eq!(bare, b"MZ the installer itself");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

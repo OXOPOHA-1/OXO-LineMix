@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use linemix_engine::{
-    BranchSpec, ChainSpec, Engine, GraphSpec, Id, LinkSpec, ListenSpec, ListenTarget, SinkKind, SinkSpec, SourceKind,
-    SourceSpec,
+    BranchSpec, ChainSpec, Effect, Engine, GraphSpec, Id, LinkSpec, ListenSpec, ListenTarget, SinkKind, SinkSpec, SourceKind,
+    SourceSpec, fx::FIT_BANDS,
 };
 
 use crate::cables::Cables;
@@ -28,6 +28,18 @@ pub struct Core {
     unsaved_since: Option<Instant>,
     /// The id a hotkey is being recorded for, if the user is assigning one.
     pub recording: Option<Id>,
+    /// Quit with the cables kept in Windows (`Settings::cables_stay`): the
+    /// cables run, nothing else does until the program is started again.
+    resting: bool,
+    /// What effects measured that no window has asked for yet: taken out of
+    /// the engine while the fits of channel strips were looked for.
+    findings_kept: Vec<(Id, u64, Vec<f32>)>,
+    /// The rate the ring of the last minutes is sized for.
+    rewind_rate: u32,
+    /// Where the last minutes of the chosen output are kept, and which
+    /// output that is.
+    rewind: Option<Arc<linemix_engine::rewind::Rewind>>,
+    rewind_of: Option<Id>,
     /// The line being listened to. Not saved: the application never starts
     /// up playing something into your headphones.
     listen: Option<ListenTarget>,
@@ -173,6 +185,11 @@ impl Core {
             keys: Hotkeys::default(),
             unsaved_since: None,
             recording: None,
+            resting: false,
+            findings_kept: Vec::new(),
+            rewind_rate: linemix_engine::rewind::RATE_SIZED_FOR,
+            rewind: None,
+            rewind_of: None,
             listen: None,
             listens: HashMap::new(),
             present: None,
@@ -251,9 +268,20 @@ impl Core {
     }
 
     fn push_to_engine(&mut self) {
+        // A synth that plays from a keyboard has its MIDI inputs opened
+        // here too (the window may be hidden, and never look for them).
+        self.listen_for_keys();
         // The cables' own effects, with keys held right now counted.
         for cable in &self.config.cables {
             self.cables.set_fx(cable.id, &held_effects(&cable.fx, &self.keys));
+        }
+        if self.resting {
+            // Quit, the cables kept: no line runs.
+            self.engine.apply(&GraphSpec { latency_ms: self.config.settings.latency_ms, ..GraphSpec::default() });
+            self.rewind = None;
+            self.rewind_of = None;
+            self.engine.set_rewind(None, None);
+            return;
         }
         let mut graph = graph_spec(&self.config, &self.keys, self.listen);
         self.on_fallback = self.present.as_ref().map(|present| use_fallbacks(&self.config, &mut graph, present)).unwrap_or_default();
@@ -266,6 +294,94 @@ impl Core {
             }
         }
         self.engine.apply(&graph);
+        self.keep_rewind();
+    }
+
+    /// Keep the last minutes of the output the settings name, in a ring of
+    /// the length they ask (made again only when that or the output changes).
+    fn keep_rewind(&mut self) {
+        let sink = self.config.rewind_output();
+        let seconds = self.config.settings.rewind_minutes.clamp(1, crate::config::MAX_REWIND_MINUTES) * 60;
+        // Sized for the output's own rate once it is known (at 192 kHz a
+        // ring sized for 48 kHz held a quarter of the minutes promised).
+        // A ring just made has heard no rate yet: the last one known holds.
+        match self.rewind.as_ref().map_or(0, |rewind| rewind.rate()) {
+            0 => {}
+            rate => self.rewind_rate = rate,
+        }
+        let frames = seconds as usize * self.rewind_rate as usize;
+        let kept = self.rewind.as_ref().map(|rewind| (self.rewind_of, rewind.frames()));
+        if !ring_goes_on(kept, sink, frames) {
+            // Said once, not at every key pressed while memory is short.
+            let news = kept.is_some() || self.rewind_of != sink;
+            // The old ring is let go of before the new one is made, by the
+            // output's thread too: both at once were twice the memory.
+            self.rewind = None;
+            self.engine.set_rewind(None, None);
+            self.rewind = sink.and_then(|_| linemix_engine::rewind::Rewind::new(seconds, self.rewind_rate)).map(Arc::new);
+            self.rewind_of = sink;
+            if sink.is_some() && self.rewind.is_none() && news {
+                log::warn!("no memory to keep the last {seconds} s of an output at {} Hz", self.rewind_rate);
+            }
+        }
+        // Every time: an output made anew by a change of the setup has to
+        // be given the ring again.
+        self.engine.set_rewind(sink, self.rewind.clone());
+    }
+
+    /// The ring of the last minutes made again if the output turned out to
+    /// run at another rate than it was sized for.
+    fn size_rewind(&mut self) {
+        if self.rewind.as_ref().is_some_and(|rewind| rewind.rate() != 0 && rewind.rate() != self.rewind_rate) {
+            self.keep_rewind();
+        }
+    }
+
+    /// What nothing tells of when it changes, looked at now and again: a
+    /// MIDI keyboard plugged in, the rate the output whose last minutes are
+    /// kept turned out to run at. Cheap. Called by the listener's own timer
+    /// (see `platform`), whether a window is being drawn or not: the window
+    /// used to do this as it drew, by its own clock, and in the tray it
+    /// draws nothing and that clock stands still.
+    pub fn look_around(&mut self) {
+        self.listen_for_keys();
+        self.size_rewind();
+    }
+
+    /// Save the last minutes kept as a WAV file in the folder for them, on a
+    /// thread of its own, and say so with the "on" sound. Returns the file,
+    /// or `None` with nothing kept yet.
+    pub fn save_rewind(&mut self) -> Option<std::path::PathBuf> {
+        let seconds = self.config.settings.rewind_minutes.clamp(1, crate::config::MAX_REWIND_MINUTES) * 60;
+        let rewind = self.rewind.clone().filter(|rewind| !rewind.is_empty())?;
+        let folder = rewind_folder();
+        let path = folder.join(format!("LineMix {}.wav", local_stamp()));
+        let file = path.clone();
+        let _ = std::thread::Builder::new().name("linemix-rewind".into()).spawn(move || {
+            // Taken out of the ring here, not by whoever pressed the key:
+            // that one holds everything else up meanwhile (keys, windows),
+            // and ten minutes at 192 kHz take a third of a second.
+            let (stereo, rate) = rewind.last(seconds);
+            // The ring is let go of before the file is written: if it was
+            // replaced meanwhile, its memory need not wait for the disk.
+            drop(rewind);
+            if stereo.is_empty() || rate == 0 {
+                log::warn!("the last minutes were not saved: the output changed its format just then, or there is no memory for them");
+                return;
+            }
+            // Never into a file that is there: one of this very second (the
+            // key pressed twice) holds the same sound, and two threads
+            // writing it a piece at a time would mix their pieces.
+            let written = std::fs::create_dir_all(&folder)
+                .and_then(|()| std::fs::File::create_new(&file))
+                .and_then(|mut out| linemix_engine::rewind::write_wav(&mut out, &stereo, rate));
+            match written {
+                Ok(()) => log::info!("the last {:.0} s saved to {}", stereo.len() as f32 / 2.0 / rate as f32, file.display()),
+                Err(error) => log::warn!("could not save the last minutes to {}: {error}", file.display()),
+            }
+        });
+        self.play_cue(true);
+        Some(path)
     }
 
     /// Tell what devices Windows has now (at start and on every change):
@@ -282,6 +398,29 @@ impl Core {
     /// Whether the devices have not been told yet.
     pub fn devices_unknown(&self) -> bool {
         self.present.is_none()
+    }
+
+    /// Whether quitting now keeps the cables in Windows: it is asked for and
+    /// there is a cable switched on.
+    pub fn quits_to_cables(&self) -> bool {
+        self.config.settings.cables_stay && self.config.cables.iter().any(|cable| cable.enabled)
+    }
+
+    /// Quit, the cables kept: every line stops, nothing is listened to.
+    pub fn rest(&mut self) {
+        self.resting = true;
+        self.listen = None;
+        self.recording = None;
+        self.push_to_engine();
+        log::info!("quit; the cables stay in Windows");
+    }
+
+    /// Started again after `rest`: every line runs as it did.
+    pub fn wake(&mut self) {
+        if std::mem::take(&mut self.resting) {
+            self.push_to_engine();
+            log::info!("started again");
+        }
     }
 
     /// Call after changing `config`: updates the audio and schedules a save.
@@ -357,6 +496,7 @@ impl Core {
             fx: Default::default(),
             legacy_eq: Default::default(),
             awaiting: None,
+            known: None,
         });
         self.commit();
         id
@@ -384,6 +524,7 @@ impl Core {
             fx: Default::default(),
             legacy_eq: Default::default(),
             awaiting: None,
+            known: None,
         });
         self.commit();
         id
@@ -426,7 +567,10 @@ impl Core {
     /// (`config::Awaited`) the device it waits for, if it is among `present`
     /// now. Returns whether anything changed.
     pub fn adopt_awaited(&mut self, present: &[linemix_engine::DeviceInfo]) -> bool {
-        let changed = crate::share::adopt_awaited(&mut self.config, present);
+        let awaited = crate::share::adopt_awaited(&mut self.config, present);
+        // And every device that Windows gave a new id, found by its name.
+        let followed = crate::share::follow_devices(&mut self.config, present);
+        let changed = awaited || followed;
         if changed {
             self.commit();
         }
@@ -767,8 +911,112 @@ impl Core {
     }
 
     /// What the effects in the chain of `id` have measured on request.
-    pub fn take_findings(&self, id: Id) -> Vec<(u64, Vec<f32>)> {
-        if id >= CABLE_FX { self.cables.take_findings((id - CABLE_FX) as u32) } else { self.engine.take_findings(id) }
+    pub fn take_findings(&mut self, id: Id) -> Vec<(u64, Vec<f32>)> {
+        let mut found: Vec<(u64, Vec<f32>)> = Vec::new();
+        self.findings_kept.retain(|(owner, slot, values)| {
+            let mine = *owner == id;
+            if mine {
+                found.push((*slot, values.clone()));
+            }
+            !mine
+        });
+        found.extend(self.take_findings_now(id));
+        found
+    }
+
+    fn take_findings_now(&mut self, id: Id) -> Vec<(u64, Vec<f32>)> {
+        let found = if id >= CABLE_FX { self.cables.take_findings((id - CABLE_FX) as u32) } else { self.engine.take_findings(id) };
+        // The fit a channel strip found goes straight into its settings,
+        // whether its window is open or not: the next start begins from it.
+        let (mut adopted, mut asked) = (false, false);
+        let rest = found
+            .into_iter()
+            .filter(|(slot_id, values)| {
+                let Some(Effect::Strip(spec)) = self.fx_mut(id).and_then(|chain| chain.slots.iter_mut().find(|slot| slot.id == *slot_id)).map(|slot| &mut slot.effect) else {
+                    return true;
+                };
+                // The fit's bands, then the levels found with it.
+                if let Ok(curve) = <[f32; FIT_BANDS]>::try_from(&values[..FIT_BANDS.min(values.len())]) {
+                    spec.fit_curve = Some(curve);
+                    spec.fit_levels = <[f32; 2]>::try_from(&values[FIT_BANDS.min(values.len())..]).ok();
+                    // A fit asked for is answered to the engine (the request
+                    // is over), and so is one to be kept (the engine stands
+                    // at it already and hears that the settings have it);
+                    // one it follows by itself is only kept for the next
+                    // start, with nothing to tell the engine.
+                    asked |= std::mem::take(&mut spec.fit_measure) || spec.fit_mode == linemix_engine::FitMode::Keep;
+                    adopted = true;
+                }
+                false
+            })
+            .collect();
+        if asked {
+            self.commit();
+        } else if adopted {
+            self.touch();
+        }
+        rest
+    }
+
+    /// Most findings kept for windows that have not asked for them yet.
+    const MOST_FINDINGS_KEPT: usize = 32;
+
+    /// While a synth anywhere plays from a MIDI keyboard, keep the MIDI
+    /// inputs open (one plugged in later is found by the engine itself);
+    /// once none does, give them back. Kept from the first such synth to
+    /// the end of the program, they could not be opened by any other
+    /// program (a DAW said "device in use").
+    pub fn listen_for_keys(&self) {
+        if Self::plays_from_keys(&self.config) {
+            linemix_engine::midi::keep_listening();
+        } else {
+            linemix_engine::midi::stop_listening();
+        }
+    }
+
+    /// Whether a synth anywhere takes its notes from a MIDI keyboard now:
+    /// one that is switched on, and set to play notes (the vocoder takes
+    /// none from the keys, though it keeps the setting). A synth whose key
+    /// switches it only while held counts all the time: an input takes a
+    /// moment to open, and the first notes after the key would be lost.
+    fn plays_from_keys(config: &Config) -> bool {
+        config.sources.iter().map(|s| &s.fx)
+            .chain(config.sinks.iter().map(|s| &s.fx))
+            .chain(config.blocks.iter().map(|b| &b.fx))
+            .chain(config.links.iter().map(|l| &l.fx))
+            .chain(config.cables.iter().map(|c| &c.fx))
+            .flat_map(|chain| &chain.slots)
+            .any(|slot| {
+                let by_held_key = slot.key_id != 0 && slot.key.is_some() && slot.key_mode != linemix_engine::SlotKeyMode::Toggle;
+                (slot.enabled || by_held_key)
+                    && matches!(&slot.effect, Effect::VoiceSynth(spec)
+                        if spec.mode == linemix_engine::VoiceSynthMode::Follower && spec.follower.source == linemix_engine::NoteSource::Midi)
+            })
+    }
+
+    /// Look for fits the channel strips have found, in every chain that
+    /// runs, and keep what other effects measured for their windows.
+    pub fn adopt_fits(&mut self) {
+        let config = &self.config;
+        let has_strip = |chain: &ChainSpec| chain.slots.iter().any(|slot| matches!(slot.effect, Effect::Strip(_)));
+        let ids: Vec<Id> = config
+            .sources
+            .iter()
+            .map(|s| (s.id, &s.fx))
+            .chain(config.sinks.iter().map(|s| (s.id, &s.fx)))
+            .chain(config.blocks.iter().map(|b| (b.id, &b.fx)))
+            .chain(config.links.iter().map(|l| (l.id, &l.fx)))
+            .chain(config.cables.iter().map(|c| (CABLE_FX + c.id as Id, &c.fx)))
+            .filter(|(_, chain)| has_strip(chain))
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            let rest = self.take_findings_now(id);
+            self.findings_kept.extend(rest.into_iter().map(|(slot, values)| (id, slot, values)));
+            // What no window comes for is not kept for ever.
+            let over = self.findings_kept.len().saturating_sub(Self::MOST_FINDINGS_KEPT);
+            self.findings_kept.drain(..over);
+        }
     }
 
     /// What to call a cable ("source → output"), source or output.
@@ -924,6 +1172,12 @@ impl Core {
                 self.keys.forget(target);
                 self.commit();
             }
+            return true;
+        }
+        // The key that saves the last minutes does that and nothing else,
+        // while there are any to save (see `Config::saves_last_minutes`).
+        if self.config.saves_last_minutes(combo) {
+            self.save_rewind();
             return true;
         }
         // A profile's key switches to it, and that is all it does: what the
@@ -1270,7 +1524,43 @@ pub fn graph_spec(config: &Config, keys: &Hotkeys, listen: Option<ListenTarget>)
             gain: config.settings.listen_gain,
         }),
         sources_stay_awake: config.settings.keep_sources_awake,
+        raw_capture: config.settings.raw_microphones,
     }
+}
+
+/// Whether the ring of the last minutes that is there (`kept`: the output
+/// it is of and its length in frames) goes on being used for output `sink`
+/// and `frames` frames. Not for another output: a ring carried over still
+/// held what the first one played, and the file saved began with that
+/// (what was heard in the headphones, saved as if it were the stream).
+fn ring_goes_on(kept: Option<(Option<Id>, usize)>, sink: Option<Id>, frames: usize) -> bool {
+    match (kept, sink) {
+        (Some((of, length)), Some(_)) => of == sink && length == frames,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Where the last minutes are saved: "LineMix" in the user's Documents.
+pub fn rewind_folder() -> std::path::PathBuf {
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    let documents = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KNOWN_FOLDER_FLAG(0), None) }
+        .ok()
+        .and_then(|path| {
+            let text = unsafe { path.to_string() }.ok();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as *const _)) };
+            text
+        })
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| std::path::PathBuf::from(home).join("Documents")))
+        .unwrap_or_else(std::env::temp_dir);
+    documents.join("LineMix")
+}
+
+/// The local date and time as a file name can hold it: "2026-12-09 21-05-33".
+fn local_stamp() -> String {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond)
 }
 
 #[cfg(test)]
@@ -1281,6 +1571,7 @@ mod tests {
 
     fn device(id: &str, flow: linemix_engine::Flow, adapter: &str, default: bool) -> linemix_engine::DeviceInfo {
         linemix_engine::DeviceInfo {
+            hardware: String::new(),
             id: id.into(),
             flow,
             name: id.into(),
@@ -1351,7 +1642,7 @@ mod tests {
         config.repair();
         let gate = Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec::default()), key_id: 0, key: None, key_mode: Default::default() };
         for block in &mut config.blocks {
-            block.fx = ChainSpec { slots: vec![gate.clone()] };
+            block.fx = ChainSpec::from_slots(vec![gate.clone()]);
         }
         let group = config.new_switch(10, "Voices".into());
         config.join_switch(11, group);
@@ -1362,11 +1653,40 @@ mod tests {
     fn pad_chain(id: u64, key: Option<linemix_engine::fx::PadKey>) -> ChainSpec {
         use linemix_engine::fx::{Pad, SoundboardSpec};
         let pad = Pad { id, name: "Дудка".into(), path: r"C:\x.mp3".into(), key, ..Pad::default() };
-        ChainSpec { slots: vec![Slot { id: 5, enabled: true, effect: Effect::Soundboard(SoundboardSpec { pads: vec![pad], ..SoundboardSpec::default() }), key_id: 0, key: None, key_mode: Default::default() }] }
+        ChainSpec::from_slots(vec![Slot { id: 5, enabled: true, effect: Effect::Soundboard(SoundboardSpec { pads: vec![pad], ..SoundboardSpec::default() }), key_id: 0, key: None, key_mode: Default::default() }])
     }
 
     fn f13() -> linemix_engine::fx::PadKey {
         linemix_engine::fx::PadKey { key: 0x7C, ..Default::default() }
+    }
+
+    #[test]
+    fn midi_inputs_are_wanted_only_by_a_synth_that_plays_from_them_now() {
+        use linemix_engine::{FollowerKnobs, NoteSource, SlotKeyMode, VoiceSynthMode, VoiceSynthSpec};
+        let mut config = voices();
+        assert!(!Core::plays_from_keys(&config));
+        let from_keys = VoiceSynthSpec { mode: VoiceSynthMode::Follower, follower: FollowerKnobs { source: NoteSource::Midi, ..Default::default() }, ..Default::default() };
+        let slot = |spec, enabled| Slot { id: 7, enabled, effect: Effect::VoiceSynth(spec), key_id: 0, key: None, key_mode: Default::default() };
+        config.blocks[1].fx = ChainSpec::from_slots(vec![slot(from_keys, true)]);
+        assert!(Core::plays_from_keys(&config));
+        // Switched off, played by the voice, or a vocoder (which keeps the
+        // setting but takes no notes): the inputs are other programs' to open.
+        config.blocks[1].fx = ChainSpec::from_slots(vec![slot(from_keys, false)]);
+        assert!(!Core::plays_from_keys(&config));
+        config.blocks[1].fx = ChainSpec::from_slots(vec![slot(VoiceSynthSpec { mode: VoiceSynthMode::Vocoder, ..from_keys }, true)]);
+        assert!(!Core::plays_from_keys(&config));
+        config.blocks[1].fx = ChainSpec::from_slots(vec![slot(VoiceSynthSpec::default(), true)]);
+        assert!(!Core::plays_from_keys(&config));
+        // On only while a key is held: ready before the key goes down.
+        let held = Slot { key_id: 30, key: Some(f13()), key_mode: SlotKeyMode::HoldOn, ..slot(from_keys, false) };
+        config.blocks[1].fx = ChainSpec::from_slots(vec![held.clone()]);
+        assert!(Core::plays_from_keys(&config));
+        // A key that switches it for good leaves it off until pressed.
+        config.blocks[1].fx = ChainSpec::from_slots(vec![Slot { key_mode: SlotKeyMode::Toggle, ..held }]);
+        assert!(!Core::plays_from_keys(&config));
+        // Anywhere: on an output's own effects too.
+        config.sinks[0].fx = ChainSpec::from_slots(vec![slot(from_keys, true)]);
+        assert!(Core::plays_from_keys(&config));
     }
 
     #[test]
@@ -1485,7 +1805,7 @@ mod tests {
         }"#;
         let mut config: Config = serde_json::from_str(text).unwrap();
         config.repair();
-        config.blocks[0].fx = ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec::default()), key_id: 0, key: None, key_mode: Default::default() }] };
+        config.blocks[0].fx = ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec::default()), key_id: 0, key: None, key_mode: Default::default() }]);
         config
     }
 
@@ -1609,6 +1929,24 @@ mod tests {
         let graph = graph_spec(&config, &keys, None);
         assert!(graph.sources[0].muted);
         assert!(!link_muted(&graph, 20) && link_muted(&graph, 21));
+    }
+
+    #[test]
+    fn the_last_minutes_of_one_output_are_not_carried_over_to_another() {
+        let two_minutes = 120 * 48_000;
+        // The same output and length: the ring goes on, with what it holds.
+        assert!(ring_goes_on(Some((Some(3), two_minutes)), Some(3), two_minutes));
+        // Another output chosen, running at the same rate: a ring of its
+        // own, or the file saved begins with what the first one played.
+        assert!(!ring_goes_on(Some((Some(3), two_minutes)), Some(4), two_minutes));
+        // Another length asked for, or the output turned out to run at
+        // another rate: made anew.
+        assert!(!ring_goes_on(Some((Some(3), two_minutes)), Some(3), 120 * 192_000));
+        // Switched off, the ring goes; off with none kept, nothing is done.
+        assert!(!ring_goes_on(Some((Some(3), two_minutes)), None, two_minutes));
+        assert!(ring_goes_on(None, None, two_minutes));
+        // Switched on: one is made.
+        assert!(!ring_goes_on(None, Some(3), two_minutes));
     }
 
     #[test]

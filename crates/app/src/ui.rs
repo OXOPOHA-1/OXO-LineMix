@@ -387,6 +387,14 @@ pub struct App {
     /// The equaliser editors show their bands as sliders rather than on the
     /// curve, and draw the phase on the curve.
     eq_sliders: bool,
+    /// The channel strip's fine tuning is unfolded.
+    strip_fine: bool,
+    /// The guitar amp's finer knobs are unfolded.
+    amp_fine: bool,
+    /// The voice synth's finer knobs are unfolded.
+    synth_fine: bool,
+    /// The impulse response's finer settings are unfolded.
+    impulse_fine: bool,
     eq_phase: bool,
     /// A file dialog that is open, and what the last import did.
     import: Option<fx::PendingImport>,
@@ -430,6 +438,8 @@ pub struct App {
     transfer_problem: Option<String>,
     /// The devices have changed: something waiting for its device may find it.
     adopt_due: bool,
+    /// Whether a newer LineMix is out, and getting it.
+    updates: crate::update::Updates,
     /// A file dialog for sounds of a soundboard, while it is open.
     pad_dialog: Option<soundboard::PadDialog>,
     /// A file named when the program was started, to be opened once it is up.
@@ -529,6 +539,7 @@ impl App {
         };
         let wordmark = [layer("wordmark-white", &crate::wordmark::WHITE), layer("wordmark-colour", &crate::wordmark::COLOUR)];
 
+        let updates = crate::update::Updates::new(signals.clone(), shared.core.lock().config.update_asked);
         let mut app = Self {
             shared,
             signals,
@@ -583,6 +594,10 @@ impl App {
             cable_names: HashMap::new(),
             driver: (false, f64::MIN),
             eq_sliders: false,
+            strip_fine: false,
+            amp_fine: false,
+            synth_fine: false,
+            impulse_fine: false,
             eq_phase: false,
             import: None,
             import_report: None,
@@ -608,6 +623,7 @@ impl App {
             transfer: None,
             transfer_problem: None,
             adopt_due: true,
+            updates,
             pad_dialog: None,
             // `linemix.exe Something.linemix`, or the file dropped on the program.
             open_at_start: std::env::args_os().skip(1).map(std::path::PathBuf::from).find(|path| path.is_file()),
@@ -648,7 +664,8 @@ impl App {
         let shared = self.shared.clone();
         let mut core = shared.core.lock();
         self.note_places(&mut core);
-        let to_tray = core.config.settings.close_to_tray && !self.shared.quit.load(Ordering::Acquire);
+        let leaving = self.shared.leaving.load(Ordering::Acquire);
+        let to_tray = core.config.settings.close_to_tray && !self.shared.quit.load(Ordering::Acquire) && !leaving;
         if to_tray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -657,6 +674,17 @@ impl App {
             self.hiding = true;
             core.recording = None;
             core.save_if_due(true);
+            false
+        } else if core.quits_to_cables() && !leaving {
+            // Quit, the cables kept in Windows: the program goes, all but
+            // its cables, and comes back whole when it is started again.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.popup = None;
+            self.hiding = true;
+            core.rest();
+            core.save_if_due(true);
+            self.shared.rest();
             false
         } else {
             core.save_if_due(true);
@@ -702,12 +730,29 @@ impl App {
             core.cables.refresh();
             self.adopt_due = true;
         }
-        if std::mem::take(&mut self.adopt_due) {
-            // A cable plugged in, a headset connected: what came in a file
-            // and waited for it takes it.
+        // A cable plugged in, a headset connected: what came in a file and
+        // waited for it takes it, and a device Windows gave a new id is
+        // followed to it. Also whenever the settings change (a device just
+        // chosen has its name noted before it is saved: an update that
+        // renames every device may come before anything else does).
+        if std::mem::take(&mut self.adopt_due) || core.has_unsaved() {
             core.adopt_awaited(&self.devices);
         }
         core.note_cable_roles();
+        core.adopt_fits();
+        // What is looked at now and again (MIDI keyboards, the rate of the
+        // output whose last minutes are kept) is not looked at here: in the
+        // tray no frame is drawn and the window's clock stands still. The
+        // listener does it, see `Core::look_around`.
+        self.updates.check_if_due(core.config.settings.check_updates);
+        // When GitHub last answered goes into the settings file: the day
+        // until the next question is counted from it at the next start.
+        if let Some(answered) = self.updates.answered()
+            && core.config.update_asked != Some(answered)
+        {
+            core.config.update_asked = Some(answered);
+            core.touch();
+        }
         // The devices there are, for lines that fall back to the default.
         if devices_changed || core.devices_unknown() {
             core.set_devices(&self.devices);
@@ -1012,6 +1057,10 @@ impl App {
         let settings = Rect::from_center_size(pos2(controls_right - 17.0, rect.center().y), vec2(34.0, 34.0));
         let response = widgets::icon_button(ui, settings, ui.scope_id().with("settings"), icon::SETTINGS, 17.0, theme::col().text_dim)
             .on_hover_text(strings.settings);
+        if self.updates.newer() {
+            // A newer version is out: said on the about page.
+            ui.painter().circle_filled(settings.center() + vec2(8.0, -8.0), 3.5, theme::col().control);
+        }
         if response.clicked() {
             self.open_window(Window::Settings, core);
         }
@@ -2523,6 +2572,10 @@ impl App {
         if core.config.is_pad(id) {
             return;
         }
+        // The key that saves the last minutes does that only.
+        if id == crate::config::REWIND_KEY {
+            return;
+        }
         // A profile's key does one thing only: switch to it.
         if core.config.is_profile(id) {
             ui.add_space(4.0);
@@ -2951,7 +3004,16 @@ impl App {
                         1 => app.settings_sound(ui, core, strings),
                         2 => settings_looks(ui, core, strings),
                         3 => app.transfer_section(ui, core, strings),
-                        _ => settings_about(ui, strings),
+                        _ => settings_about(ui, core, &app.updates, strings),
+                    }
+                    // The key that saves the last minutes is asked for only
+                    // while its row is shown: with another page chosen, or
+                    // the output set to "off", nothing said a key was still
+                    // awaited, and the next one pressed anywhere became it.
+                    let shown = app.settings_page == 1 && core.config.rewind_output().is_some();
+                    if core.recording == Some(crate::config::REWIND_KEY) && !shown {
+                        core.recording = None;
+                        app.shared.hotkeys_changed();
                     }
                 });
             });
@@ -3003,6 +3065,50 @@ impl App {
             core.commit();
         }
 
+        // The last minutes of an output, saved by a key.
+        settings_heading(ui, strings.rewind, strings.rewind_hint);
+        let sinks: Vec<(Id, String)> = core.config.sinks.iter().map(|sink| (sink.id, sink.name.clone())).collect();
+        let chosen = core.config.settings.rewind_sink.filter(|id| sinks.iter().any(|(other, _)| other == id));
+        let shown = chosen.and_then(|id| sinks.iter().find(|(other, _)| *other == id)).map_or_else(|| strings.off.to_owned(), |(_, name)| name.clone());
+        let options: Vec<&str> = std::iter::once(strings.off).chain(sinks.iter().map(|(_, name)| name.as_str())).collect();
+        let selected = match chosen {
+            None => Some(0),
+            Some(id) => sinks.iter().position(|(other, _)| *other == id).map(|index| index + 1),
+        };
+        let control = setting_row(ui, strings.rewind_output, "");
+        let id = ui.scope_id().with("rewind-output");
+        let picked = ui.scope_builder(UiBuilder::new().max_rect(control), |ui| widgets::select(ui, id, control.width(), &shown, &options, &[], selected)).inner;
+        if let Some(pick) = picked {
+            core.config.settings.rewind_sink = pick.checked_sub(1).and_then(|index| sinks.get(index)).map(|(id, _)| *id);
+            core.commit();
+            // The key is held back from other programs only while there is
+            // something for it to save (see `hotkeys::intercepted`).
+            self.shared.hotkeys_changed();
+        }
+        if chosen.is_some() {
+            let minutes = core.config.settings.rewind_minutes.clamp(1, crate::config::MAX_REWIND_MINUTES);
+            let choices = [1u32, 2, 5, 10];
+            let labels: Vec<String> = choices.iter().map(|m| format!("{m} {}", strings.minutes_short)).collect();
+            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let control = setting_row(ui, strings.rewind_length, "");
+            let selected = choices.iter().position(|m| *m == minutes).unwrap_or(usize::MAX);
+            if let Some(choice) = ui.scope_builder(UiBuilder::new().max_rect(control), |ui| widgets::segmented(ui, &labels, selected)).inner {
+                core.config.settings.rewind_minutes = choices[choice];
+                core.commit();
+            }
+            self.hotkey_editor(ui, core, crate::config::REWIND_KEY, strings);
+            ui.horizontal(|ui| {
+                if widgets::button(ui, strings.rewind_save_now, ButtonKind::Normal).clicked() {
+                    core.save_rewind();
+                }
+                if settings_link(ui, strings.rewind_folder).clicked() {
+                    let folder = crate::core::rewind_folder();
+                    let _ = std::fs::create_dir_all(&folder);
+                    crate::open_url(&folder.to_string_lossy());
+                }
+            });
+        }
+
         // What the keys sound like.
         settings_heading(ui, strings.cue_title, strings.cue_hint);
         self.settings_cues(ui, core, strings);
@@ -3017,6 +3123,12 @@ impl App {
         let mut cables = core.config.settings.keep_cables_awake;
         if widgets::toggle(ui, &mut cables, strings.keep_cables_awake, strings.keep_cables_awake_hint) {
             core.config.settings.keep_cables_awake = cables;
+            core.commit();
+        }
+        // Microphones as the device gives them, past Windows' own effects.
+        let mut raw = core.config.settings.raw_microphones;
+        if widgets::toggle(ui, &mut raw, strings.raw_microphones, strings.raw_microphones_hint) {
+            core.config.settings.raw_microphones = raw;
             core.commit();
         }
         settings_divider(ui);
@@ -3217,7 +3329,16 @@ impl App {
                 }
             }
             let (text, ink) = match &self.measured {
-                Some(linemix_engine::Measured::Millis(ms)) => (strings.measure_result.replace("{ms}", &format!("{ms:.1}")), theme::col().text),
+                Some(linemix_engine::Measured::Series { middle, least, most, heard, sent }) => (
+                    strings
+                        .measure_result
+                        .replace("{ms}", &format!("{middle:.1}"))
+                        .replace("{least}", &format!("{least:.1}"))
+                        .replace("{most}", &format!("{most:.1}"))
+                        .replace("{heard}", &heard.to_string())
+                        .replace("{sent}", &sent.to_string()),
+                    if heard < sent { theme::col().warning } else { theme::col().text },
+                ),
                 Some(linemix_engine::Measured::NoReturn) => (strings.measure_none.to_owned(), theme::col().warning),
                 Some(linemix_engine::Measured::Failed(reason)) => (format!("{} {reason}", strings.measure_failed), theme::col().danger),
                 None => (String::new(), theme::col().text),
@@ -3277,6 +3398,11 @@ fn settings_general(ui: &mut Ui, core: &mut Core, strings: &Strings) {
     let mut to_tray = core.config.settings.close_to_tray;
     if widgets::toggle(ui, &mut to_tray, strings.close_to_tray, strings.close_to_tray_hint) {
         core.config.settings.close_to_tray = to_tray;
+        core.commit();
+    }
+    let mut stay = core.config.settings.cables_stay;
+    if widgets::toggle(ui, &mut stay, strings.cables_stay, strings.cables_stay_hint) {
+        core.config.settings.cables_stay = stay;
         core.commit();
     }
     settings_divider(ui);
@@ -3361,8 +3487,9 @@ fn settings_looks(ui: &mut Ui, core: &mut Core, strings: &Strings) {
     }
 }
 
-/// The about page: the program, its author, its source, its licence.
-fn settings_about(ui: &mut Ui, strings: &Strings) {
+/// The about page: the program, its author, its source, its licence, and
+/// whether a newer one is out.
+fn settings_about(ui: &mut Ui, core: &mut Core, updates: &crate::update::Updates, strings: &Strings) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("OXO LineMix").font(theme::strong(15.0)).color(theme::col().text));
         ui.label(egui::RichText::new(env!("CARGO_PKG_VERSION")).font(theme::text(12.5)).color(theme::col().text_faint));
@@ -3379,6 +3506,79 @@ fn settings_about(ui: &mut Ui, strings: &Strings) {
     }
     ui.add_space(4.0);
     ui.label(egui::RichText::new(strings.about_licence).font(theme::text(11.5)).color(theme::col().text_faint));
+    settings_divider(ui);
+    settings_updates(ui, core, updates, strings);
+}
+
+/// Whether a newer LineMix is out: asked once a day, or now; fetched,
+/// checked against the sum GitHub keeps for it, and started on request.
+fn settings_updates(ui: &mut Ui, core: &mut Core, updates: &crate::update::Updates, strings: &Strings) {
+    use crate::update::{Failure, UpdateState};
+    let mut check = core.config.settings.check_updates;
+    if widgets::toggle(ui, &mut check, strings.check_updates, strings.check_updates_hint) {
+        core.config.settings.check_updates = check;
+        core.touch();
+    }
+    let note = |ui: &mut Ui, text: &str| {
+        ui.label(egui::RichText::new(text).font(theme::text(12.5)).color(theme::col().text_dim));
+    };
+    let state = updates.state();
+    ui.horizontal(|ui| match &state {
+        UpdateState::Unknown => {
+            if widgets::button(ui, strings.update_check_now, ButtonKind::Normal).clicked() {
+                updates.check();
+            }
+        }
+        UpdateState::Checking => note(ui, strings.update_checking),
+        UpdateState::UpToDate => {
+            note(ui, strings.update_latest);
+            if widgets::button(ui, strings.update_check_now, ButtonKind::Normal).clicked() {
+                updates.check();
+            }
+        }
+        UpdateState::Available(release) => {
+            note(ui, &strings.update_available.replace("{}", &release.version));
+            if release.installer.is_some() && crate::update::installed() {
+                if widgets::button(ui, strings.update_get, ButtonKind::Primary).clicked() {
+                    updates.download();
+                }
+            } else if widgets::button(ui, strings.update_page, ButtonKind::Normal).clicked() {
+                crate::open_url(&release.page);
+            }
+        }
+        UpdateState::Downloading(release) => note(ui, &strings.update_downloading.replace("{}", &release.version)),
+        UpdateState::Ready(release, _) => {
+            note(ui, &strings.update_ready.replace("{}", &release.version));
+            if widgets::button(ui, strings.update_install, ButtonKind::Primary).clicked()
+                && let Some(installer) = updates.installer()
+            {
+                // The installer asks this program to go itself, when it is
+                // about to put the new one in: started and then cancelled
+                // (or never started), LineMix and its cables stay.
+                if !crate::open_url(&installer.to_string_lossy()) {
+                    log::warn!("update: the installer at {} did not start", installer.display());
+                }
+            }
+        }
+        UpdateState::Failed(Failure::WrongSum) => {
+            note(ui, strings.update_wrong_sum);
+            if widgets::button(ui, strings.update_check_now, ButtonKind::Normal).clicked() {
+                updates.check();
+            }
+        }
+        UpdateState::Failed(Failure::Unreachable(_)) => {
+            note(ui, strings.update_unreachable);
+            if widgets::button(ui, strings.update_check_now, ButtonKind::Normal).clicked() {
+                updates.check();
+            }
+        }
+        UpdateState::Failed(Failure::NotKept(_)) => {
+            note(ui, strings.update_not_kept);
+            if widgets::button(ui, strings.update_check_now, ButtonKind::Normal).clicked() {
+                updates.check();
+            }
+        }
+    });
 }
 
 /// One page's name in the column at the left of the settings.
@@ -3483,6 +3683,7 @@ fn also_on(core: &Core, id: Id, strings: &Strings) -> Option<String> {
                     let which = if back { strings.switch_prev } else { strings.switch_next };
                     format!("{} ({})", switch.name, which.to_lowercase())
                 }
+                None if other == crate::config::REWIND_KEY => strings.rewind.to_lowercase(),
                 None if core.config.is_profile(other) => format!("{} «{}»", strings.profile.to_lowercase(), core.name_of(other)),
                 None => core.name_of(other),
             }

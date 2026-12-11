@@ -219,7 +219,10 @@ struct Squeeze {
     sample_rate: f32,
     auto_release: bool,
     feedback: bool,
+    /// The make-up gain as it is now, and where it is going: a new one is
+    /// glided to over a block (stepped at once, a click).
     makeup: f32,
+    makeup_to: f32,
     rms: f32,
     power: f32,
     held_db: f32,
@@ -249,6 +252,7 @@ impl Squeeze {
             auto_release: false,
             feedback: false,
             makeup: 1.0,
+            makeup_to: 1.0,
             rms: 0.0,
             power: 0.0,
             held_db: 0.0,
@@ -259,7 +263,7 @@ impl Squeeze {
         }
     }
 
-    fn configure(&mut self, band: &SplitBand, sample_rate: f32) {
+    fn configure(&mut self, band: &SplitBand, sample_rate: f32, fresh: bool) {
         self.enabled = band.enabled;
         self.threshold_db = band.threshold_db;
         self.slope = 1.0 - 1.0 / band.ratio;
@@ -275,7 +279,10 @@ impl Squeeze {
         self.rms = smoothing(band.rms_ms, sample_rate);
         // Automatic make-up: half of what full scale would lose.
         let automatic = if band.auto_makeup { -band.threshold_db * self.slope / 2.0 } else { 0.0 };
-        self.makeup = db_to_gain(band.gain_db + automatic);
+        self.makeup_to = db_to_gain(band.gain_db + automatic);
+        if fresh {
+            self.makeup = self.makeup_to;
+        }
     }
 
     fn forget(&mut self) {
@@ -351,6 +358,9 @@ impl Squeeze {
 /// compressor's.
 const AUTO_RELEASE_MS_PER_DB: f32 = super::CompressorSpec::AUTO_RELEASE_MS_PER_DB;
 
+/// How long a split takes to reach a new frequency, s.
+const CROSSOVER_GLIDE_SECONDS: f32 = 0.005;
+
 pub(crate) struct MultibandUnit {
     sample_rate: f32,
     layout: Layout,
@@ -360,6 +370,12 @@ pub(crate) struct MultibandUnit {
     /// turns the bands above it.
     align: [[[Second; CHANNELS]; MAX_SPLIT_BANDS - 1]; MAX_SPLIT_BANDS - 1],
     squeezes: [Squeeze; MAX_SPLIT_BANDS],
+    /// A split moved to a new frequency: how much its low-pass, high-pass
+    /// and all-pass coefficients change each sample, and for how many
+    /// samples more (stepped at once, the crossover rang: a click).
+    glides: [([Coefficients; 3], u32); MAX_SPLIT_BANDS - 1],
+    /// The overall gain as it is now.
+    master_now: f32,
     deepest_db: f32,
     /// The deepest reduction of each band since the window last asked.
     band_deepest_db: [f32; MAX_SPLIT_BANDS],
@@ -373,6 +389,8 @@ impl MultibandUnit {
             splits: [[Split { low: Fourth::new(), high: Fourth::new() }; CHANNELS]; MAX_SPLIT_BANDS - 1],
             align: [[[Second::new(); CHANNELS]; MAX_SPLIT_BANDS - 1]; MAX_SPLIT_BANDS - 1],
             squeezes: [Squeeze::new(); MAX_SPLIT_BANDS],
+            glides: [([[0.0; 5]; 3], 0); MAX_SPLIT_BANDS - 1],
+            master_now: 1.0,
             deepest_db: 0.0,
             band_deepest_db: [0.0; MAX_SPLIT_BANDS],
         };
@@ -381,27 +399,41 @@ impl MultibandUnit {
     }
 
     fn configure(&mut self, layout: Layout, fresh: bool) {
+        // A different number of bands is a different split altogether: it
+        // starts afresh, nothing glided.
+        let regrouped = layout.count != self.layout.count;
+        let at_once = fresh || regrouped;
+        if at_once {
+            self.master_now = db_to_gain(layout.gain_db);
+        }
         for index in 0..layout.count {
             let band = &layout.bands[index];
-            self.squeezes[index].configure(band, self.sample_rate);
-            if index + 1 < layout.count && (fresh || band.top_hz != self.layout.bands[index].top_hz) {
+            self.squeezes[index].configure(band, self.sample_rate, at_once);
+            if index + 1 < layout.count && (at_once || band.top_hz != self.layout.bands[index].top_hz) {
                 let shape = |kind: BandKind| {
                     let band = Band::new(kind, band.top_hz, 0.0, std::f32::consts::FRAC_1_SQRT_2);
                     eq::coefficients(&band, self.sample_rate as f64)
                 };
                 let (low, high, turn) = (shape(BandKind::LowPass), shape(BandKind::HighPass), shape(BandKind::AllPass));
-                for split in &mut self.splits[index] {
-                    split.low.c = low;
-                    split.high.c = high;
-                }
-                for band in &mut self.align {
-                    for filter in &mut band[index] {
-                        filter.c = turn;
+                if at_once {
+                    self.glides[index].1 = 0;
+                    for split in &mut self.splits[index] {
+                        split.low.c = low;
+                        split.high.c = high;
                     }
+                    for band in &mut self.align {
+                        for filter in &mut band[index] {
+                            filter.c = turn;
+                        }
+                    }
+                } else {
+                    let samples = (CROSSOVER_GLIDE_SECONDS * self.sample_rate).max(1.0) as u32;
+                    let step = |to: Coefficients, now: Coefficients| std::array::from_fn(|k| (to[k] - now[k]) / f64::from(samples));
+                    let split = &self.splits[index][0];
+                    self.glides[index] = ([step(low, split.low.c), step(high, split.high.c), step(turn, self.align[0][index][0].c)], samples);
                 }
             }
         }
-        let regrouped = layout.count != self.layout.count;
         self.layout = layout;
         if regrouped {
             // A different number of bands is a different split altogether.
@@ -435,10 +467,34 @@ impl Processor for MultibandUnit {
     fn run(&mut self, stereo: &mut [f32]) {
         let count = self.layout.count;
         let solo = self.layout.solo;
-        let master = db_to_gain(self.layout.gain_db);
+        let master_to = db_to_gain(self.layout.gain_db);
+        let frames = (stereo.len() / CHANNELS).max(1) as f32;
+        let master_step = (master_to - self.master_now) / frames;
+        let mut makeup_steps = [0.0f32; MAX_SPLIT_BANDS];
+        for (step, squeeze) in makeup_steps.iter_mut().zip(&self.squeezes).take(count) {
+            *step = (squeeze.makeup_to - squeeze.makeup) / frames;
+        }
         let mut deepest = self.band_deepest_db;
         let mut overall = self.deepest_db;
-        for frame in stereo.chunks_exact_mut(CHANNELS) {
+        for (frame_index, frame) in stereo.chunks_exact_mut(CHANNELS).enumerate() {
+            let master = self.master_now + master_step * (frame_index + 1) as f32;
+            for index in 0..count.saturating_sub(1) {
+                let (steps, left) = &mut self.glides[index];
+                if *left == 0 {
+                    continue;
+                }
+                *left -= 1;
+                let add = |c: &mut Coefficients, step: &Coefficients| c.iter_mut().zip(step).for_each(|(c, step)| *c += step);
+                for split in &mut self.splits[index] {
+                    add(&mut split.low.c, &steps[0]);
+                    add(&mut split.high.c, &steps[1]);
+                }
+                for band in &mut self.align {
+                    for filter in &mut band[index] {
+                        add(&mut filter.c, &steps[2]);
+                    }
+                }
+            }
             let mut rest = [frame[0], frame[1]];
             let (mut out_left, mut out_right) = (0.0f32, 0.0f32);
             for (index, deepest) in deepest.iter_mut().enumerate().take(count) {
@@ -457,6 +513,7 @@ impl Processor for MultibandUnit {
                 }
                 let (left, right) = (band[0], band[1]);
                 let squeeze = &mut self.squeezes[index];
+                squeeze.makeup += makeup_steps[index];
                 let level = left.abs().max(right.abs());
                 let gain = squeeze.gain(level);
                 squeeze.heard(level, gain);
@@ -476,6 +533,10 @@ impl Processor for MultibandUnit {
         }
         for filter in self.align.iter_mut().flatten().flatten() {
             flush(&mut filter.state);
+        }
+        self.master_now = master_to;
+        for squeeze in &mut self.squeezes[..count] {
+            squeeze.makeup = squeeze.makeup_to;
         }
         self.deepest_db = overall;
         self.band_deepest_db = deepest;

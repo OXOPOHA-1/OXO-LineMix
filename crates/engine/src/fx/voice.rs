@@ -139,27 +139,30 @@ impl VoiceCharacter {
         }
     }
 
-    /// The tone of the character: a few equaliser filters.
-    fn filters(self, rate: u32) -> Vec<Filter> {
-        let f = |kind, freq, gain, q| Filter::new(kind, freq, gain, q, rate);
-        match self {
-            VoiceCharacter::NoCharacter | VoiceCharacter::Own => Vec::new(),
-            VoiceCharacter::Woman => vec![f(BandKind::HighPass, 140.0, 0.0, 0.707), f(BandKind::Peak, 3200.0, 3.0, 1.0), f(BandKind::HighShelf, 8000.0, 3.0, 0.707)],
-            VoiceCharacter::Man => vec![f(BandKind::LowShelf, 180.0, 2.5, 0.707), f(BandKind::Peak, 2800.0, -1.5, 1.0)],
-            VoiceCharacter::Child => vec![f(BandKind::HighPass, 200.0, 0.0, 0.707), f(BandKind::Peak, 3500.0, 2.0, 1.0)],
-            VoiceCharacter::Giant => vec![f(BandKind::LowShelf, 150.0, 3.0, 0.707), f(BandKind::LowPass, 7000.0, 0.0, 0.707)],
-            VoiceCharacter::Robot => vec![f(BandKind::HighPass, 200.0, 0.0, 0.707), f(BandKind::Peak, 1500.0, 4.0, 1.2), f(BandKind::LowPass, 6000.0, 0.0, 0.707)],
-            VoiceCharacter::Alien => vec![f(BandKind::HighPass, 250.0, 0.0, 0.707), f(BandKind::Peak, 4000.0, 4.0, 1.5)],
-            VoiceCharacter::Ghost => vec![f(BandKind::HighPass, 300.0, 0.0, 0.707), f(BandKind::HighShelf, 5000.0, 3.0, 0.707)],
-            VoiceCharacter::Radio => vec![
-                f(BandKind::HighPass, 450.0, 0.0, 0.9),
-                f(BandKind::HighPass, 450.0, 0.0, 0.9),
-                f(BandKind::LowPass, 2800.0, 0.0, 0.9),
-                f(BandKind::LowPass, 2800.0, 0.0, 0.9),
-                f(BandKind::Peak, 1500.0, 4.0, 1.0),
+    /// The tone of the character, a few equaliser filters, made into `out`
+    /// (which has room for them: it runs on the sound's thread).
+    fn filters(self, rate: u32, out: &mut Vec<Filter>) {
+        type F = (BandKind, f32, f32, f32);
+        let list: &[F] = match self {
+            VoiceCharacter::NoCharacter | VoiceCharacter::Own => &[],
+            VoiceCharacter::Woman => &[(BandKind::HighPass, 140.0, 0.0, 0.707), (BandKind::Peak, 3200.0, 3.0, 1.0), (BandKind::HighShelf, 8000.0, 3.0, 0.707)],
+            VoiceCharacter::Man => &[(BandKind::LowShelf, 180.0, 2.5, 0.707), (BandKind::Peak, 2800.0, -1.5, 1.0)],
+            VoiceCharacter::Child => &[(BandKind::HighPass, 200.0, 0.0, 0.707), (BandKind::Peak, 3500.0, 2.0, 1.0)],
+            VoiceCharacter::Giant => &[(BandKind::LowShelf, 150.0, 3.0, 0.707), (BandKind::LowPass, 7000.0, 0.0, 0.707)],
+            VoiceCharacter::Robot => &[(BandKind::HighPass, 200.0, 0.0, 0.707), (BandKind::Peak, 1500.0, 4.0, 1.2), (BandKind::LowPass, 6000.0, 0.0, 0.707)],
+            VoiceCharacter::Alien => &[(BandKind::HighPass, 250.0, 0.0, 0.707), (BandKind::Peak, 4000.0, 4.0, 1.5)],
+            VoiceCharacter::Ghost => &[(BandKind::HighPass, 300.0, 0.0, 0.707), (BandKind::HighShelf, 5000.0, 3.0, 0.707)],
+            VoiceCharacter::Radio => &[
+                (BandKind::HighPass, 450.0, 0.0, 0.9),
+                (BandKind::HighPass, 450.0, 0.0, 0.9),
+                (BandKind::LowPass, 2800.0, 0.0, 0.9),
+                (BandKind::LowPass, 2800.0, 0.0, 0.9),
+                (BandKind::Peak, 1500.0, 4.0, 1.0),
             ],
-            VoiceCharacter::Anonymous => vec![f(BandKind::LowShelf, 140.0, 4.0, 0.707), f(BandKind::LowPass, 6000.0, 0.0, 0.707)],
-        }
+            VoiceCharacter::Anonymous => &[(BandKind::LowShelf, 140.0, 4.0, 0.707), (BandKind::LowPass, 6000.0, 0.0, 0.707)],
+        };
+        out.clear();
+        out.extend(list.iter().map(|&(kind, freq, gain, q)| Filter::new(kind, freq, gain, q, rate)));
     }
 }
 
@@ -172,6 +175,22 @@ pub const MAX_VOICE_SHIFT: f32 = 12.0;
 pub const MAX_VOICE_FORMANT: f32 = 0.3;
 /// The slowest autotune gets to a note, ms.
 pub const MAX_TUNE_SPEED_MS: f32 = 400.0;
+/// The strength at which autotune pulls the voice all the way to the note
+/// (at the speed set); stronger, it gets there faster. (Pulled the way by
+/// the strength alone, its full strength was a gentle touch, near the
+/// third of other autotunes.)
+pub const TUNE_FULL_PULL: f32 = 0.3;
+/// The most autotune's strength goes to: past 1 (where it lands on the
+/// notes at once) it is made harder up to 2, and past 2 the steps grow:
+/// fewer notes to land on, so the voice jumps further, see
+/// [`VoiceSpec::tune`].
+pub const MAX_TUNE: f32 = 5.0;
+/// Where the steps grow, strength: from the key's notes to its pentatonic,
+/// to the notes of its chord, to its root and fifth. (In speech the voice
+/// moves by a semitone or two within a syllable: landed on every note of a
+/// key, it hardly changes, and the autotune was all but unheard however
+/// strong.)
+const TUNE_STEPS: [f32; 3] = [2.5, 3.5, 4.5];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,8 +206,13 @@ pub struct VoiceSpec {
     /// Plain pitch, semitones: the whole voice higher or lower, its timbre
     /// with it, before any character.
     pub pitch: f32,
-    /// Autotune: how much of the way to the nearest note of the key the
-    /// voice is pulled, 0 (none) to 1.
+    /// Autotune's strength, 0 (none) to 1: up to [`TUNE_FULL_PULL`] the
+    /// voice is pulled more and more of the way to the nearest note of the
+    /// key, at the speed below; past it, all the way and ever faster, until
+    /// at 1 it lands on the note at once: the hard, robotic sound. Up to 2
+    /// it is made harder still: the note is chosen from the voice as it is
+    /// and left sooner, so the tune goes in clean steps. Up to
+    /// [`MAX_TUNE`] the steps grow (see [`TUNE_STEPS`]).
     pub tune: f32,
     /// The key: 0 is C, 11 B; below 0, every note (no key).
     pub tune_key: i32,
@@ -211,20 +235,49 @@ impl VoiceSpec {
         let shift = if self.shift.is_finite() { self.shift.clamp(-MAX_VOICE_SHIFT, MAX_VOICE_SHIFT) } else { 0.0 };
         let formant = if self.formant.is_finite() { self.formant.clamp(-MAX_VOICE_FORMANT, MAX_VOICE_FORMANT) } else { 0.0 };
         let pitch = if self.pitch.is_finite() { self.pitch.clamp(-MAX_SEMITONES, MAX_SEMITONES) } else { 0.0 };
-        let tune = if self.tune.is_finite() { self.tune.clamp(0.0, 1.0) } else { 0.0 };
+        let tune = if self.tune.is_finite() { self.tune.clamp(0.0, MAX_TUNE) } else { 0.0 };
         let tune_key = if (0..12).contains(&self.tune_key) { self.tune_key } else { -1 };
         let tune_speed_ms = if self.tune_speed_ms.is_finite() { self.tune_speed_ms.clamp(0.0, MAX_TUNE_SPEED_MS) } else { 20.0 };
         Self { character: self.character, amount, shift, formant, pitch, tune, tune_key, tune_minor: self.tune_minor, tune_speed_ms }
     }
 
+    /// How far of the way to the note autotune pulls (0 to 1), and how long
+    /// it takes to get there, s: see [`VoiceSpec::tune`].
+    pub fn tune_pull(&self) -> (f32, f32) {
+        let spec = self.sanitised();
+        let share = (spec.tune / TUNE_FULL_PULL).min(1.0);
+        let faster = ((1.0 - spec.tune) / (1.0 - TUNE_FULL_PULL)).clamp(0.0, 1.0);
+        (share, spec.tune_speed_ms / 1000.0 * faster * faster)
+    }
+
+    /// How much harder than landing on the notes autotune is, 0 to 1.
+    pub fn tune_hardness(&self) -> f32 {
+        (self.sanitised().tune - 1.0).clamp(0.0, 1.0)
+    }
+
     /// The notes autotune pulls to: a bit for each of the twelve, C first.
     fn tune_notes(&self) -> u16 {
         let spec = self.sanitised();
-        if spec.tune_key < 0 {
-            return 0x0fff;
-        }
-        let steps: [u32; 7] = if spec.tune_minor { [0, 2, 3, 5, 7, 8, 10] } else { [0, 2, 4, 5, 7, 9, 11] };
-        steps.iter().fold(0u16, |notes, step| notes | 1 << ((spec.tune_key as u32 + step) % 12))
+        // How far past 2 the strength is: 0 the key's notes, then the
+        // pentatonic, the chord, the root and fifth.
+        let stage = TUNE_STEPS.iter().filter(|from| spec.tune >= **from).count();
+        let steps: &[u32] = match (spec.tune_key >= 0, spec.tune_minor, stage) {
+            // No key: every note, then even steps of two, three, four
+            // semitones.
+            (false, _, 0) => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            (false, _, 1) => &[0, 2, 4, 6, 8, 10],
+            (false, _, 2) => &[0, 3, 6, 9],
+            (false, _, _) => &[0, 4, 8],
+            (true, false, 0) => &[0, 2, 4, 5, 7, 9, 11],
+            (true, true, 0) => &[0, 2, 3, 5, 7, 8, 10],
+            (true, false, 1) => &[0, 2, 4, 7, 9],
+            (true, true, 1) => &[0, 3, 5, 7, 10],
+            (true, false, 2) => &[0, 4, 7],
+            (true, true, 2) => &[0, 3, 7],
+            (true, _, _) => &[0, 7],
+        };
+        let root = spec.tune_key.max(0) as u32;
+        steps.iter().fold(0u16, |notes, step| notes | 1 << ((root + step) % 12))
     }
 
     /// Whether plain pitch is moved.
@@ -276,6 +329,9 @@ impl Filter {
     }
 }
 
+/// The most filters a character's tone is made of.
+const MOST_FILTERS: usize = 5;
+
 pub(crate) struct VoiceUnit {
     rate: u32,
     spec: VoiceSpec,
@@ -286,6 +342,13 @@ pub(crate) struct VoiceUnit {
     reworked: Psola,
     below: Psola,
     filters: Vec<Filter>,
+    /// The character the filters were made for: made again only when it
+    /// changes (made again at every turn of any knob, their memory was
+    /// lost each time, a click).
+    filters_for: Option<VoiceCharacter>,
+    /// How much of the character is heard, as it is now: a new amount is
+    /// glided to over a block.
+    amount_now: f32,
     ring_phase: f32,
     wobble_phase: f32,
     /// The short echo's memory and where it is.
@@ -319,7 +382,9 @@ impl VoiceUnit {
             below: Psola::new(rate),
             plain: widest,
             reworked,
-            filters: Vec::new(),
+            filters: Vec::with_capacity(MOST_FILTERS),
+            filters_for: None,
+            amount_now: f32::NAN,
             ring_phase: 0.0,
             wobble_phase: 0.0,
             echo: [vec![0.0; (rate / 20) as usize + 2], vec![0.0; (rate / 20) as usize + 2]],
@@ -344,9 +409,16 @@ impl VoiceUnit {
         self.reworked.shape(recipe.evening, recipe.interpolate, recipe.floor, recipe.floor_strength, recipe.hold);
         self.below.set(pitch * 2f32.powf(-recipe.below / 12.0), formant * 0.9, 0.0);
         let notes = if spec.tune > 0.0 { spec.tune_notes() } else { 0 };
-        self.reworked.tune(spec.tune, notes, spec.tune_speed_ms / 1000.0);
-        self.below.tune(spec.tune, notes, spec.tune_speed_ms / 1000.0);
-        self.filters = spec.character.filters(self.rate);
+        let (share, speed) = spec.tune_pull();
+        self.reworked.tune(share, notes, speed);
+        self.below.tune(share, notes, speed);
+        let hardness = spec.tune_hardness();
+        self.reworked.tune_hardness(hardness);
+        self.below.tune_hardness(hardness);
+        if self.filters_for != Some(spec.character) {
+            spec.character.filters(self.rate, &mut self.filters);
+            self.filters_for = Some(spec.character);
+        }
         self.recipe = recipe;
         self.plain.apply(&Effect::Pitch(PitchSpec { semitones: spec.pitch, mix: 1.0, window_ms: PITCH_WINDOW_MS }));
     }
@@ -403,7 +475,13 @@ impl Processor for VoiceUnit {
         let echo_len = self.echo[0].len();
         let echo_back = ((recipe.echo * rate) as usize).clamp(1, echo_len - 1);
         let dry_len = self.dry[0].len();
+        let frames = (stereo.len() / CHANNELS).max(1);
+        if !self.amount_now.is_finite() {
+            self.amount_now = spec.amount;
+        }
+        let amount_step = (spec.amount - self.amount_now) / frames as f32;
         for (index, frame) in stereo.chunks_exact_mut(CHANNELS).enumerate() {
+            let amount = self.amount_now + amount_step * (index + 1) as f32;
             let ring = (std::f32::consts::TAU * self.ring_phase).sin();
             let wobble = 1.0 - recipe.wobble_depth * (0.5 + 0.5 * (std::f32::consts::TAU * self.wobble_phase).sin());
             for (channel, sample) in frame.iter_mut().enumerate() {
@@ -436,13 +514,14 @@ impl Processor for VoiceUnit {
                     wet = (wet * recipe.drive).tanh() / recipe.drive.tanh();
                 }
                 wet *= wobble * recipe.makeup;
-                *sample = dry * (1.0 - spec.amount) + wet * spec.amount;
+                *sample = dry * (1.0 - amount) + wet * amount;
             }
             self.dry_at = (self.dry_at + 1) % dry_len;
             self.echo_at = (self.echo_at + 1) % echo_len;
             self.ring_phase = (self.ring_phase + recipe.ring_hz / rate).fract();
             self.wobble_phase = (self.wobble_phase + recipe.wobble_hz / rate).fract();
         }
+        self.amount_now = spec.amount;
     }
 
     fn clear(&mut self) {
@@ -466,6 +545,52 @@ impl Processor for VoiceUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autotune_at_full_strength_lands_on_the_notes_and_a_third_pulls_softly() {
+        // Full strength was a pull all the way in 20 ms: a vibrato voice kept
+        // half its swing, a gentle touch. Now that is about a third, and full
+        // strength lands on the notes at once, whatever the speed.
+        use super::super::psola::tests::{off_the_notes, sung_line};
+        let rate = 48_000;
+        let input = sung_line(rate);
+        let off = |tune: f32| {
+            let mut unit = VoiceUnit::new(rate);
+            unit.apply(&Effect::Voice(VoiceSpec { tune, ..VoiceSpec::default() }));
+            let mut audio = input.clone();
+            for block in audio.chunks_mut(480 * CHANNELS) {
+                unit.run(block);
+            }
+            off_the_notes(&audio.iter().step_by(CHANNELS).copied().collect::<Vec<_>>(), rate)
+        };
+        let (full, third, sixth) = (off(1.0), off(TUNE_FULL_PULL), off(TUNE_FULL_PULL / 2.0));
+        assert!(full < 2.0, "full strength: {full:.1} cents off");
+        assert!(third > 8.0 && third < 18.0, "a third: {third:.1} cents off");
+        assert!(sixth > third && sixth < 28.0, "a sixth: {sixth:.1} cents off");
+        let (share, speed) = VoiceSpec { tune: 0.65, ..VoiceSpec::default() }.tune_pull();
+        assert_eq!(share, 1.0);
+        assert!((speed - 0.005).abs() < 1e-4, "{speed}");
+    }
+
+    #[test]
+    fn past_two_hundred_percent_the_steps_grow() {
+        // C major: every note of the key up to 250%, then its pentatonic,
+        // its chord, and at 500% the root and fifth alone; with no key,
+        // even steps of one, two, three and four semitones.
+        let notes = |tune: f32, tune_key: i32| {
+            let spec = VoiceSpec { tune, tune_key, ..VoiceSpec::default() };
+            (0..12).filter(|n| spec.tune_notes() & (1 << n) != 0).collect::<Vec<u32>>()
+        };
+        assert_eq!(notes(2.0, 0), [0, 2, 4, 5, 7, 9, 11]);
+        assert_eq!(notes(3.0, 0), [0, 2, 4, 7, 9]);
+        assert_eq!(notes(4.0, 0), [0, 4, 7]);
+        assert_eq!(notes(5.0, 0), [0, 7]);
+        assert_eq!(notes(5.0, 2), [2, 9]);
+        assert_eq!(notes(2.0, -1).len(), 12);
+        assert_eq!(notes(3.0, -1), [0, 2, 4, 6, 8, 10]);
+        assert_eq!(notes(5.0, -1), [0, 4, 8]);
+        assert_eq!(VoiceSpec { tune: 9.0, ..VoiceSpec::default() }.sanitised().tune, MAX_TUNE);
+    }
 
     #[test]
     fn a_part_woken_again_starts_from_silence_not_from_old_sound() {

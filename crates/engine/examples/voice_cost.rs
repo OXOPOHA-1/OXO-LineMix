@@ -22,7 +22,7 @@ fn main() {
             .collect();
         for (name, spec) in cases {
             let shared = ChainShared::new();
-            shared.set(&ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Voice(spec), key_id: 0, key: None, key_mode: Default::default() }] });
+            shared.set(&ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Voice(spec), key_id: 0, key: None, key_mode: Default::default() }]));
             let mut state = ChainState::new(rate);
             state.prepare(&shared);
             let block = (rate / 100) as usize * 2;

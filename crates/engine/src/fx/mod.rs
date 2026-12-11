@@ -21,6 +21,7 @@
 //! Every effect is written in terms of time (milliseconds, Hz), not samples,
 //! and runs at whatever rate its stream has. Nothing here resamples.
 
+mod amp;
 mod analyser;
 mod convolve;
 mod declick;
@@ -30,35 +31,46 @@ mod dynamics;
 mod eel;
 mod eq;
 mod level;
+mod modulation;
+mod reverb;
+mod strip;
 mod multiband;
 mod oversample;
 mod pitch;
 mod psola;
 mod voice;
+mod voice_synth;
 mod script;
 pub(crate) mod soundboard;
 mod spectral;
 mod stereo;
 mod stft;
+mod true_peak;
+mod k_weight;
 
 use std::collections::VecDeque;
 use std::mem::{Discriminant, discriminant};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+pub use amp::{AmpChannel, AmpPreset, AmpSpec, Cabinet as AmpCabinet, Circuit as AmpCircuit, ChannelKnobs as AmpChannelKnobs};
 pub use analyser::{SPECTRUM_BANDS, SPECTRUM_FROM_HZ, spectrum_band_hz};
-pub use convolve::{ConvolveSpec, ImpulseStatus, MAX_IMPULSE_SECONDS, impulse_status};
+pub use convolve::{ConvolveSpec, ImpulseStatus, MAX_IMPULSE_SECONDS, impulse_outline, impulse_status};
 pub use declick::DeclickSpec;
 pub use delay::{DelaySpec, MAX_DELAY_MS};
 pub use pitch::{MAX_SEMITONES, MAX_WINDOW_MS, MIN_WINDOW_MS, PitchSpec};
-pub use voice::{MAX_TUNE_SPEED_MS, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, VoiceCharacter, VoiceSpec};
+pub use voice::{MAX_TUNE, MAX_TUNE_SPEED_MS, TUNE_FULL_PULL, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, VoiceCharacter, VoiceSpec};
 pub use denoise::{DenoiseSpec, PRINT_POINTS, PRINT_SECONDS, PRINT_STEP_HZ};
 pub use dynamics::{CompressorSpec, GateSpec, LimiterSpec, MAX_LOOKAHEAD_MS, MAX_PRECOMP_MS};
 pub use level::{EchoSpec, LevellerSpec, MAX_ECHO_MS, MAX_FEEDBACK, MAX_TAPS, Tap};
+pub use modulation::{ModulationMode, ModulationPreset, ModulationSpec, ChorusKnobs, FlangerKnobs, PhaserKnobs, EnsembleKnobs, TremoloKnobs};
+pub use voice_synth::{NoteSource, WobbleFollow, VoiceSynthMode, VoiceSynthPreset, VoiceSynthSpec, VocoderKnobs, FollowerKnobs, VocoderCarrier, SynthWave};
+pub use reverb::{ReverbPreset, ReverbSpec};
+pub use strip::{FitMode, MAX_AIR_DB, MAX_BODY_DB, MAX_LOW_CUT_HZ, MAX_STRIP_GAIN_DB, MAX_TONE_DB, StripPreset, StripSpec, FIT_BANDS};
 pub use multiband::{MAX_SPLIT_BANDS, MIN_SPLIT_BANDS, MultibandSpec, SplitBand};
 pub use script::{MAX_SLIDERS, ScriptInfo, ScriptSpec, SliderInfo, script_info, script_problem};
 pub use soundboard::{
@@ -80,7 +92,7 @@ use crate::pipe::Meter;
 use crate::plugin::PluginSpec;
 
 /// Most effects one chain can hold.
-pub const MAX_EFFECTS: usize = 12;
+pub const MAX_EFFECTS: usize = 32;
 
 /// One effect and its settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -98,6 +110,12 @@ pub enum Effect {
     Leveller(LevellerSpec),
     /// Repeats the sound after a delay.
     Echo(EchoSpec),
+    /// Sweeps delays, phase or level to give a sustained sound movement.
+    Modulation(ModulationSpec),
+    /// Adds the early reflections and fading tail of a room or hall.
+    Reverb(ReverbSpec),
+    /// A mono guitar rig with a pedal, two valve channels and a speaker cabinet.
+    Amp(AmpSpec),
     /// Holds the whole line back, up to seconds: to keep it in step with a
     /// picture or another line.
     Delay(DelaySpec),
@@ -113,6 +131,11 @@ pub enum Effect {
     Pitch(PitchSpec),
     /// The voice made into a character's: a woman's, a robot's, a radio's.
     Voice(VoiceSpec),
+    /// Plays a synthesizer with the pitch or the syllables of a voice.
+    VoiceSynth(VoiceSynthSpec),
+    /// A channel strip: a voice from any microphone brought to a studio
+    /// finish (voicing, a tube, an optical compressor).
+    Strip(StripSpec),
     /// A drawn curve over the spectrum: equaliser, gate or compressor.
     Spectral(SpectralSpec),
     /// Sounds as if passed through a room, a cabinet or a measured filter.
@@ -136,13 +159,20 @@ impl Effect {
             | Effect::Plugin(_)
             | Effect::Leveller(_)
             | Effect::Echo(_)
+            | Effect::Modulation(_)
+            | Effect::VoiceSynth(_)
+            | Effect::Reverb(_)
             | Effect::Stereo(_)
+            // Its filters answer at once: they hold nothing back.
+            | Effect::Strip(_)
             // What a script adds is only known once it runs.
             | Effect::Script(_)
             | Effect::Soundboard(_) => 0.0,
+            // The settings window uses 48 kHz. The running chain uses its actual stream rate.
+            Effect::Amp(_) => amp::LATENCY as f32 / 48.0,
             Effect::Gate(spec) => spec.sanitised().lookahead_ms,
             Effect::Compressor(spec) => spec.sanitised().latency_ms(),
-            Effect::Limiter(spec) => spec.sanitised().lookahead_ms,
+            Effect::Limiter(spec) => spec.latency_ms(),
             // Both work on the same frames.
             Effect::Denoise(_) => denoise::LATENCY_MS,
             Effect::Spectral(spec) => spec.latency_ms(),
@@ -203,35 +233,67 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(from = "SavedChain<Box<Slot>, serde_json::Value>")]
 pub struct ChainSpec {
-    #[serde(default, deserialize_with = "readable_slots")]
     pub slots: Vec<Slot>,
+    // A newer version may understand these slots, so keep each one with
+    // its original position until the chain is saved again.
+    unreadable_slots: Vec<(usize, serde_json::Value)>,
 }
 
-/// Reads the effects of a chain, leaving out any it cannot make sense of.
-///
-/// A file written by a newer version may name an effect this one does not
-/// have. Losing that one effect is better than refusing the whole
-/// configuration over it.
-fn readable_slots<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<Slot>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Read {
-        Known(Box<Slot>),
-        Unknown(serde::de::IgnoredAny),
+#[derive(Serialize, Deserialize)]
+struct SavedChain<Known, Unreadable> {
+    #[serde(default = "Vec::new")]
+    slots: Vec<SavedSlot<Known, Unreadable>>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SavedSlot<Known, Unreadable> {
+    Known(Known),
+    Unreadable(Unreadable),
+}
+
+impl From<SavedChain<Box<Slot>, serde_json::Value>> for ChainSpec {
+    fn from(saved: SavedChain<Box<Slot>, serde_json::Value>) -> Self {
+        let mut chain = Self::default();
+        for (position, slot) in saved.slots.into_iter().enumerate() {
+            match slot {
+                SavedSlot::Known(slot) => chain.slots.push(*slot),
+                // A slot with a key written twice does not read, but what
+                // is kept of it holds the key once: saved, it would read on
+                // the next start, and an effect nothing had looked at (a
+                // plugin out of somebody's file) would come alive. What
+                // reads as it is kept is a slot from the start.
+                SavedSlot::Unreadable(value) => match Slot::deserialize(&value) {
+                    Ok(slot) => chain.slots.push(slot),
+                    Err(_) => chain.unreadable_slots.push((position, value)),
+                },
+            }
+        }
+        chain
     }
-    let read = Vec::<Read>::deserialize(deserializer)?;
-    Ok(read
-        .into_iter()
-        .filter_map(|slot| match slot {
-            Read::Known(slot) => Some(*slot),
-            Read::Unknown(_) => None,
-        })
-        .collect())
+}
+
+impl Serialize for ChainSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut slots = Vec::with_capacity(self.slots.len() + self.unreadable_slots.len());
+        let mut known = self.slots.iter().map(SavedSlot::Known);
+        for (position, value) in &self.unreadable_slots {
+            slots.extend(known.by_ref().take(position - slots.len()));
+            slots.push(SavedSlot::Unreadable(value));
+        }
+        slots.extend(known);
+        SavedChain { slots }.serialize(serializer)
+    }
 }
 
 impl ChainSpec {
+    pub fn from_slots(slots: Vec<Slot>) -> Self {
+        Self { slots, ..Self::default() }
+    }
+
     /// Whether any effect is switched on.
     pub fn is_active(&self) -> bool {
         self.slots.iter().any(|slot| slot.enabled)
@@ -242,10 +304,20 @@ impl ChainSpec {
         self.slots.iter().filter(|slot| slot.enabled).map(|slot| slot.effect.latency_ms()).sum()
     }
 
+    /// Forget the slots kept only for a version that may understand them.
+    /// For a chain out of somebody's file: nothing of it that cannot be
+    /// looked at here is taken in.
+    pub fn drop_unreadable(&mut self) {
+        self.unreadable_slots.clear();
+    }
+
     /// An id no slot of this chain uses yet.
     pub fn free_id(&self) -> u64 {
+        // A slot kept for a later version has its id too: that version
+        // would find two slots under one id and drop the newer one.
+        let kept = self.unreadable_slots.iter().filter_map(|(_, value)| value.get("id")?.as_u64());
         // A hand-edited file could hold the largest id there is.
-        self.slots.iter().map(|slot| slot.id).max().unwrap_or(0).saturating_add(1)
+        self.slots.iter().map(|slot| slot.id).chain(kept).max().unwrap_or(0).saturating_add(1)
     }
 
     /// The first equaliser in the chain, if there is one.
@@ -323,12 +395,17 @@ fn build(effect: &Effect, sample_rate: u32) -> Box<dyn Processor> {
         Effect::Multiband(_) => Box::new(multiband::MultibandUnit::new(sample_rate)),
         Effect::Leveller(_) => Box::new(level::LevellerUnit::new(sample_rate)),
         Effect::Echo(_) => Box::new(level::EchoUnit::new(sample_rate)),
+        Effect::Amp(_) => Box::new(amp::AmpUnit::new(sample_rate)),
+        Effect::Modulation(_) => Box::new(modulation::ModulationUnit::new(sample_rate)),
+        Effect::Reverb(_) => Box::new(reverb::ReverbUnit::new(sample_rate)),
         Effect::Delay(_) => Box::new(delay::DelayUnit::new(sample_rate)),
         Effect::Limiter(_) => Box::new(dynamics::LimiterUnit::new(sample_rate)),
         Effect::Denoise(_) => Box::new(denoise::DenoiseUnit::new(sample_rate)),
         Effect::Declick(_) => Box::new(declick::DeclickUnit::new(sample_rate)),
         Effect::Pitch(_) => Box::new(pitch::PitchUnit::new(sample_rate)),
         Effect::Voice(_) => Box::new(voice::VoiceUnit::new(sample_rate)),
+        Effect::VoiceSynth(_) => Box::new(voice_synth::VoiceSynthUnit::new(sample_rate)),
+        Effect::Strip(_) => Box::new(strip::StripUnit::new(sample_rate)),
         Effect::Stereo(_) => Box::new(stereo::StereoUnit::new(sample_rate)),
         Effect::Spectral(_) => Box::new(spectral::SpectralUnit::new(sample_rate)),
         Effect::Convolve(_) => Box::new(convolve::ConvolveUnit::new(sample_rate)),
@@ -340,8 +417,8 @@ fn build(effect: &Effect, sample_rate: u32) -> Box<dyn Processor> {
 
 /// Levels an effect measures for its own window: peaks going in and coming
 /// out, and the reduction in each band of a multiband compressor. Each is
-/// the largest since the window last looked; 0 where the effect does not
-/// measure it.
+/// the largest since the window last looked (the two pitches are the
+/// latest, not the largest); 0 where the effect does not measure it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Readings {
     /// Peak level going in, as a linear amplitude (1 = full scale).
@@ -353,6 +430,9 @@ pub struct Readings {
     /// The level a gate decides by, after its detector's filters and
     /// averaging, as a linear amplitude.
     pub detector: f32,
+    /// The pitch a voice synth hears and the one it plays, Hz (0: none).
+    pub heard_hz: f32,
+    pub played_hz: f32,
 }
 
 /// The [`Readings`] of one slot, written by the audio thread and taken by
@@ -363,6 +443,10 @@ struct ReadingMeters {
     output: Meter,
     bands: [Meter; MAX_SPLIT_BANDS],
     detector: Meter,
+    /// The pitches as they are now, not their highest since the last look
+    /// (a meter keeps the highest: right for a level, wrong for a note).
+    heard_hz: AtomicU32,
+    played_hz: AtomicU32,
 }
 
 impl ReadingMeters {
@@ -373,6 +457,8 @@ impl ReadingMeters {
             meter.report(value);
         }
         self.detector.report(readings.detector);
+        self.heard_hz.store(readings.heard_hz.to_bits(), Ordering::Relaxed);
+        self.played_hz.store(readings.played_hz.to_bits(), Ordering::Relaxed);
     }
 
     fn take(&self) -> Readings {
@@ -381,6 +467,8 @@ impl ReadingMeters {
             output: self.output.take(),
             bands: std::array::from_fn(|band| self.bands[band].take()),
             detector: self.detector.take(),
+            heard_hz: f32::from_bits(self.heard_hz.swap(0, Ordering::Relaxed)),
+            played_hz: f32::from_bits(self.played_hz.swap(0, Ordering::Relaxed)),
         }
     }
 }
@@ -423,10 +511,12 @@ pub struct ChainShared {
     findings: Mutex<Vec<Finding>>,
     /// The live spectrum of the watched slot, by slot position.
     spectra: [[Meter; SPECTRUM_BANDS]; MAX_EFFECTS],
-    /// The slot whose window is open, plus one (0 = none), and until when
-    /// on [`clock_ms`] that holds.
-    watched: AtomicU64,
-    watched_until: AtomicU64,
+    /// The slots whose windows are open, each plus one (0 = none), and until
+    /// when on [`clock_ms`] each holds. A place for every slot: with one
+    /// place for the chain, two windows open side by side took it from each
+    /// other at every frame and only one of them moved.
+    watched: [AtomicU64; MAX_EFFECTS],
+    watched_until: [AtomicU64; MAX_EFFECTS],
     /// Keys and clicks for soundboards, newest last, numbered; see `pad`.
     pad_events: Mutex<VecDeque<PadEvent>>,
     pad_serial: AtomicU64,
@@ -471,8 +561,8 @@ impl ChainShared {
             readings: std::array::from_fn(|_| ReadingMeters::default()),
             findings: Mutex::new(Vec::with_capacity(MAX_EFFECTS)),
             spectra: std::array::from_fn(|_| std::array::from_fn(|_| Meter::default())),
-            watched: AtomicU64::new(0),
-            watched_until: AtomicU64::new(0),
+            watched: std::array::from_fn(|_| AtomicU64::new(0)),
+            watched_until: std::array::from_fn(|_| AtomicU64::new(0)),
             pad_events: Mutex::new(VecDeque::with_capacity(PAD_EVENTS)),
             pad_serial: AtomicU64::new(0),
             pad_playing: Mutex::new((Vec::with_capacity(4 * PAD_EVENTS), 0)),
@@ -505,14 +595,25 @@ impl ChainShared {
     /// The window of the effect in slot `slot` (its id) is open and draws a
     /// live spectrum. Lasts half a second; call it while drawing.
     pub fn watch_spectrum(&self, slot: u64) {
-        self.watched.store(slot.wrapping_add(1), Ordering::Relaxed);
-        self.watched_until.store(clock_ms() + WATCH_MS, Ordering::Relaxed);
+        let wanted = slot.wrapping_add(1);
+        // The place it has already, or else the one let go of longest ago
+        // (one never taken first of all).
+        let place = (0..MAX_EFFECTS)
+            .find(|place| self.watched[*place].load(Ordering::Relaxed) == wanted)
+            .or_else(|| (0..MAX_EFFECTS).min_by_key(|place| self.watched_until[*place].load(Ordering::Relaxed)))
+            .unwrap_or(0);
+        self.watched[place].store(wanted, Ordering::Relaxed);
+        self.watched_until[place].store(clock_ms() + WATCH_MS, Ordering::Relaxed);
     }
 
-    /// The slot whose window wants a spectrum right now, if any.
-    fn watched_slot(&self) -> Option<u64> {
-        let slot = self.watched.load(Ordering::Relaxed);
-        (slot != 0 && clock_ms() < self.watched_until.load(Ordering::Relaxed)).then(|| slot - 1)
+    /// The slots whose windows want a spectrum right now.
+    fn watched_slots(&self) -> [Option<u64>; MAX_EFFECTS] {
+        // The clock is read only if some window has asked at all.
+        let mut now = None;
+        std::array::from_fn(|place| {
+            let slot = self.watched[place].load(Ordering::Relaxed);
+            (slot != 0 && *now.get_or_insert_with(clock_ms) < self.watched_until[place].load(Ordering::Relaxed)).then(|| slot - 1)
+        })
     }
 
     /// Take the live spectrum of the effect at slot position `index` into
@@ -539,6 +640,10 @@ impl ChainShared {
 
     /// Replace the setting. Cheap to call repeatedly with the same value.
     pub fn set(&self, spec: &ChainSpec) {
+        // What an effect needs once, worked out here, off the audio thread.
+        if spec.slots.iter().any(|slot| matches!(slot.effect, Effect::Amp(_))) {
+            amp::warm();
+        }
         let mut current = self.spec.lock();
         if *current != *spec {
             current.clone_from(spec);
@@ -556,6 +661,12 @@ impl ChainShared {
     pub fn take_reduction(&self, out: &mut Vec<f32>) {
         out.clear();
         out.extend(self.reduction.iter().map(Meter::take));
+    }
+
+    /// How many times an effect of this chain broke (put out something
+    /// that is not sound) and was started again.
+    pub fn repairs(&self) -> u64 {
+        self.repaired.load(Ordering::Relaxed)
     }
 
     /// The delay the chain adds as it runs, in milliseconds, with what
@@ -795,7 +906,7 @@ impl ChainState {
                 }
             }
         }
-        let watched = shared.watched_slot();
+        let watched = shared.watched_slots();
         // How long the block lasts, for the load of each effect.
         let block_ns = (stereo.len() / crate::dsp::CHANNELS) as u64 * 1_000_000_000 / u64::from(self.sample_rate.max(1));
         // The delay as it really is, for the window: a plugin's own is
@@ -814,12 +925,11 @@ impl ChainState {
         {
             if unit.enabled || unit.fading > 0 {
                 let fading = unit.fading > 0;
-                if fading {
-                    before.clear();
-                    before.extend_from_slice(stereo);
-                }
+                // What came in, kept for a fade and for an effect that breaks.
+                before.clear();
+                before.extend_from_slice(stereo);
                 let started = Instant::now();
-                let watch = watched == Some(unit.id);
+                let watch = watched.contains(&Some(unit.id));
                 if watch != unit.watched {
                     unit.watched = watch;
                     unit.processor.watch(watch);
@@ -830,12 +940,17 @@ impl ChainState {
                 // thrown by a jump in what came in) starts again from
                 // nothing at once, rather than staying broken until it is
                 // switched off and on.
-                if stereo.iter().any(|sample| !sample.is_finite() || sample.abs() > BROKEN) {
+                // The block passes as it came, rather than as a hole of
+                // silence, and the effect fades back in as when switched on.
+                let broken = stereo.iter().any(|sample| !sample.is_finite() || sample.abs() > BROKEN);
+                if broken {
                     unit.processor.clear();
-                    stereo.fill(0.0);
+                    stereo.copy_from_slice(&before[..stereo.len()]);
                     shared.repaired.fetch_add(1, Ordering::Relaxed);
-                }
-                if fading {
+                    if unit.enabled {
+                        unit.fading = switch_frames;
+                    }
+                } else if fading {
                     unit.fading = blend(stereo, before, unit.fading, switch_frames, unit.enabled);
                 }
                 if let Some(name) = tap {
@@ -919,7 +1034,7 @@ mod tests {
         // every few blocks over a steady tone: the sound may change its
         // level, but from one sample to the next it never jumps.
         let lift = Effect::Eq(EqSpec { enabled: true, preamp_db: 12.0, ..EqSpec::default() });
-        let mut spec = ChainSpec { slots: vec![slot(1, lift)] };
+        let mut spec = ChainSpec::from_slots(vec![slot(1, lift)]);
         let shared = ChainShared::new();
         shared.set(&spec);
         let mut state = ChainState::new(48_000);
@@ -953,7 +1068,7 @@ mod tests {
     fn each_effect_says_how_hard_it_works_and_only_while_it_runs() {
         let shared = ChainShared::new();
         let echo = Effect::Echo(EchoSpec { taps: vec![Tap::default()], ..EchoSpec::default() });
-        shared.set(&ChainSpec { slots: vec![slot(1, echo), Slot { id: 2, enabled: false, effect: Effect::Eq(EqSpec::default()), key_id: 0, key: None, key_mode: Default::default() }] });
+        shared.set(&ChainSpec::from_slots(vec![slot(1, echo), Slot { id: 2, enabled: false, effect: Effect::Eq(EqSpec::default()), key_id: 0, key: None, key_mode: Default::default() }]));
         let mut state = ChainState::new(48000);
         state.prepare(&shared);
         let mut audio = vec![0.1f32; 480 * 2];
@@ -981,10 +1096,26 @@ mod tests {
     }
 
     #[test]
+    fn an_effect_that_breaks_lets_the_sound_through_and_fades_back() {
+        // A block an effect broke (past 64 times full scale here) was
+        // silenced: a hole. It passes as it came instead.
+        let shared = ChainShared::new();
+        let wild = Effect::Eq(EqSpec { enabled: true, preamp_db: 30.0, bands: vec![crate::fx::eq::Band::peak(1000.0, 30.0)], ..EqSpec::default() });
+        shared.set(&ChainSpec::from_slots(vec![slot(1, wild)]));
+        let mut state = ChainState::new(48000);
+        state.prepare(&shared);
+        let original: Vec<f32> = (0..960).map(|i| 0.5 * (i as f32 * std::f32::consts::TAU * 1000.0 / 48000.0).sin()).collect();
+        let mut audio = original.clone();
+        state.process(&shared, &mut audio);
+        assert_eq!(audio, original);
+        assert_eq!(shared.repaired.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn a_sample_that_is_not_a_number_does_not_get_into_the_effects() {
         let shared = ChainShared::new();
         let echo = Effect::Echo(EchoSpec { wet_db: 0.0, dry_db: 0.0, taps: vec![Tap { feedback: 0.5, ..Tap::default() }], ..EchoSpec::default() });
-        shared.set(&ChainSpec { slots: vec![slot(1, echo)] });
+        shared.set(&ChainSpec::from_slots(vec![slot(1, echo)]));
         let mut state = ChainState::new(48000);
         state.prepare(&shared);
         let mut audio = vec![0.1f32; 48000 * 2];
@@ -1005,7 +1136,7 @@ mod tests {
     fn effects_run_in_order_and_follow_changes() {
         let shared = ChainShared::new();
         let quieter = |db: f32| Effect::Eq(EqSpec { enabled: true, preamp_db: db, ..EqSpec::default() });
-        shared.set(&ChainSpec { slots: vec![slot(1, quieter(-6.0)), slot(2, quieter(-6.0))] });
+        shared.set(&ChainSpec::from_slots(vec![slot(1, quieter(-6.0)), slot(2, quieter(-6.0))]));
         let mut state = ChainState::new(48000);
         state.prepare(&shared);
         let mut audio = vec![0.5f32; 64];
@@ -1014,7 +1145,7 @@ mod tests {
 
         // Switch the second one off while running: it fades out, then is
         // gone.
-        let mut spec = ChainSpec { slots: vec![slot(1, quieter(-6.0)), slot(2, quieter(-6.0))] };
+        let mut spec = ChainSpec::from_slots(vec![slot(1, quieter(-6.0)), slot(2, quieter(-6.0))]);
         spec.slots[1].enabled = false;
         shared.set(&spec);
         let mut audio = vec![0.5f32; 960 * 2];
@@ -1028,7 +1159,7 @@ mod tests {
     fn what_an_effect_measures_reaches_its_window() {
         let shared = ChainShared::new();
         let quieter = Effect::Eq(EqSpec { enabled: true, preamp_db: -6.0, ..EqSpec::default() });
-        shared.set(&ChainSpec { slots: vec![slot(1, Effect::Echo(EchoSpec::default())), slot(2, Effect::Compressor(CompressorSpec::default())), slot(3, quieter)] });
+        shared.set(&ChainSpec::from_slots(vec![slot(1, Effect::Echo(EchoSpec::default())), slot(2, Effect::Compressor(CompressorSpec::default())), slot(3, quieter)]));
         let mut state = ChainState::new(48000);
         state.prepare(&shared);
         let quiet: Vec<f32> = (0..960).map(|i| (i as f32 * 0.03).sin() * 0.05).collect();
@@ -1050,7 +1181,7 @@ mod tests {
     fn a_spectrum_is_worked_out_only_for_the_window_that_is_open() {
         let shared = ChainShared::new();
         let eq = Effect::Eq(EqSpec { enabled: true, preamp_db: -6.0, ..EqSpec::default() });
-        shared.set(&ChainSpec { slots: vec![slot(4, eq.clone()), slot(7, eq)] });
+        shared.set(&ChainSpec::from_slots(vec![slot(4, eq.clone()), slot(7, eq)]));
         let mut state = ChainState::new(48000);
         state.prepare(&shared);
         let tone: Vec<f32> = (0..9600).flat_map(|n| {
@@ -1070,17 +1201,54 @@ mod tests {
         assert!((loudest - 0.5 * 0.251).abs() < 0.01, "{loudest}");
         assert!(!shared.take_spectrum(1, &mut bands), "taken, it starts again");
         // A window that stops asking is let go of after half a second.
-        shared.watched_until.store(0, Ordering::Relaxed);
+        for until in &shared.watched_until {
+            until.store(0, Ordering::Relaxed);
+        }
         state.process(&shared, &mut tone.clone());
         assert!(!shared.take_spectrum(1, &mut bands));
         assert!(!state.units[1].watched);
     }
 
     #[test]
+    fn two_windows_open_on_one_chain_each_get_their_spectrum() {
+        let shared = ChainShared::new();
+        let eq = Effect::Eq(EqSpec { enabled: true, preamp_db: -6.0, ..EqSpec::default() });
+        shared.set(&ChainSpec::from_slots(vec![slot(4, eq.clone()), slot(7, eq.clone()), slot(9, eq)]));
+        let mut state = ChainState::new(48000);
+        state.prepare(&shared);
+        let tone: Vec<f32> = (0..9600).flat_map(|n| {
+            let value = (std::f32::consts::TAU * 1000.0 * n as f32 / 48000.0).sin() * 0.5;
+            [value, value]
+        }).collect();
+        let mut bands = [0.0f32; SPECTRUM_BANDS];
+        // Each window asks at every frame it draws, one after the other: the
+        // one that asked last used to be the only one measured.
+        for _ in 0..3 {
+            shared.watch_spectrum(4);
+            shared.watch_spectrum(9);
+            state.process(&shared, &mut tone.clone());
+            assert!(shared.take_spectrum(0, &mut bands), "the first window stood still");
+            assert!(!shared.take_spectrum(1, &mut bands), "nobody looks at the one between");
+            assert!(shared.take_spectrum(2, &mut bands), "the second window stood still");
+        }
+        // Asking again and again takes no more places than there are windows.
+        assert_eq!(shared.watched.iter().filter(|held| held.load(Ordering::Relaxed) != 0).count(), 2);
+        // Windows opened and closed over a long sitting never run out of
+        // places: one let go of is taken by the next.
+        for (at, id) in (100..100 + 4 * MAX_EFFECTS as u64).enumerate() {
+            shared.watched_until[at % MAX_EFFECTS].store(0, Ordering::Relaxed);
+            shared.watch_spectrum(id);
+        }
+        shared.watch_spectrum(7);
+        state.process(&shared, &mut tone.clone());
+        assert!(shared.take_spectrum(1, &mut bands));
+    }
+
+    #[test]
     fn a_cleared_chain_forgets_what_it_heard() {
         let shared = ChainShared::new();
         let delay = Effect::Delay(DelaySpec { left_ms: 10.0, ..DelaySpec::default() });
-        shared.set(&ChainSpec { slots: vec![slot(1, delay)] });
+        shared.set(&ChainSpec::from_slots(vec![slot(1, delay)]));
         let mut state = ChainState::new(48000);
         state.prepare(&shared);
         // Something said, still on its way through the delay...
@@ -1097,12 +1265,12 @@ mod tests {
         let shared = ChainShared::new();
         let gate = Effect::Gate(GateSpec::default());
         let eq = Effect::Eq(EqSpec::default());
-        shared.set(&ChainSpec { slots: vec![slot(1, gate.clone()), slot(2, eq.clone())] });
+        shared.set(&ChainSpec::from_slots(vec![slot(1, gate.clone()), slot(2, eq.clone())]));
         let mut state = ChainState::new(48000);
         state.prepare(&shared);
         let before: Vec<*const ()> =
             state.units.iter().map(|unit| &*unit.processor as *const dyn Processor as *const ()).collect();
-        shared.set(&ChainSpec { slots: vec![slot(2, eq), slot(1, gate)] });
+        shared.set(&ChainSpec::from_slots(vec![slot(2, eq), slot(1, gate)]));
         state.process(&shared, &mut [0.0; 16]);
         let after: Vec<*const ()> =
             state.units.iter().map(|unit| &*unit.processor as *const dyn Processor as *const ()).collect();
@@ -1112,19 +1280,17 @@ mod tests {
 
     #[test]
     fn a_saved_chain_reads_back() {
-        let spec = ChainSpec {
-            slots: vec![
-                slot(1, Effect::Denoise(DenoiseSpec::default())),
-                slot(9, Effect::Declick(DeclickSpec::default())),
-                slot(2, Effect::Gate(GateSpec::default())),
-                slot(3, Effect::Compressor(CompressorSpec::default())),
-                slot(4, Effect::Limiter(LimiterSpec::default())),
-                slot(6, Effect::Multiband(MultibandSpec::default())),
-                slot(7, Effect::Leveller(LevellerSpec::default())),
-                slot(8, Effect::Echo(EchoSpec::default())),
-                slot(5, Effect::Eq(EqSpec { enabled: true, preamp_db: -2.0, bands: vec![Band::peak(1000.0, 3.0)], ..EqSpec::default() })),
-            ],
-        };
+        let spec = ChainSpec::from_slots(vec![
+            slot(1, Effect::Denoise(DenoiseSpec::default())),
+            slot(9, Effect::Declick(DeclickSpec::default())),
+            slot(2, Effect::Gate(GateSpec::default())),
+            slot(3, Effect::Compressor(CompressorSpec::default())),
+            slot(4, Effect::Limiter(LimiterSpec::default())),
+            slot(6, Effect::Multiband(MultibandSpec::default())),
+            slot(7, Effect::Leveller(LevellerSpec::default())),
+            slot(8, Effect::Echo(EchoSpec::default())),
+            slot(5, Effect::Eq(EqSpec { enabled: true, preamp_db: -2.0, bands: vec![Band::peak(1000.0, 3.0)], ..EqSpec::default() })),
+        ]);
         let text = serde_json::to_string(&spec).unwrap();
         assert_eq!(serde_json::from_str::<ChainSpec>(&text).unwrap(), spec);
         // Settings added in a later version get their defaults.
@@ -1144,14 +1310,81 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_effect_is_left_out_and_the_rest_is_kept() {
+    fn an_unknown_effect_keeps_its_place_when_saved() {
+        let gate = slot(1, Effect::Gate(GateSpec::default()));
+        let limiter = slot(3, Effect::Limiter(LimiterSpec::default()));
+        let saved = serde_json::json!({"slots": [
+            gate,
+            {"id": 2, "effect": {"type": "something_from_the_future", "depth": 3}, "settings": [null, false]},
+            limiter
+        ]});
+        let chain: ChainSpec = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(chain.slots, [gate, limiter]);
+        assert_eq!(chain.clone(), chain);
+        assert_eq!(serde_json::to_value(&chain).unwrap(), saved);
+    }
+
+    #[test]
+    fn malformed_effects_are_kept_when_saved() {
+        let saved = serde_json::json!({"slots": [
+            {"id": 1, "effect": {"type": "gate", "threshold_db": "quiet"}},
+            {"id": 2, "effect": {"type": "plugin"}}
+        ]});
+        let chain: ChainSpec = serde_json::from_value(saved.clone()).unwrap();
+        assert!(chain.slots.is_empty());
+        assert_eq!(serde_json::to_value(&chain).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_slot_with_a_doubled_key_is_the_slot_it_would_be_saved_as() {
+        // A key twice: no slot to the reader, a plain slot once written
+        // down again. It has to be a slot from the start, so that whatever
+        // checks the effects of a chain sees it.
         let text = r#"{"slots":[
             {"id":1,"effect":{"type":"gate"}},
-            {"id":2,"effect":{"type":"something_from_the_future","depth":3}},
-            {"id":3,"effect":{"type":"plugin"}},
-            {"id":4,"effect":{"type":"limiter"}}]}"#;
+            {"id":7,"id":7,"effect":{"type":"plugin","instance":1,"path":"\\\\host\\share\\x.vst3"}},
+            {"id":8,"effect":{"type":"convolve","type":"convolve","path":"\\\\host\\share\\x.wav"}},
+            {"id":9,"effect":{"type":"something_from_the_future"}}
+        ]}"#;
         let chain: ChainSpec = serde_json::from_str(text).unwrap();
         let ids: Vec<u64> = chain.slots.iter().map(|slot| slot.id).collect();
-        assert_eq!(ids, [1, 4]);
+        assert_eq!(ids, [1, 7, 8]);
+        assert!(matches!(&chain.slots[1].effect, Effect::Plugin(spec) if spec.path == r"\\host\share\x.vst3"));
+        // Saved and read again, nothing reads that did not the first time.
+        let saved = serde_json::to_string(&chain).unwrap();
+        assert_eq!(serde_json::from_str::<ChainSpec>(&saved).unwrap(), chain);
+        assert!(saved.contains("something_from_the_future"));
+        // Out of somebody's file, what does not read does not come in.
+        let mut taken = chain.clone();
+        taken.drop_unreadable();
+        assert_eq!(taken.slots, chain.slots);
+        assert!(!serde_json::to_string(&taken).unwrap().contains("something_from_the_future"));
+    }
+
+    #[test]
+    fn a_new_effect_does_not_take_the_id_of_a_slot_kept_for_a_later_version() {
+        let saved = serde_json::json!({"slots": [
+            slot(1, Effect::Gate(GateSpec::default())),
+            {"id": 2, "effect": {"type": "something_from_the_future"}}
+        ]});
+        let chain: ChainSpec = serde_json::from_value(saved).unwrap();
+        assert_eq!(chain.free_id(), 3);
+        // A kept slot without a number is in nobody's way.
+        let odd = serde_json::json!({"slots": [{"id": "x"}, 5, slot(4, Effect::Gate(GateSpec::default()))]});
+        assert_eq!(serde_json::from_value::<ChainSpec>(odd).unwrap().free_id(), 5);
+    }
+
+    #[test]
+    fn unreadable_slots_past_the_end_are_saved_in_order() {
+        let mut saved = serde_json::json!({"slots": [
+            slot(1, Effect::Gate(GateSpec::default())),
+            slot(2, Effect::Limiter(LimiterSpec::default())),
+            {"id": 3, "effect": {"type": "something_from_the_future"}},
+            {"id": 4, "effect": {"type": "another_new_effect"}}
+        ]});
+        let mut chain: ChainSpec = serde_json::from_value(saved.clone()).unwrap();
+        chain.slots.remove(0);
+        saved["slots"].as_array_mut().unwrap().remove(0);
+        assert_eq!(serde_json::to_value(chain).unwrap(), saved);
     }
 }

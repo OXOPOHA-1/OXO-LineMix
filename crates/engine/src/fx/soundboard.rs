@@ -950,12 +950,10 @@ mod tests {
         for through in [false, true] {
             let pad = Pad { id: 9, name: "x".into(), path: path.to_string_lossy().into_owned(), ..Pad::default() };
             let quieter = StereoSpec { gain_db: -20.0, ..StereoSpec::default() };
-            let chain = ChainSpec {
-                slots: vec![
-                    Slot { id: 1, enabled: true, effect: Effect::Soundboard(SoundboardSpec { pads: vec![pad], through_effects: through, ..SoundboardSpec::default() }), key_id: 0, key: None, key_mode: Default::default() },
-                    Slot { id: 2, enabled: true, effect: Effect::Stereo(quieter), key_id: 0, key: None, key_mode: Default::default() },
-                ],
-            };
+            let chain = ChainSpec::from_slots(vec![
+                Slot { id: 1, enabled: true, effect: Effect::Soundboard(SoundboardSpec { pads: vec![pad], through_effects: through, ..SoundboardSpec::default() }), key_id: 0, key: None, key_mode: Default::default() },
+                Slot { id: 2, enabled: true, effect: Effect::Stereo(quieter), key_id: 0, key: None, key_mode: Default::default() },
+            ]);
             let shared = ChainShared::new();
             shared.set(&chain);
             let mut state = ChainState::new(48000);

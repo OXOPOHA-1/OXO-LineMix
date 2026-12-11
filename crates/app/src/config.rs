@@ -49,6 +49,17 @@ pub struct Awaited {
     /// Adapter part, e.g. "Realtek(R) Audio"; a virtual cable's own name.
     #[serde(default)]
     pub adapter: String,
+    /// The piece of hardware, as `DeviceInfo::hardware`: what tells two
+    /// devices of the same name apart. Empty when not known (one from a
+    /// file made on another computer).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hardware: String,
+    /// When it was last seen, another device of the same name was there
+    /// too (two microphones of one model): then one of that name found
+    /// alone on other hardware may be the other one, and is not taken for
+    /// this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub twins: bool,
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -64,6 +75,12 @@ pub struct Source {
     /// Set while the device is still to be found here; see `Awaited`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting: Option<Awaited>,
+    /// What its device is called, as last seen here. Windows gives a device
+    /// a new id now and then (an update reinstalling the sound drivers, a
+    /// driver updated, a USB device in another port), and the old one is
+    /// gone for good: the device is then found again by this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<Awaited>,
     /// While its device is not here, use another instead (`fallback_to`);
     /// back to its own as soon as it returns.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -100,6 +117,12 @@ pub struct Sink {
     /// Set while the device is still to be found here; see `Awaited`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting: Option<Awaited>,
+    /// What its device is called, as last seen here. Windows gives a device
+    /// a new id now and then (an update reinstalling the sound drivers, a
+    /// driver updated, a USB device in another port), and the old one is
+    /// gone for good: the device is then found again by this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<Awaited>,
     /// While its device is not here, use another instead (`fallback_to`);
     /// back to its own as soon as it returns.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -261,6 +284,12 @@ pub struct SwitchGroup {
 /// count up from 1 and never get near either.)
 pub const SWITCH_BACK: Id = 1 << 41;
 
+/// What the key that saves the last minutes is known by among the hotkeys.
+pub const REWIND_KEY: Id = 1 << 42;
+
+/// The most minutes the last minutes may be.
+pub const MAX_REWIND_MINUTES: u32 = 10;
+
 impl Config {
     /// The switch `block` belongs to.
     pub fn switch_of(&self, block: Id) -> Option<&SwitchGroup> {
@@ -397,6 +426,7 @@ impl Config {
             .chain(self.switches.iter().filter_map(|g| g.next_hotkey.map(|h| (g.id, h))))
             .chain(self.switches.iter().filter_map(|g| g.prev_hotkey.map(|h| (SWITCH_BACK + g.id, h))))
             .chain(self.profiles.iter().filter_map(|p| p.hotkey.map(|h| (p.id, h))))
+            .chain(self.settings.rewind_key.map(|h| (REWIND_KEY, h)))
             .chain(self.live_pads().filter_map(|(_, _, pad)| pad.key.map(|key| (pad.id, pad_hotkey(key)))))
             .chain(self.live_chains().flat_map(|(_, chain)| {
                 chain.slots.iter().filter(|slot| slot.key_id != 0).filter_map(|slot| {
@@ -525,6 +555,9 @@ impl Config {
 
     /// Where the hotkey of `id` is kept (see `bindings` for what ids mean).
     pub fn hotkey_slot(&mut self, id: Id) -> Option<&mut Option<Hotkey>> {
+        if id == REWIND_KEY {
+            return Some(&mut self.settings.rewind_key);
+        }
         if let Some(profile) = self.profiles.iter_mut().find(|p| p.id == id) {
             return Some(&mut profile.hotkey);
         }
@@ -556,6 +589,10 @@ impl Config {
             .chain(self.sinks.iter_mut().filter_map(|s| s.hotkey.as_mut()))
             .chain(self.switches.iter_mut().flat_map(|g| [g.next_hotkey.as_mut(), g.prev_hotkey.as_mut()]).flatten())
             .chain(self.profiles.iter_mut().filter_map(|p| p.hotkey.as_mut()))
+            // The key that saves the last minutes was left out once, and
+            // could then not be given back to other programs, nor taken
+            // from them, by its own switch.
+            .chain(self.settings.rewind_key.as_mut())
     }
 
     /// Whether `combo` is given to LineMix alone by any hotkey on it.
@@ -599,6 +636,21 @@ impl Config {
         self.bindings().filter(|(target, h)| *target != id && h.combo == combo).map(|(target, _)| target).collect()
     }
 
+    /// The output whose last minutes are kept: the one the settings name,
+    /// while the live profile has it.
+    pub fn rewind_output(&self) -> Option<Id> {
+        self.settings.rewind_sink.filter(|id| self.sinks.iter().any(|sink| sink.id == *id))
+    }
+
+    /// Whether `combo` is the key that saves the last minutes, and there
+    /// are any being kept. With the output set to "off", or gone, the key
+    /// is not the saving's: it took the press all the same once, did
+    /// nothing with it, and whatever else was on the key never worked,
+    /// while the window showed no key to take away.
+    pub fn saves_last_minutes(&self, combo: Combo) -> bool {
+        self.rewind_output().is_some() && self.settings.rewind_key.is_some_and(|key| key.combo == combo)
+    }
+
     /// A key was recorded for `target`. Esc alone cancels (returns false).
     /// Nothing is taken from other hotkeys on the same key: one key may work
     /// several things at once. The new key keeps the mode the old one had,
@@ -611,7 +663,8 @@ impl Config {
             return false;
         }
         // A profile's key only ever switches to it: a press, like the keys of a switch.
-        let switch_key = self.switch_of_key(target).is_some() || self.is_profile(target);
+        // The key that saves the last minutes does that once a press, too.
+        let switch_key = self.switch_of_key(target).is_some() || self.is_profile(target) || target == REWIND_KEY;
         let member = self.switch_of(target).is_some();
         let intercepted = self.intercepts(combo);
         // A sound's key: how the sound answers it is the sound's own choice.
@@ -928,6 +981,22 @@ pub struct Settings {
     /// Outputs into LineMix's own cables go on while no program records
     /// from the cable; normally they sleep then, and wake the moment one does.
     pub keep_cables_awake: bool,
+    /// Quitting leaves LineMix's cables in Windows (programs keep them, and
+    /// sound passes through each with its effects); everything else sleeps
+    /// until LineMix is started again.
+    pub cables_stay: bool,
+    /// Ask GitHub once a day whether a newer LineMix is out.
+    pub check_updates: bool,
+    /// Take microphones as the device gives them, past the effects Windows
+    /// puts on them (Voice Clarity and the like), where they allow it.
+    pub raw_microphones: bool,
+    /// The output whose last minutes are kept, to be saved by a key; `None`
+    /// keeps none.
+    pub rewind_sink: Option<Id>,
+    /// How many minutes are kept.
+    pub rewind_minutes: u32,
+    /// The key that saves them.
+    pub rewind_key: Option<Hotkey>,
     /// Microphones and other sources go on while everything they feed
     /// sleeps; normally they sleep too, and their first sound comes a moment
     /// after a cable wakes.
@@ -1030,7 +1099,30 @@ impl Default for Settings {
             cue_on_file: None,
             cue_off_file: None,
             keep_cables_awake: false,
+            cables_stay: false,
+            check_updates: true,
+            raw_microphones: false,
+            rewind_sink: None,
+            rewind_minutes: 2,
+            rewind_key: None,
             keep_sources_awake: false,
+        }
+    }
+}
+
+/// The version of the settings file: raised when what a saved value means
+/// changes, so that older files are carried over (see `Config::parse`).
+/// 2: autotune's strength (1.0.4).
+pub const VERSION: u32 = 2;
+
+/// Autotune's strength as saved by 1.0.3 was the share of the way to the
+/// note, 0 to 1; since 1.0.4 that share is reached at
+/// [`linemix_engine::fx::TUNE_FULL_PULL`] and more is harder. A chain from
+/// before is given the strength that sounds as it did.
+pub(crate) fn autotune_as_before(chain: &mut ChainSpec) {
+    for slot in &mut chain.slots {
+        if let linemix_engine::Effect::Voice(spec) = &mut slot.effect {
+            spec.tune = spec.tune.clamp(0.0, 1.0) * linemix_engine::fx::TUNE_FULL_PULL;
         }
     }
 }
@@ -1065,6 +1157,13 @@ pub struct Config {
     /// `settings`. Shared by every profile, like the windows themselves.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub windows: BTreeMap<String, [i32; 2]>,
+    /// When GitHub last answered whether a newer LineMix is out, in seconds
+    /// since 1970 (`crate::update`): the next question waits a day from
+    /// then, however often the program is started in between. Something
+    /// this copy of the program did, not a setting: it stays out of files
+    /// made for another computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_asked: Option<u64>,
     /// The settings file was there but could not be read: this run never
     /// writes it, so that nothing the user had is lost. Not saved.
     #[serde(skip)]
@@ -1074,7 +1173,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: VERSION,
             next_id: 1,
             sources: Vec::new(),
             sinks: Vec::new(),
@@ -1087,6 +1186,7 @@ impl Default for Config {
             profiles: Vec::new(),
             active_profile: 0,
             windows: BTreeMap::new(),
+            update_asked: None,
             frozen: false,
         }
     }
@@ -1713,8 +1813,26 @@ impl Config {
 
     /// A config as saved. A file saved again by hand in Notepad or by a
     /// script may start with a byte-order mark; it is the same file.
-    fn parse(bytes: &[u8]) -> serde_json::Result<Config> {
-        serde_json::from_slice(bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes))
+    pub(crate) fn parse(bytes: &[u8]) -> serde_json::Result<Config> {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let mut config: Config = serde_json::from_slice(bytes)?;
+        if config.version < VERSION {
+            // Settings saved by 1.0.3 or before: what they mean is kept.
+            // (The builds between 1.0.3 and 1.0.4, which wrote version 1
+            // too, are told by a setting only they have.)
+            #[derive(Deserialize)]
+            struct Head {
+                #[serde(default)]
+                settings: Option<serde_json::Value>,
+            }
+            let newer_build = serde_json::from_slice::<Head>(bytes).ok().and_then(|head| head.settings).is_some_and(|settings| settings.get("check_updates").is_some());
+            if !newer_build {
+                config.chains_mut().for_each(autotune_as_before);
+                config.stored_chains_mut().for_each(autotune_as_before);
+            }
+            config.version = VERSION;
+        }
+        Ok(config)
     }
 
     pub fn allocate_id(&mut self) -> Id {
@@ -1728,6 +1846,41 @@ impl Config {
 mod tests {
     use super::*;
     use linemix_engine::fx::{CompressorSpec, GateSpec};
+
+    #[test]
+    fn autotune_saved_by_an_older_version_sounds_as_it_did() {
+        let voice = |tune: f32| serde_json::json!({ "slots": [{ "id": 1, "enabled": true, "effect": { "type": "voice", "tune": tune } }] });
+        let tune_of = |config: &Config| match &config.blocks[0].fx.slots[0].effect {
+            linemix_engine::Effect::Voice(spec) => spec.tune,
+            _ => unreachable!(),
+        };
+        let file = |version: u32, settings: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({ "version": version, "settings": settings, "blocks": [{ "id": 7, "name": "Голос", "fx": voice(1.0) }] })).unwrap()
+        };
+        // 1.0.3: full strength was the whole way at the speed set, which is
+        // 30% now.
+        let old = Config::parse(&file(1, serde_json::json!({ "language": "ru" }))).unwrap();
+        assert!((tune_of(&old) - 0.3).abs() < 1e-6, "{}", tune_of(&old));
+        assert_eq!(old.version, VERSION);
+        // Read again once saved: left alone.
+        let again = Config::parse(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!((tune_of(&again) - 0.3).abs() < 1e-6);
+        // A build between the two versions already meant the new strength.
+        let between = Config::parse(&file(1, serde_json::json!({ "language": "ru", "check_updates": true }))).unwrap();
+        assert_eq!(tune_of(&between), 1.0);
+        let new = Config::parse(&file(VERSION, serde_json::json!({ "check_updates": true }))).unwrap();
+        assert_eq!(tune_of(&new), 1.0);
+    }
+
+    #[test]
+    fn when_github_last_answered_is_kept_and_a_file_without_it_reads_as_never() {
+        let from_before = Config::parse(&serde_json::to_vec(&serde_json::json!({ "version": 1, "settings": { "language": "ru" } })).unwrap()).unwrap();
+        assert_eq!(from_before.update_asked, None);
+        assert!(!serde_json::to_string(&from_before).unwrap().contains("update_asked"), "nothing is written of what never was");
+        let config = Config { update_asked: Some(1_800_000_000), ..Config::default() };
+        let again = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(again.update_asked, Some(1_800_000_000));
+    }
 
     #[test]
     fn saves_over_an_existing_file_and_loads_back() {
@@ -1793,12 +1946,10 @@ mod tests {
         let keyed = |key: Id| {
             let gate = GateSpec { key: Some(key), ..GateSpec::default() };
             let compressor = CompressorSpec { key: Some(key), ..CompressorSpec::default() };
-            ChainSpec {
-                slots: vec![
-                    Slot { id: 1, enabled: true, effect: Effect::Gate(gate), key_id: 0, key: None, key_mode: Default::default() },
-                    Slot { id: 2, enabled: true, effect: Effect::Compressor(compressor), key_id: 0, key: None, key_mode: Default::default() },
-                ],
-            }
+            ChainSpec::from_slots(vec![
+                Slot { id: 1, enabled: true, effect: Effect::Gate(gate), key_id: 0, key: None, key_mode: Default::default() },
+                Slot { id: 2, enabled: true, effect: Effect::Compressor(compressor), key_id: 0, key: None, key_mode: Default::default() },
+            ])
         };
         // Some follow the source that exists, some one that does not, on
         // every kind of line and in the presets.
@@ -2024,7 +2175,7 @@ mod tests {
             link.gain = 0.5;
             link.muted = true;
             link.hotkey = Some(Hotkey { combo: Combo::plain(0x70), mode: HotkeyMode::HoldOn, block: true, cue: false });
-            link.fx = ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec::default()), key_id: 0, key: None, key_mode: Default::default() }] };
+            link.fx = ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec::default()), key_id: 0, key: None, key_mode: Default::default() }]);
         }
         let before = config.links.iter().find(|l| l.id == 8).unwrap().clone();
         let count = config.links.len();
@@ -2047,7 +2198,7 @@ mod tests {
     fn a_bypassed_block_runs_the_same_slots_switched_off() {
         let mut config = wired();
         let slot = |id, enabled| Slot { id, enabled, effect: Effect::Gate(GateSpec::default()), key_id: 0, key: None, key_mode: Default::default() };
-        config.blocks[0].fx = ChainSpec { slots: vec![slot(10, true), slot(11, false), slot(12, true)] };
+        config.blocks[0].fx = ChainSpec::from_slots(vec![slot(10, true), slot(11, false), slot(12, true)]);
         let block = &config.blocks[0];
         // On: exactly as set.
         assert_eq!(block.chain_for_engine(false), block.fx);
@@ -2137,6 +2288,18 @@ mod tests {
         assert!(config.intercepts(f14) && config.intercepts(f13));
         config.set_intercept(f14, false);
         assert!(!config.intercepts(f14) && config.intercepts(f13));
+    }
+
+    #[test]
+    fn the_key_that_saves_the_last_minutes_is_kept_to_linemix_or_given_back_like_any_key() {
+        let mut config = wired();
+        let f15 = Combo::plain(0x7E);
+        assert!(config.record(REWIND_KEY, f15));
+        assert!(!config.intercepts(f15));
+        config.set_intercept(f15, true);
+        assert!(config.settings.rewind_key.unwrap().block && config.intercepts(f15));
+        config.set_intercept(f15, false);
+        assert!(!config.settings.rewind_key.unwrap().block && !config.intercepts(f15));
     }
 
     /// `wired` plus blocks 10, 11, 12 (in that order in the column).
@@ -2292,8 +2455,8 @@ mod tests {
         config.join_switch(11, group);
         config.switches[0].next_hotkey = Some(Hotkey { combo: Combo::plain(0x70), mode: HotkeyMode::Toggle, block: false, cue: false });
         config.links[0].hotkey = Some(Hotkey { combo: Combo::plain(0x75), mode: HotkeyMode::Toggle, block: false, cue: false });
-        config.sources[0].fx = ChainSpec { slots: vec![plugin(30)] };
-        config.blocks.iter_mut().find(|b| b.id == 10).unwrap().fx = ChainSpec { slots: vec![plugin(31)] };
+        config.sources[0].fx = ChainSpec::from_slots(vec![plugin(30)]);
+        config.blocks.iter_mut().find(|b| b.id == 10).unwrap().fx = ChainSpec::from_slots(vec![plugin(31)]);
         config.next_id = 40;
         config
     }
@@ -2355,6 +2518,7 @@ mod tests {
             fx: Default::default(),
             legacy_eq: Default::default(),
             awaiting: None,
+            known: None,
         });
         assert!(config.switch_profile(first));
         assert_eq!(serde_json::to_string(&config.live_setup()).unwrap(), before);
@@ -2374,8 +2538,8 @@ mod tests {
     #[test]
     fn switching_leaves_what_all_profiles_share_alone() {
         let mut config = routed();
-        config.cables.push(Cable { id: 1, name: "Стрим".into(), quality: CableQuality::Studio, enabled: true, default_roles: 3, fx: ChainSpec { slots: vec![plugin(32)] } });
-        config.presets.push(FxPreset { name: "voice".into(), chain: ChainSpec { slots: vec![plugin(33)] } });
+        config.cables.push(Cable { id: 1, name: "Стрим".into(), quality: CableQuality::Studio, enabled: true, default_roles: 3, fx: ChainSpec::from_slots(vec![plugin(32)]) });
+        config.presets.push(FxPreset { name: "voice".into(), chain: ChainSpec::from_slots(vec![plugin(33)]) });
         config.settings.latency_ms = 40;
         config.settings.language = Some(Language::En);
         config.settings.accent = Some([1, 2, 3]);
@@ -2458,7 +2622,7 @@ mod tests {
     #[test]
     fn a_copy_is_the_same_routing_with_the_same_ids_and_plugins_of_its_own() {
         let mut config = routed();
-        config.blocks.iter_mut().find(|b| b.id == 11).unwrap().fx = ChainSpec { slots: vec![plugin(31)] };
+        config.blocks.iter_mut().find(|b| b.id == 11).unwrap().fx = ChainSpec::from_slots(vec![plugin(31)]);
         let first = config.active_profile;
         config.profiles[0].hotkey = Some(Hotkey { combo: Combo::plain(0x7C), mode: HotkeyMode::Toggle, block: false, cue: false });
         let original = config.live_setup();
@@ -2590,7 +2754,7 @@ mod tests {
     #[test]
     fn effects_shared_by_all_profiles_keep_a_key_to_a_source_of_any_profile() {
         let mut config = routed();
-        let gate = |key| ChainSpec { slots: vec![Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec { key: Some(key), ..GateSpec::default() }), key_id: 0, key: None, key_mode: Default::default() }] };
+        let gate = |key| ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect: Effect::Gate(GateSpec { key: Some(key), ..GateSpec::default() }), key_id: 0, key: None, key_mode: Default::default() }]);
         config.cables.push(Cable { id: 1, name: "C".into(), quality: CableQuality::Standard, enabled: false, default_roles: 0, fx: gate(1) });
         let second = config.new_profile("B".into());
         config.switch_profile(second);

@@ -416,7 +416,8 @@ impl App {
                         choices.intercept = choices.replace;
                     }
                 }
-                if (choices.profiles.contains(&true) || choices.blocks.contains(&true)) && share::has_keys(package, choices) {
+                // The settings have a key too: the one that saves the last minutes.
+                if (choices.profiles.contains(&true) || choices.blocks.contains(&true) || choices.settings) && share::has_keys(package, choices) {
                     let clashes = if choices.replace { 0 } else { share::key_clashes(&core.config, package, choices) };
                     let hint = if clashes > 0 && choices.keys {
                         strings.import_keys_clash.replace("{n}", &clashes.to_string())

@@ -344,6 +344,11 @@ unsafe fn fill(
         }
         shared.meter.report(loudest);
         state.overload.report(loudest);
+        if let Some(kept) = shared.rewind.try_lock()
+            && let Some(rewind) = kept.as_ref()
+        {
+            rewind.push(mix, stream.format.rate);
+        }
 
         format::encode_from_stereo(&stream.format, mix, data);
         stream.render.ReleaseBuffer(frames as u32, 0)?;

@@ -637,30 +637,156 @@ struct Params {
     prevent_clipping: bool,
     count: usize,
     bands: [Band; MAX_BANDS],
+    /// Where each switched-on band sits in the whole list, switched-off
+    /// ones counted: its filter memory goes with it there.
+    places: [usize; MAX_BANDS],
 }
 
 impl Params {
     fn from_spec(spec: &EqSpec) -> Self {
         let mut bands = [Band::default(); MAX_BANDS];
+        let mut places = [0usize; MAX_BANDS];
         let mut count = 0;
-        for band in spec.bands.iter().filter(|band| band.enabled).take(MAX_BANDS) {
+        for (place, band) in spec.bands.iter().enumerate().filter(|(_, band)| band.enabled).take(MAX_BANDS) {
             bands[count] = band.sanitised();
+            // Past the room for memories (more than twice the bands, most
+            // switched off), a band keeps its memory by its count instead.
+            places[count] = if place < MEMORY_PLACES { place } else { count };
             count += 1;
         }
         let preamp_db = if spec.preamp_db.is_finite() { spec.preamp_db.clamp(-LIMIT_GAIN_DB, LIMIT_GAIN_DB) } else { 0.0 };
-        Self { active: spec.is_active(), preamp_db, prevent_clipping: spec.prevent_clipping, count, bands }
+        Self { active: spec.is_active(), preamp_db, prevent_clipping: spec.prevent_clipping, count, bands, places }
     }
 }
 
 /// The state of one section on both channels: two values per channel.
 type Memory = [f64; 2 * CHANNELS];
 
+/// Places in the list of bands that keep a filter memory of their own.
+const MEMORY_PLACES: usize = 2 * MAX_BANDS;
+
+/// Scale interleaved stereo by a gain going evenly from `from` to `to`
+/// over it (reaching `to` on the last frame).
+fn glide(stereo: &mut [f32], from: f32, to: f32) {
+    let frames = stereo.len() / CHANNELS;
+    if frames == 0 {
+        return;
+    }
+    let step = (to - from) / frames as f32;
+    for (n, frame) in stereo.chunks_exact_mut(CHANNELS).enumerate() {
+        let gain = from + step * (n + 1) as f32;
+        for sample in frame {
+            *sample *= gain;
+        }
+    }
+}
+
+/// How long the coefficients take to reach a new setting, s: stepped at
+/// once, a filter rings (a sharp turn of a narrow band clicked).
+const GLIDE_SECONDS: f32 = 0.01;
+/// How many frames go through with the same coefficients while they glide.
+const GLIDE_STRETCH: usize = 4;
+
+/// The coefficients `along` the way (0 to 1) from `from` to `to`. Any point
+/// on the way is a stable filter when both ends are: the region of stable
+/// second-order sections is convex.
+fn between(from: &Coefficients, to: &Coefficients, along: f64) -> Coefficients {
+    std::array::from_fn(|k| from[k] + (to[k] - from[k]) * along)
+}
+
+/// Run the bands of `curve`, with the coefficients `sections`, over
+/// interleaved stereo, each with its memory at its place.
+fn filter(stereo: &mut [f32], curve: &Curve, sections: &[[Coefficients; MAX_SECTIONS]; MAX_BANDS], places: &[usize; MAX_BANDS], memory: &mut [[Memory; MAX_SECTIONS]; MEMORY_PLACES]) {
+    for band in 0..curve.count {
+        let channels = curve.channels[band];
+        for section in 0..curve.sizes[band] {
+            let c = &sections[band][section];
+            let memory = &mut memory[places[band]][section];
+            // Transposed direct form II: well behaved when coefficients
+            // change. A one-sided band runs on its side alone, so it
+            // costs half of one that works on both.
+            match channels {
+                Channels::Both => {
+                    let (mut l1, mut l2, mut r1, mut r2) = (memory[0], memory[1], memory[2], memory[3]);
+                    for frame in stereo.chunks_exact_mut(CHANNELS) {
+                        let x = frame[0] as f64;
+                        let y = c[0] * x + l1;
+                        l1 = c[1] * x - c[3] * y + l2;
+                        l2 = c[2] * x - c[4] * y;
+                        frame[0] = y as f32;
+
+                        let x = frame[1] as f64;
+                        let y = c[0] * x + r1;
+                        r1 = c[1] * x - c[3] * y + r2;
+                        r2 = c[2] * x - c[4] * y;
+                        frame[1] = y as f32;
+                    }
+                    *memory = [l1, l2, r1, r2];
+                }
+                Channels::Mid | Channels::Side => {
+                    // Into middle and sides, the one part through the
+                    // filter, and back. The sums are exact in double
+                    // precision, so the part left alone comes back as it
+                    // was: a mono signal through a band on the sides is
+                    // the same, bit for bit.
+                    let on_side = channels == Channels::Side;
+                    let (mut z1, mut z2) = (memory[0], memory[1]);
+                    for frame in stereo.chunks_exact_mut(CHANNELS) {
+                        let (left, right) = (frame[0] as f64, frame[1] as f64);
+                        let (mid, side) = ((left + right) * 0.5, (left - right) * 0.5);
+                        let x = if on_side { side } else { mid };
+                        let y = c[0] * x + z1;
+                        z1 = c[1] * x - c[3] * y + z2;
+                        z2 = c[2] * x - c[4] * y;
+                        let (mid, side) = if on_side { (mid, y) } else { (y, side) };
+                        frame[0] = (mid + side) as f32;
+                        frame[1] = (mid - side) as f32;
+                    }
+                    memory[0] = z1;
+                    memory[1] = z2;
+                }
+                Channels::Left | Channels::Right => {
+                    let side = if channels == Channels::Left { 0 } else { 1 };
+                    let (mut z1, mut z2) = (memory[2 * side], memory[2 * side + 1]);
+                    for frame in stereo.chunks_exact_mut(CHANNELS) {
+                        let x = frame[side] as f64;
+                        let y = c[0] * x + z1;
+                        z1 = c[1] * x - c[3] * y + z2;
+                        z2 = c[2] * x - c[4] * y;
+                        frame[side] = y as f32;
+                    }
+                    memory[2 * side] = z1;
+                    memory[2 * side + 1] = z2;
+                }
+            }
+            // Flush denormals so a decaying tail cannot slow the CPU down.
+            for value in memory.iter_mut() {
+                if value.abs() < 1e-30 {
+                    *value = 0.0;
+                }
+            }
+        }
+    }
+}
+
 /// One equaliser running on one stream.
 pub(crate) struct EqUnit {
     params: Params,
     preamp: f32,
+    /// The preamp as last applied: a new one is glided to over a block
+    /// (none before any sound has gone through: then it is simply taken).
+    preamp_now: f32,
+    sounding: bool,
     curve: Curve,
-    memory: [[Memory; MAX_SECTIONS]; MAX_BANDS],
+    /// Each band's filter memory, by its place in the list (see
+    /// [`Params::places`]), and how many sections the band there had.
+    memory: [[Memory; MAX_SECTIONS]; MEMORY_PLACES],
+    held: [usize; MEMORY_PLACES],
+    /// The coefficients each place glides from, and how many frames of the
+    /// glide are left, of how many.
+    from: [[Coefficients; MAX_SECTIONS]; MEMORY_PLACES],
+    glide_left: u32,
+    glide_len: u32,
     /// Loudest sample put out since the window last asked.
     peak_out: f32,
     /// The spectrum of what comes out, for the window; built the first
@@ -674,8 +800,14 @@ impl EqUnit {
         Self {
             params: Params::from_spec(&EqSpec::default()),
             preamp: 1.0,
+            preamp_now: 1.0,
+            sounding: false,
             curve: Curve::new([].iter(), sample_rate as f64),
-            memory: [[[0.0; 2 * CHANNELS]; MAX_SECTIONS]; MAX_BANDS],
+            memory: [[[0.0; 2 * CHANNELS]; MAX_SECTIONS]; MEMORY_PLACES],
+            held: [0; MEMORY_PLACES],
+            from: [[UNITY; MAX_SECTIONS]; MEMORY_PLACES],
+            glide_left: 0,
+            glide_len: ((GLIDE_SECONDS * sample_rate as f32) as u32).max(1),
             peak_out: 0.0,
             analyser: None,
             watched: false,
@@ -690,100 +822,101 @@ impl EqUnit {
         }
         let curve = Curve::new(params.bands[..params.count].iter(), self.curve.sample_rate);
         self.preamp = 10f32.powf(effective_preamp(params.preamp_db, params.prevent_clipping, &curve) / 20.0);
-        for index in 0..MAX_BANDS {
-            // A band that changed its make-up starts from silence; one that
-            // only moved keeps its memory, so that dragging does not click.
-            if index >= curve.count || index >= self.curve.count || curve.sizes[index] != self.curve.sizes[index] {
-                self.memory[index] = [[0.0; 2 * CHANNELS]; MAX_SECTIONS];
+        // What each place plays now, partway through a glide or not.
+        let along = 1.0 - f64::from(self.glide_left) / f64::from(self.glide_len);
+        let mut now = [[UNITY; MAX_SECTIONS]; MEMORY_PLACES];
+        for index in 0..self.curve.count {
+            let place = self.params.places[index];
+            let size = self.curve.sizes[index];
+            for ((now, from), to) in now[place].iter_mut().zip(&self.from[place]).zip(&self.curve.sections[index]).take(size) {
+                *now = between(from, to, along);
             }
         }
+        // A band keeps its memory where it sits in the list: one that only
+        // moved, or whose neighbour was switched off, goes on as it was, so
+        // nothing clicks. (By its count among the switched-on bands, every
+        // band after one switched off took its neighbour's memory.) Its
+        // coefficients glide from where they are; a section it did not have
+        // (a band switched on, or made steeper) starts from silence as a
+        // filter that changes nothing, and glides from there.
+        let mut held = [0usize; MEMORY_PLACES];
+        for index in 0..curve.count {
+            let place = params.places[index];
+            let kept = self.held[place];
+            for (section, (from, memory)) in self.from[place].iter_mut().zip(&mut self.memory[place]).enumerate().take(curve.sizes[index]) {
+                if section < kept {
+                    *from = now[place][section];
+                } else {
+                    *from = UNITY;
+                    *memory = [0.0; 2 * CHANNELS];
+                }
+            }
+            held[place] = curve.sizes[index];
+        }
+        self.held = held;
+        // Before any sound, a setting is simply taken.
+        self.glide_left = if self.sounding { self.glide_len } else { 0 };
         self.curve = curve;
         self.params = params;
     }
 
     pub(crate) fn reset(&mut self) {
-        self.memory = [[[0.0; 2 * CHANNELS]; MAX_SECTIONS]; MAX_BANDS];
+        self.memory = [[[0.0; 2 * CHANNELS]; MAX_SECTIONS]; MEMORY_PLACES];
+        self.sounding = false;
+        self.glide_left = 0;
     }
 
     /// Equalise interleaved stereo samples in place.
     pub(crate) fn process(&mut self, stereo: &mut [f32]) {
         if !self.params.active {
+            // Switched off, it passes the sound as it is: back to unity
+            // from where the preamp was, over the block.
+            if self.sounding && self.preamp_now != 1.0 {
+                glide(stereo, self.preamp_now, 1.0);
+            }
+            self.preamp_now = 1.0;
+            self.sounding = true;
             self.note_peak(stereo);
             return;
         }
-        if self.preamp != 1.0 {
+        // A new preamp is reached over the block, not stepped to: a step in
+        // the level is a click.
+        let frames = stereo.len() / CHANNELS;
+        if !self.sounding {
+            self.preamp_now = self.preamp;
+            self.sounding = true;
+        }
+        if self.preamp_now != self.preamp && frames > 0 {
+            glide(stereo, self.preamp_now, self.preamp);
+            self.preamp_now = self.preamp;
+        } else if self.preamp != 1.0 {
             for sample in stereo.iter_mut() {
                 *sample *= self.preamp;
             }
         }
-        for band in 0..self.curve.count {
-            let channels = self.curve.channels[band];
-            for section in 0..self.curve.sizes[band] {
-                let c = &self.curve.sections[band][section];
-                let memory = &mut self.memory[band][section];
-                // Transposed direct form II: well behaved when coefficients
-                // change. A one-sided band runs on its side alone, so it
-                // costs half of one that works on both.
-                match channels {
-                    Channels::Both => {
-                        let (mut l1, mut l2, mut r1, mut r2) = (memory[0], memory[1], memory[2], memory[3]);
-                        for frame in stereo.chunks_exact_mut(CHANNELS) {
-                            let x = frame[0] as f64;
-                            let y = c[0] * x + l1;
-                            l1 = c[1] * x - c[3] * y + l2;
-                            l2 = c[2] * x - c[4] * y;
-                            frame[0] = y as f32;
-
-                            let x = frame[1] as f64;
-                            let y = c[0] * x + r1;
-                            r1 = c[1] * x - c[3] * y + r2;
-                            r2 = c[2] * x - c[4] * y;
-                            frame[1] = y as f32;
-                        }
-                        *memory = [l1, l2, r1, r2];
-                    }
-                    Channels::Mid | Channels::Side => {
-                        // Into middle and sides, the one part through the
-                        // filter, and back. The sums are exact in double
-                        // precision, so the part left alone comes back as it
-                        // was: a mono signal through a band on the sides is
-                        // the same, bit for bit.
-                        let on_side = channels == Channels::Side;
-                        let (mut z1, mut z2) = (memory[0], memory[1]);
-                        for frame in stereo.chunks_exact_mut(CHANNELS) {
-                            let (left, right) = (frame[0] as f64, frame[1] as f64);
-                            let (mid, side) = ((left + right) * 0.5, (left - right) * 0.5);
-                            let x = if on_side { side } else { mid };
-                            let y = c[0] * x + z1;
-                            z1 = c[1] * x - c[3] * y + z2;
-                            z2 = c[2] * x - c[4] * y;
-                            let (mid, side) = if on_side { (mid, y) } else { (y, side) };
-                            frame[0] = (mid + side) as f32;
-                            frame[1] = (mid - side) as f32;
-                        }
-                        memory[0] = z1;
-                        memory[1] = z2;
-                    }
-                    Channels::Left | Channels::Right => {
-                        let side = if channels == Channels::Left { 0 } else { 1 };
-                        let (mut z1, mut z2) = (memory[2 * side], memory[2 * side + 1]);
-                        for frame in stereo.chunks_exact_mut(CHANNELS) {
-                            let x = frame[side] as f64;
-                            let y = c[0] * x + z1;
-                            z1 = c[1] * x - c[3] * y + z2;
-                            z2 = c[2] * x - c[4] * y;
-                            frame[side] = y as f32;
-                        }
-                        memory[2 * side] = z1;
-                        memory[2 * side + 1] = z2;
+        if self.glide_left == 0 {
+            filter(stereo, &self.curve, &self.curve.sections, &self.params.places, &mut self.memory);
+        } else {
+            // Gliding to new coefficients: a short stretch at a time, each
+            // with coefficients a step further along.
+            let mut rest = &mut *stereo;
+            while !rest.is_empty() {
+                let frames = (rest.len() / CHANNELS).min(GLIDE_STRETCH);
+                let (part, next) = rest.split_at_mut(frames * CHANNELS);
+                self.glide_left = self.glide_left.saturating_sub(frames as u32);
+                let along = 1.0 - f64::from(self.glide_left) / f64::from(self.glide_len.max(1));
+                let mut sections = self.curve.sections;
+                for ((band, place), size) in sections.iter_mut().zip(&self.params.places).zip(&self.curve.sizes).take(self.curve.count) {
+                    for (now, from) in band.iter_mut().zip(&self.from[*place]).take(*size) {
+                        *now = between(from, now, along);
                     }
                 }
-                // Flush denormals so a decaying tail cannot slow the CPU down.
-                for value in memory.iter_mut() {
-                    if value.abs() < 1e-30 {
-                        *value = 0.0;
-                    }
+                filter(part, &self.curve, &sections, &self.params.places, &mut self.memory);
+                if self.glide_left == 0 {
+                    filter(next, &self.curve, &self.curve.sections, &self.params.places, &mut self.memory);
+                    break;
                 }
+                rest = next;
             }
         }
         self.note_peak(stereo);
@@ -838,6 +971,58 @@ impl Processor for EqUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sine_block(rate: f32, hz: f32, start: usize, frames: usize) -> Vec<f32> {
+        (start..start + frames)
+            .flat_map(|n| {
+                let v = 0.3 * (std::f32::consts::TAU * hz * n as f32 / rate).sin();
+                [v, v]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn switching_off_a_band_leaves_the_others_their_memory() {
+        // Memory went by a band's count among the switched-on ones: switch
+        // one off and every band after it took its neighbour's memory, a
+        // click. Each band keeps its own now.
+        let rate = 48_000;
+        let mut spec = EqSpec {
+            enabled: true,
+            bands: vec![Band::peak(200.0, 6.0), Band::peak(1000.0, -6.0), Band::new(BandKind::HighShelf, 4000.0, 4.0, 0.7)],
+            ..EqSpec::default()
+        };
+        let mut unit = EqUnit::new(rate);
+        unit.configure(&spec);
+        for block in 0..20 {
+            let mut audio = sine_block(rate as f32, 3000.0, block * 480, 480);
+            unit.process(&mut audio);
+        }
+        let shelf_before = unit.memory[2];
+        spec.bands[1].enabled = false;
+        unit.configure(&spec);
+        assert_eq!(unit.memory[2], shelf_before, "the shelf lost its memory");
+    }
+
+    #[test]
+    fn a_new_preamp_is_glided_to() {
+        let rate = 48_000;
+        let mut spec = EqSpec { enabled: true, preamp_db: -12.0, bands: vec![Band::peak(1000.0, 0.5)], ..EqSpec::default() };
+        let mut unit = EqUnit::new(rate);
+        unit.configure(&spec);
+        let mut audio = vec![0.25f32; 960];
+        unit.process(&mut audio);
+        spec.preamp_db = 12.0;
+        unit.configure(&spec);
+        // A steady level: no step from one sample to the next bigger than
+        // the glide's share of the change.
+        let mut audio = vec![0.25f32; 960];
+        unit.process(&mut audio);
+        let steepest = audio.chunks_exact(CHANNELS).map(|f| f[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(steepest < 0.01, "the level stepped by {steepest}");
+        let last = audio[audio.len() - 1];
+        assert!((last / 0.25 - 10f32.powf(12.0 / 20.0)).abs() < 0.1, "did not get there: {last}");
+    }
 
     /// Level in dB that a sine of `freq` comes out at on each channel,
     /// measured by running it.
@@ -1207,7 +1392,11 @@ mod tests {
         assert_eq!(audio[0], 0.5);
         state.configure(&EqSpec { enabled: true, preamp_db: -6.0, ..EqSpec::default() });
         state.process(&mut audio);
-        assert!((audio[0] - 0.2506).abs() < 0.001);
+        // Glided to over the block: it starts near where it was and ends
+        // where it was asked to be.
+        assert!((audio[0] - 0.5).abs() < 0.01, "{}", audio[0]);
+        assert!((audio[audio.len() - 1] - 0.2506).abs() < 0.001, "{}", audio[audio.len() - 1]);
+        state.process(&mut audio[..2]);
     }
 
     #[test]

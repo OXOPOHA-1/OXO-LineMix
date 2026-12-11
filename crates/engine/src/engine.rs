@@ -85,6 +85,8 @@ struct Structure {
     /// `(link, branch)` for the links that start from a branch.
     link_branches: Vec<(Id, Id)>,
     latency_ms: u32,
+    /// Capture devices taken as they are (see `GraphSpec::raw_capture`).
+    raw_capture: bool,
     /// What to listen in on, and on which endpoint (`None` = the default).
     listen: Option<(ListenTarget, Option<String>)>,
 }
@@ -130,6 +132,25 @@ impl Engine {
             })
             .expect("spawn control thread");
         Self { shared, control, thread: Some(thread) }
+    }
+
+    /// Keep the last minutes of output `sink` in `rewind` (`None`: of no
+    /// output). Outputs made later are not included: call again after
+    /// `apply`.
+    pub fn set_rewind(&self, sink: Option<Id>, rewind: Option<Arc<crate::rewind::Rewind>>) {
+        let registry = self.shared.registry.lock();
+        for (id, shared) in &registry.sinks {
+            let wanted = if Some(*id) == sink { rewind.clone() } else { None };
+            let mut kept = shared.rewind.lock();
+            let same = match (&*kept, &wanted) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                *kept = wanted;
+            }
+        }
     }
 
     /// Make the running streams match `graph`.
@@ -181,6 +202,7 @@ impl Engine {
             branches: graph.sources.iter().flat_map(|s| s.branches.iter().map(|b| (b.id, s.id))).collect(),
             link_branches: graph.links.iter().filter_map(|l| l.branch.map(|branch| (l.id, branch))).collect(),
             latency_ms: graph.latency_ms.clamp(MIN_LATENCY_MS, MAX_LATENCY_MS),
+            raw_capture: graph.raw_capture,
             listen: graph.listen.as_ref().map(|listen| (listen.target, listen.endpoint.clone())),
         };
         if registry.structure.as_ref() == Some(&structure) {
@@ -614,7 +636,7 @@ impl Control {
             match kind {
                 SourceKind::Device { endpoint } => {
                     wanted_captures
-                        .insert(CaptureKey { source: *id, target: CaptureTarget::Endpoint(endpoint.clone()) });
+                        .insert(CaptureKey { source: *id, target: CaptureTarget::Endpoint(endpoint.clone(), structure.raw_capture) });
                 }
                 SourceKind::Loopback { endpoint } => {
                     wanted_captures

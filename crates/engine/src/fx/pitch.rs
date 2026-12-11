@@ -75,6 +75,8 @@ pub(crate) struct PitchUnit {
     window: usize,
     glide: f64,
     mix: f32,
+    /// The mix as it is now: a new one is glided to over a block.
+    mix_now: f32,
     ring: [Vec<f32>; CHANNELS],
     write: usize,
     /// How far behind the newest sound the head heard reads, frames (from 1
@@ -101,6 +103,7 @@ impl PitchUnit {
             window: 2,
             glide: 0.0,
             mix: 1.0,
+            mix_now: f32::NAN,
             ring: [Vec::new(), Vec::new()],
             write: 0,
             head: 1.0,
@@ -119,22 +122,26 @@ impl PitchUnit {
     fn configure(&mut self, spec: &PitchSpec) {
         self.spec = *spec;
         let spec = spec.sanitised();
-        let window = ((spec.window_ms / 1000.0 * self.rate as f32) as usize).max(16);
-        if window != self.window {
-            self.window = window;
+        let fresh = self.ring[0].is_empty();
+        if fresh {
+            // Room for the longest window, and for a head leaving it while
+            // the sound crosses over: a new window keeps the sound (made
+            // anew, the ring dropped it, a hole).
             self.matched = (MATCH_MS / 1000.0 * self.rate as f32) as usize;
+            let most = ((MAX_WINDOW_MS / 1000.0 * self.rate as f32) as usize).max(16);
+            let crossing = (0.015 * self.rate as f32) as usize;
             for ring in &mut self.ring {
-                ring.clear();
-                ring.resize(window + self.matched + 4, 0.0);
+                ring.resize(most + self.matched + crossing + 4, 0.0);
             }
-            let room = window + 2 * self.matched + 8;
+            let room = most + 2 * self.matched + 8;
             for buffer in [&mut self.near, &mut self.playing, &mut self.power] {
-                buffer.clear();
                 buffer.reserve(room);
             }
-            self.write = 0;
-            self.start();
         }
+        let window = ((spec.window_ms / 1000.0 * self.rate as f32) as usize).max(16);
+        let resized = window != self.window;
+        let was_still = self.glide == 0.0;
+        self.window = window;
         let ratio = 2f64.powf(f64::from(spec.semitones) / 12.0);
         // Read slower than written (lower) and the heads fall behind, so
         // their delay grows; faster (higher) and it shrinks.
@@ -143,10 +150,23 @@ impl PitchUnit {
         // A crossing half the shortest a head can glide alone, at most 15 ms.
         let shortest = (1.0 - LANDING_SHARE) * self.span() / self.glide.abs().max(1e-9);
         self.cross = (0.5 * shortest).min(0.015 * f64::from(self.rate)).max(16.0) as usize;
-        if self.glide == 0.0 {
-            // Unmoved: one head right in the middle, heard alone.
+        if fresh {
             self.start();
+        } else if self.glide == 0.0 && (resized || !was_still) {
+            // Unmoved: one head right in the middle, heard alone; the sound
+            // crosses over to it from where it was.
+            self.hand_over(1.0 + 0.5 * self.span());
+        } else if self.glide != 0.0 && resized {
+            let to = self.landing(self.head);
+            self.hand_over(to);
         }
+    }
+
+    /// The sound passed over to a head at `to`, from the one heard now.
+    fn hand_over(&mut self, to: f64) {
+        self.leaving = self.head;
+        self.head = to;
+        self.crossing = self.cross;
     }
 
     /// The window's span, frames: how far behind a head can read.
@@ -255,7 +275,13 @@ impl Processor for PitchUnit {
 
     fn run(&mut self, stereo: &mut [f32]) {
         let span = self.span();
+        if !self.mix_now.is_finite() {
+            self.mix_now = self.mix;
+        }
+        let mix_step = (self.mix - self.mix_now) / (stereo.len() / CHANNELS).max(1) as f32;
         for frame in stereo.chunks_exact_mut(CHANNELS) {
+            self.mix_now += mix_step;
+            let mix = self.mix_now;
             for (ring, sample) in self.ring.iter_mut().zip(frame.iter()) {
                 ring[self.write] = *sample;
             }
@@ -267,14 +293,17 @@ impl Processor for PitchUnit {
                 std::array::from_fn(|channel| self.read(channel, self.head))
             };
             for (sample, wet) in frame.iter_mut().zip(wet) {
-                *sample = *sample * (1.0 - self.mix) + wet * self.mix;
+                *sample = *sample * (1.0 - mix) + wet * mix;
+            }
+            if self.crossing > 0 {
+                // The head left may run out of a window just made shorter:
+                // it stays inside the ring.
+                self.leaving = (self.leaving + self.glide).clamp(1.0, (self.ring[0].len() - 2) as f64);
+                self.crossing -= 1;
             }
             if self.glide != 0.0 {
                 self.head += self.glide;
-                if self.crossing > 0 {
-                    self.leaving += self.glide;
-                    self.crossing -= 1;
-                } else {
+                if self.crossing == 0 {
                     // Near the end, with room for a whole crossing: a new
                     // head is set down and the sound passed over to it.
                     let left = if self.glide < 0.0 { self.head - 1.0 } else { 1.0 + span - self.head };
@@ -287,6 +316,7 @@ impl Processor for PitchUnit {
             }
             self.write = (self.write + 1) % self.ring[0].len();
         }
+        self.mix_now = self.mix;
     }
 
     fn clear(&mut self) {

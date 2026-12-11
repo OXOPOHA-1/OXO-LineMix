@@ -23,5 +23,11 @@ raw-window-handle = "0.6"
 [build-dependencies]
 winresource = "0.1"
 
+[features]
+# The program fails on purpose some seconds after it starts, to see Windows
+# start it again (see `main`). For the developer. Not in an ordinary build:
+# the program people run has no switch that ends it and all its sound.
+fail-after = []
+
 [lints]
 workspace = true
