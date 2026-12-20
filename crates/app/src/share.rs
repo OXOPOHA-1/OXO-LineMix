@@ -221,7 +221,7 @@ pub fn build(config: &Config, selection: &Selection, present: &[DeviceInfo]) -> 
             match &source.kind {
                 SourceKind::Device { endpoint } => note(endpoint, false, source.awaiting.as_ref(), &source.name),
                 SourceKind::Loopback { endpoint } => note(endpoint, true, source.awaiting.as_ref(), &source.name),
-                SourceKind::App { .. } | SourceKind::Silence => {}
+                SourceKind::App { .. } | SourceKind::Silence | SourceKind::Inlet { .. } => {}
             }
         }
         for sink in &profile.setup.sinks {
@@ -770,7 +770,7 @@ pub fn adopt_awaited(config: &mut Config, present: &[DeviceInfo]) -> bool {
             let (endpoint, render) = match &setup.sources[index].kind {
                 SourceKind::Device { endpoint } => (endpoint.clone(), false),
                 SourceKind::Loopback { endpoint } => (endpoint.clone(), true),
-                SourceKind::App { .. } | SourceKind::Silence => {
+                SourceKind::App { .. } | SourceKind::Silence | SourceKind::Inlet { .. } => {
                     setup.sources[index].awaiting = None;
                     changed = true;
                     continue;
@@ -835,7 +835,7 @@ pub fn follow_devices(config: &mut Config, present: &[DeviceInfo]) -> bool {
             let (endpoint, render) = match &source.kind {
                 SourceKind::Device { endpoint } => (endpoint.clone(), false),
                 SourceKind::Loopback { endpoint } => (endpoint.clone(), true),
-                SourceKind::App { .. } | SourceKind::Silence => continue,
+                SourceKind::App { .. } | SourceKind::Silence | SourceKind::Inlet { .. } => continue,
             };
             if source.awaiting.is_some() {
                 continue;
@@ -976,7 +976,7 @@ pub fn devices_in_use(package: &Package, choices: &Choices) -> Vec<bool> {
             match &source.kind {
                 SourceKind::Device { endpoint } => used.insert((endpoint, false)),
                 SourceKind::Loopback { endpoint } => used.insert((endpoint, true)),
-                SourceKind::App { .. } | SourceKind::Silence => false,
+                SourceKind::App { .. } | SourceKind::Silence | SourceKind::Inlet { .. } => false,
             };
         }
         for sink in &profile.setup.sinks {
@@ -1456,7 +1456,7 @@ fn remap_devices(setup: &mut Setup, chosen: &HashMap<(&str, bool), (Option<&str>
         let (before, render) = match &source.kind {
             SourceKind::Device { endpoint } => (endpoint.clone(), false),
             SourceKind::Loopback { endpoint } => (endpoint.clone(), true),
-            SourceKind::App { .. } | SourceKind::Silence => continue,
+            SourceKind::App { .. } | SourceKind::Silence | SourceKind::Inlet { .. } => continue,
         };
         let kind_of = |endpoint: String| if render { SourceKind::Loopback { endpoint } } else { SourceKind::Device { endpoint } };
         let Some((here, note)) = chosen.get(&(before.as_str(), render)) else { continue };
@@ -1711,6 +1711,7 @@ mod tests {
             pair: 0,
             hotkey: None,
             fx: Default::default(),
+            sound: Default::default(),
             legacy_eq: Default::default(),
         }
     }

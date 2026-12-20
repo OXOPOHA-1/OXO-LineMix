@@ -125,6 +125,7 @@ enum NodeFold {
     Pair,
     Channels,
     Fallback,
+    ProgramSound,
 }
 
 /// The width of a pill shrunk to its icon (as tall as a full one).
@@ -646,7 +647,9 @@ impl App {
 
     fn refresh_devices(&mut self) {
         match list_devices() {
-            Ok(devices) => self.devices = devices,
+            // The programs' own outputs are LineMix's own business: not
+            // offered as devices to take or to play into.
+            Ok(devices) => self.devices = devices.into_iter().filter(|device| !device.adapter.starts_with(crate::own_output::NAME)).collect(),
             Err(error) => log::warn!("could not list devices: {error}"),
         }
     }
@@ -1841,7 +1844,7 @@ impl App {
                 format!("{} {}", strings.system_sound_of, self.device(endpoint).map_or("…", |d| d.description.as_str())),
             ),
             SourceKind::App { exe_path } => (icon::APP, apps::exe_name(exe_path)),
-            SourceKind::Silence => (icon::AUDIO, String::new()),
+            SourceKind::Silence | SourceKind::Inlet { .. } => (icon::AUDIO, String::new()),
         };
         let is_app = matches!(source.kind, SourceKind::App { .. });
         let note = self.status_note(id, is_app, strings)
@@ -1851,7 +1854,7 @@ impl App {
         // connected: said in red, with a button to put another in its place.
         let gone = match &source.kind {
             SourceKind::Device { endpoint } | SourceKind::Loopback { endpoint } => self.device(endpoint).is_none(),
-            SourceKind::App { .. } | SourceKind::Silence => false,
+            SourceKind::App { .. } | SourceKind::Silence | SourceKind::Inlet { .. } => false,
         };
         let (note, absent) = Self::absent_note(gone, source.awaiting.as_ref(), note, strings);
         let effective = core.source_muted(source);
@@ -2857,6 +2860,26 @@ impl App {
                         }
                     }
                 }
+                // A program: taken the usual way, or all it plays, through
+                // an output of its own (see `own_output`).
+                if let SourceKind::App { .. } = core.config.sources[index].kind {
+                    use crate::config::ProgramSound;
+                    const WAYS: [ProgramSound; 3] = [ProgramSound::Usual, ProgramSound::Whole, ProgramSound::WholeUnheard];
+                    let now = core.config.sources[index].sound;
+                    let at = WAYS.iter().position(|way| *way == now).unwrap_or(0);
+                    if fold(app, ui, NodeFold::ProgramSound, strings.program_sound, strings.program_sounds[at]) {
+                        // What each way means is said when the mouse rests
+                        // on it, not written under the choice.
+                        for ((way, name), hint) in WAYS.into_iter().zip(strings.program_sound_rows).zip(strings.program_sound_hints) {
+                            if widgets::radio_row(ui, name, way == now).on_hover_text(hint).clicked() && way != now {
+                                core.config.sources[index].sound = way;
+                                app.node_fold = None;
+                                // Its own output plugged in or given back too.
+                                core.commit();
+                            }
+                        }
+                    }
+                }
             }
 
             if let Some(index) = core.config.sinks.iter().position(|s| s.id == id) {
@@ -2950,7 +2973,7 @@ impl App {
             let endpoint = match &source.kind {
                 SourceKind::Device { endpoint } | SourceKind::Loopback { endpoint } => Some(endpoint.as_str()),
                 SourceKind::App { exe_path } => return source.name != apps::display_name(exe_path) && source.name != apps::exe_name(exe_path),
-                SourceKind::Silence => return true,
+                SourceKind::Silence | SourceKind::Inlet { .. } => return true,
             };
             (&source.name, endpoint, &source.awaiting)
         } else if let Some(sink) = config.sinks.iter().find(|s| s.id == id) {

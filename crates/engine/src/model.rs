@@ -25,6 +25,10 @@ pub enum SourceKind {
     /// plugged into whose effects make sound of their own (a soundboard).
     /// The application makes these up as it runs; they are never saved.
     Silence,
+    /// Sound the program holds itself and hands over directly (see
+    /// [`crate::inlet`]): what is pushed into the inlet of this name. Made
+    /// up by the application as it runs too, and never saved.
+    Inlet { name: String },
 }
 
 /// Where a sink sends its audio to.
@@ -112,6 +116,11 @@ pub struct SinkSpec {
     /// The LineMix cable this output plays into, when it is to sleep while
     /// no program records from that cable (see [`crate::Engine::cable_recording`]).
     pub sleeps_with: Option<u32>,
+    /// Played as soon as it can be, for sound somebody waits to hear: the
+    /// device is given no more than it needs until it asks again, and the
+    /// lines into it keep the shortest cushion that holds ([`PROMPT_LATENCY_MS`]).
+    /// Both grow by themselves where the computer turns out to be late.
+    pub prompt: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,6 +219,10 @@ pub const DEFAULT_LATENCY_MS: u32 = 20;
 /// packet runs dry before every one of them arrives.
 pub const MIN_LATENCY_MS: u32 = 10;
 pub const MAX_LATENCY_MS: u32 = 200;
+/// The cushion of a line into a prompt output (see [`SinkSpec::prompt`]):
+/// what a device takes at a time (10 ms) and half as much again, for sound
+/// that arrives a little late.
+pub const PROMPT_LATENCY_MS: u32 = 15;
 
 /// Runtime state of a source or sink, for display.
 #[derive(Clone, Debug, PartialEq, Eq)]

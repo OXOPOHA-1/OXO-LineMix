@@ -203,6 +203,18 @@ pub fn snapshot() -> Defaults {
     Defaults { roles, live }
 }
 
+/// The playback and the recording endpoint of the cable whose serial is
+/// `serial`, as far as Windows has them.
+pub fn endpoints_of(serial: &str) -> (Option<String>, Option<String>) {
+    let _com = Com::new();
+    let Ok(enumerator) = enumerator() else { return (None, None) };
+    let of = |flow: EDataFlow| unsafe {
+        let collection = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE).ok()?;
+        (0..collection.GetCount().unwrap_or(0)).filter_map(|index| collection.Item(index).ok()).find(|device| is_of_cable(device, serial)).and_then(|device| id_of(&device))
+    };
+    (of(eRender), of(eCapture))
+}
+
 /// How many live endpoints belong to the cable whose serial is `serial`.
 pub fn live_endpoints(serial: &str) -> usize {
     let _com = Com::new();

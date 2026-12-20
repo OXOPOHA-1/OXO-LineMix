@@ -52,6 +52,13 @@ pub struct Core {
     /// Sources and outputs playing on Windows' default device for now, with
     /// that device's endpoint.
     pub on_fallback: HashMap<Id, String>,
+    /// The programs' own outputs: the cables asked for, how each stands in
+    /// Windows and the device each program is played on to (by source), and
+    /// the book of the programs moved, with what they had.
+    own_cables: Vec<crate::own_output::OwnCable>,
+    own: HashMap<Id, crate::own_output::Standing>,
+    heard_on: HashMap<Id, String>,
+    moved: crate::own_output::Moved,
     /// Plays the sounds that answer keys, and the pair it has ready.
     cues: linemix_engine::CuePlayer,
     cue_sounds: Option<(CueKey, [Arc<linemix_engine::CueSound>; 2])>,
@@ -194,18 +201,165 @@ impl Core {
             listens: HashMap::new(),
             present: None,
             on_fallback: HashMap::new(),
+            own_cables: Vec::new(),
+            own: HashMap::new(),
+            heard_on: HashMap::new(),
+            // What a run before left moved (closed with a program in its
+            // own output, or died) is given back at the first look round.
+            moved: crate::own_output::Moved::load(),
             cues: linemix_engine::CuePlayer::new(),
             cue_sounds: None,
             saver: Saver::default(),
         };
         core.push_to_engine();
-        core.cables.sync(&core.config.cables);
+        // Plugged in, and no more: programs a run before left moved are
+        // given back at the first look round, not here. This is the thread
+        // the window is about to be made on, and asking Windows about
+        // programs' sound here would leave the thread using COM in a way a
+        // window cannot be made in (measured: LineMix did not start).
+        core.plug_cables();
         core
+    }
+
+    /// Plug in and out what the setup asks for: the user's cables, and an
+    /// output of its own for every program taken as a source.
+    fn sync_cables(&mut self) {
+        self.note_own_cables();
+        // Given back while its cable is still there to be moved out of.
+        self.give_back();
+        self.cables.sync(&self.config.cables, &self.own_cables);
+    }
+
+    /// As [`Self::sync_cables`], without asking Windows about any program.
+    fn plug_cables(&mut self) {
+        self.note_own_cables();
+        self.cables.sync(&self.config.cables, &self.own_cables);
+    }
+
+    /// The own outputs the setup asks for now, and none kept of the rest.
+    fn note_own_cables(&mut self) {
+        // At rest no line runs, and a program played into its own output
+        // would be heard by nobody: the programs play where Windows plays.
+        let own = if self.resting { Vec::new() } else { crate::own_output::wanted(&self.config) };
+        for cable in self.own_cables.iter().filter(|cable| !own.contains(cable)) {
+            self.own.remove(&cable.source);
+            self.heard_on.remove(&cable.source);
+        }
+        self.own_cables = own;
+    }
+
+    /// Every program LineMix moved that is no longer to be in its own
+    /// output plays where it played before again: on the device it had as
+    /// its own, or where Windows plays by default. What cannot be given
+    /// back now (the program is closed, or has no audio session to ask
+    /// Windows through) stays in the book, and is tried again at every look
+    /// and at the next start.
+    fn give_back(&mut self) {
+        if self.moved.is_empty() {
+            return;
+        }
+        let changed = self.moved.give_back(
+            &self.own_cables,
+            |program| std::path::Path::new(program).exists(),
+            |program, had| {
+                let pids = session_holders(&linemix_engine::apps::program_sessions(program));
+                // Every process asked through has to take it: one that
+                // does not was not answered for, and is asked again.
+                let not_taken = pids.iter().filter(|pid| !linemix_cable::per_program::set_output(**pid, had)).count();
+                !pids.is_empty() && not_taken == 0
+            },
+        );
+        if changed {
+            self.moved.save();
+        }
+    }
+
+    /// Every program plays where it played before LineMix again: LineMix is
+    /// being closed, and the cables go with it. What could not be given
+    /// back is in the book for the next start.
+    pub fn give_programs_back(&mut self) {
+        self.own_cables.clear();
+        self.own.clear();
+        self.heard_on.clear();
+        self.give_back();
+    }
+
+    /// See how the programs' own outputs stand in Windows, and move each
+    /// program that runs into its own. Returns whether anything changed
+    /// that the lines have to be told.
+    fn look_at_own_outputs(&mut self) -> bool {
+        use crate::own_output::Standing;
+        let mut standing: HashMap<Id, Standing> = HashMap::new();
+        let mut heard_on: HashMap<Id, String> = HashMap::new();
+        let mut book_changed = false;
+        if !self.own_cables.is_empty() {
+            let render: Vec<linemix_engine::DeviceInfo> = linemix_engine::list_devices()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|device| device.flow == linemix_engine::Flow::Render)
+                .collect();
+            let is_own_output = |device: &linemix_engine::DeviceInfo| {
+                device.adapter.starts_with(crate::own_output::NAME) || device.name.starts_with(crate::own_output::NAME)
+            };
+            // The device Windows plays on by default.
+            let default = render.iter().find(|device| device.is_default && !is_own_output(device)).map(|device| device.id.clone());
+            for cable in &self.own_cables {
+                if self.cables.state(cable.id) != Some(crate::cables::CableState::On) {
+                    continue;
+                }
+                let mut now = self.own.get(&cable.source).cloned().unwrap_or_default();
+                if now.playback.is_none() || now.recording.is_none() {
+                    (now.playback, now.recording) = linemix_cable::defaults::endpoints_of(&crate::cables::own_serial(cable));
+                }
+                if let Some(playback) = &now.playback {
+                    // Asked through the processes that hold the program's
+                    // sessions: Windows answers for no other (see
+                    // `per_program`). A program that has played nothing yet
+                    // has none, and cannot be moved yet: it is, at the first
+                    // look after its first sound, and Windows keeps the
+                    // setting for its next starts.
+                    let sessions = linemix_engine::apps::program_sessions(&cable.exe_path);
+                    let pids = session_holders(&sessions);
+                    // What it has is written down before it is moved, and
+                    // only once: it is moved only if that could be read.
+                    if !self.moved.knows(&cable.exe_path)
+                        && let Some(had) = pids.iter().find_map(|pid| linemix_cable::per_program::output_of(*pid).ok())
+                    {
+                        let is_ours = |endpoint: &str| {
+                            endpoint.eq_ignore_ascii_case(playback) || render.iter().any(|device| device.id.eq_ignore_ascii_case(endpoint) && is_own_output(device))
+                        };
+                        book_changed |= self.moved.remember(&cable.exe_path, had, is_ours);
+                    }
+                    if self.moved.knows(&cable.exe_path) {
+                        for pid in &pids {
+                            linemix_cable::per_program::set_output(*pid, Some(playback));
+                        }
+                    }
+                    // Taken from its own output unless it plays, and only
+                    // elsewhere: into a device chosen in its own settings.
+                    now.in_use = sessions.iter().any(|session| session.endpoint.eq_ignore_ascii_case(playback)) || !sessions.iter().any(|session| session.playing);
+                }
+                // Played on to the device it had as its own, if that is
+                // here; else to the one Windows plays on by default.
+                let had = self.moved.had(&cable.exe_path).and_then(|had| render.iter().find(|device| device.id.eq_ignore_ascii_case(had) && !is_own_output(device)));
+                if let Some(device) = had.map(|device| device.id.clone()).or_else(|| default.clone()) {
+                    heard_on.insert(cable.source, device);
+                }
+                standing.insert(cable.source, now);
+            }
+        }
+        if book_changed {
+            self.moved.save();
+        }
+        let changed = standing != self.own || heard_on != self.heard_on;
+        self.own = standing;
+        self.heard_on = heard_on;
+        changed
     }
 
     /// Call after changing `config.cables`: plugs and unplugs as needed.
     pub fn commit_cables(&mut self) {
-        self.cables.sync(&self.config.cables);
+        self.sync_cables();
         self.unsaved_since.get_or_insert_with(Instant::now);
     }
 
@@ -285,6 +439,7 @@ impl Core {
         }
         let mut graph = graph_spec(&self.config, &self.keys, self.listen);
         self.on_fallback = self.present.as_ref().map(|present| use_fallbacks(&self.config, &mut graph, present)).unwrap_or_default();
+        crate::own_output::apply(&mut graph, &self.own, &self.heard_on, &crate::own_output::unheard(&self.config));
         if !self.config.settings.keep_cables_awake
             && let Some(present) = &self.present
         {
@@ -346,6 +501,16 @@ impl Core {
     pub fn look_around(&mut self) {
         self.listen_for_keys();
         self.size_rewind();
+        // A source added or taken away since: its own output with it.
+        if !self.resting && crate::own_output::asks_other_than(&self.config, &self.own_cables) {
+            self.sync_cables();
+        } else {
+            // Programs that could not be given back yet are tried again.
+            self.give_back();
+        }
+        if self.look_at_own_outputs() {
+            self.push_to_engine();
+        }
     }
 
     /// Save the last minutes kept as a WAV file in the folder for them, on a
@@ -411,6 +576,8 @@ impl Core {
         self.resting = true;
         self.listen = None;
         self.recording = None;
+        self.sync_cables();
+        self.look_at_own_outputs();
         self.push_to_engine();
         log::info!("quit; the cables stay in Windows");
     }
@@ -418,6 +585,7 @@ impl Core {
     /// Started again after `rest`: every line runs as it did.
     pub fn wake(&mut self) {
         if std::mem::take(&mut self.resting) {
+            self.sync_cables();
             self.push_to_engine();
             log::info!("started again");
         }
@@ -427,6 +595,14 @@ impl Core {
     pub fn commit(&mut self) {
         // Blocks may have been added, removed or moved.
         self.config.sync_switches();
+        // A program no longer taken whole (its source taken away, switched
+        // to the usual way, another profile) is given back and its own
+        // output let go of before the lines are told: told first, they took
+        // it from a cable it was still being played into, which it then
+        // left, and it was not heard until the next look round.
+        if !self.resting && crate::own_output::asks_other_than(&self.config, &self.own_cables) {
+            self.sync_cables();
+        }
         self.push_to_engine();
         self.unsaved_since.get_or_insert_with(Instant::now);
     }
@@ -494,6 +670,7 @@ impl Core {
             pair: 0,
             hotkey: None,
             fx: Default::default(),
+            sound: Default::default(),
             legacy_eq: Default::default(),
             awaiting: None,
             known: None,
@@ -1492,6 +1669,7 @@ pub fn graph_spec(config: &Config, keys: &Hotkeys, listen: Option<ListenTarget>)
                 muted: keys.muted(s.id, s.muted, &s.hotkey),
                 fx: held_effects(&s.fx, keys),
                 sleeps_with: None,
+                prompt: false,
             })
             .collect(),
         links: config
@@ -1526,6 +1704,16 @@ pub fn graph_spec(config: &Config, keys: &Hotkeys, listen: Option<ListenTarget>)
         sources_stay_awake: config.settings.keep_sources_awake,
         raw_capture: config.settings.raw_microphones,
     }
+}
+
+/// The processes that hold a program's audio `sessions`, each once: the
+/// ones Windows answers for about the program's own output (see
+/// `linemix_cable::per_program`).
+fn session_holders(sessions: &[linemix_engine::apps::ProgramSession]) -> Vec<u32> {
+    let mut pids: Vec<u32> = sessions.iter().map(|session| session.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 /// Whether the ring of the last minutes that is there (`kept`: the output

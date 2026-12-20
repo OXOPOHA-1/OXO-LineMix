@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use parking_lot::Mutex;
 
-use crate::session::{InsertFactory, RecordingWatch, Session};
+use crate::session::{InsertFactory, RecordingWatch, Session, Tap};
 use crate::uac1::{self, CableSpec};
 use crate::uac2;
 use crate::usbip::{self, DeviceSummary};
@@ -34,6 +34,8 @@ struct Slot {
     insert: Option<InsertFactory>,
     /// Told when a program starts or stops recording from the cable.
     watch: Option<RecordingWatch>,
+    /// Given what Windows plays into the cable as it arrives.
+    tap: Option<Arc<dyn Tap>>,
 }
 
 struct Shared {
@@ -119,7 +121,7 @@ impl CableHost {
                 slot.spec = spec;
             }
             None => {
-                cables.insert(id, Slot { spec, session: None, insert: None, watch: None });
+                cables.insert(id, Slot { spec, session: None, insert: None, watch: None, tap: None });
             }
         }
         busid(id)
@@ -131,6 +133,15 @@ impl CableHost {
     pub fn set_insert(&self, id: u32, insert: Option<InsertFactory>) {
         if let Some(slot) = self.shared.cables.lock().get_mut(&id) {
             slot.insert = insert;
+        }
+    }
+
+    /// Have `tap` given what Windows plays into the cable, the moment it
+    /// arrives. Takes effect the next time the cable is plugged in, so call
+    /// it before attaching.
+    pub fn set_tap(&self, id: u32, tap: Option<Arc<dyn Tap>>) {
+        if let Some(slot) = self.shared.cables.lock().get_mut(&id) {
+            slot.tap = tap;
         }
     }
 
@@ -221,7 +232,7 @@ fn serve(shared: &Shared, mut stream: TcpStream) {
                 cables.values_mut().find(|slot| busid(slot.spec.id) == wanted && slot.session.is_none()).and_then(
                     |slot| {
                         let insert = slot.insert.as_ref().map(|make| make(slot.spec.quality.rate()));
-                        let session = Session::new(slot.spec.clone(), &stream, insert, slot.watch.clone()).ok()?;
+                        let session = Session::new(slot.spec.clone(), &stream, insert, slot.watch.clone(), slot.tap.clone()).ok()?;
                         slot.session = Some(session.clone());
                         Some((session, slot.spec.clone(), slot.watch.clone()))
                     },

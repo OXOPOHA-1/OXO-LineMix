@@ -103,6 +103,8 @@ pub(super) struct Stream {
     pub(super) render: IAudioRenderClient,
     pub(super) format: StreamFormat,
     pub(super) buffer_frames: u32,
+    /// What the device takes at a time.
+    pub(super) period_frames: u32,
     pub(super) event: Event,
 }
 
@@ -132,9 +134,16 @@ pub(super) unsafe fn open(endpoint: &str) -> Result<Stream, OpenError> {
         result.map_err(fail("initialize"))?;
 
         let buffer_frames = client.GetBufferSize().map_err(fail("buffer size"))?;
+        let mut period = 0i64;
+        // Not told: taken for the whole buffer, which is how every output
+        // is filled that is not a prompt one.
+        let period_frames = match client.GetDevicePeriod(Some(&mut period), None) {
+            Ok(()) if period > 0 => ((period as u64 * format.rate as u64).div_ceil(10_000_000) as u32).min(buffer_frames),
+            _ => buffer_frames,
+        };
         client.SetEventHandle(event.handle()).map_err(fail("event handle"))?;
         let render: IAudioRenderClient = client.GetService().map_err(fail("render service"))?;
-        Ok(Stream { client, render, format, buffer_frames, event })
+        Ok(Stream { client, render, format, buffer_frames, period_frames, event })
     }
 }
 
@@ -191,6 +200,9 @@ fn run(
     let mut unwanted_since: Option<Instant> = None;
     // The device is empty after a start: that is no gap.
     let mut fresh = true;
+    // What a prompt output keeps in its device beyond what the device takes
+    // at a time (see `SinkSpec::prompt`).
+    let mut reserve = rate * PROMPT_RESERVE_MS / 1000;
 
     let stopped_by_owner = loop {
         let woke = match &stream {
@@ -267,8 +279,19 @@ fn run(
 
         let mut state =
             Mixer { mix: &mut mix, scratch: &mut scratch, gain: &mut gain, chain: &mut chain, guard: &mut guard, overload: &mut overload };
-        if unsafe { fill(stream, shared, &mut feeds, &mut state, tap.as_mut(), fresh) }.is_err() {
-            break false;
+        let most = match shared.prompt.load(Ordering::Relaxed) {
+            true => stream.period_frames.saturating_add(reserve).min(stream.buffer_frames),
+            false => stream.buffer_frames,
+        };
+        match unsafe { fill(stream, shared, &mut feeds, &mut state, tap.as_mut(), fresh, most) } {
+            Err(_) => break false,
+            // It ran dry with that little in it: this computer is late now
+            // and then, and the output keeps more from here on.
+            Ok(true) if most < stream.buffer_frames => {
+                reserve += rate * PROMPT_RESERVE_MS / 1000;
+                log::info!("render {endpoint}: ran dry, now keeps {} ms beyond what the device takes", reserve * 1000 / rate);
+            }
+            Ok(_) => {}
         }
         fresh = false;
     };
@@ -300,7 +323,13 @@ struct Mixer<'a> {
     overload: &'a mut OverloadNote,
 }
 
-/// Mix all feeds into whatever space the device buffer has free.
+/// What a prompt output keeps in its device beyond what the device takes at
+/// a time, and by how much more each time it runs dry, ms.
+const PROMPT_RESERVE_MS: u32 = 3;
+
+/// Mix all feeds into the device buffer, until it holds `most` frames (all
+/// it has room for, or less for a prompt output). Says whether the device
+/// had run dry.
 unsafe fn fill(
     stream: &Stream,
     shared: &SinkShared,
@@ -308,17 +337,19 @@ unsafe fn fill(
     state: &mut Mixer,
     tap: Option<&mut FeedTx>,
     fresh: bool,
-) -> windows::core::Result<()> {
+    most: u32,
+) -> windows::core::Result<bool> {
     unsafe {
         let padding = stream.client.GetCurrentPadding()?;
         // Nothing left in the device: it played a gap before this fill
         // (unless it has only just started).
-        if padding == 0 && !fresh {
+        let dry = padding == 0 && !fresh;
+        if dry {
             shared.health.glitch("an output ran dry: it was not filled in time");
         }
-        let frames = stream.buffer_frames.saturating_sub(padding) as usize;
+        let frames = most.saturating_sub(padding) as usize;
         if frames == 0 {
-            return Ok(());
+            return Ok(dry);
         }
         let data = stream.render.GetBuffer(frames as u32)?;
 
@@ -355,6 +386,6 @@ unsafe fn fill(
         // What the device holds now: the delay it adds.
         shared.health.set_latency((padding as usize + frames) as f32 / stream.format.rate as f32 * 1000.0);
         shared.health.flowing();
-        Ok(())
+        Ok(dry)
     }
 }

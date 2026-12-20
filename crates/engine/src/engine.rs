@@ -16,7 +16,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use parking_lot::Mutex;
 
 use crate::model::{
-    GraphSpec, Id, ListenStatus, ListenTarget, MAX_LATENCY_MS, MIN_LATENCY_MS, NodeStatus, SinkKind, SourceKind,
+    GraphSpec, Id, ListenStatus, ListenTarget, MAX_LATENCY_MS, MIN_LATENCY_MS, NodeStatus, PROMPT_LATENCY_MS, SinkKind, SourceKind,
 };
 use crate::pipe::{self, BranchShared, LinkShared, Listen, SinkShared, SourceShared};
 use crate::win::capture::{self, CaptureCmd, CaptureHandle, CaptureTarget};
@@ -84,6 +84,8 @@ struct Structure {
     branches: Vec<(Id, Id)>,
     /// `(link, branch)` for the links that start from a branch.
     link_branches: Vec<(Id, Id)>,
+    /// The outputs played as soon as they can be (`SinkSpec::prompt`).
+    prompt_sinks: Vec<Id>,
     latency_ms: u32,
     /// Capture devices taken as they are (see `GraphSpec::raw_capture`).
     raw_capture: bool,
@@ -184,6 +186,7 @@ impl Engine {
             shared.volume.set(effective_gain(sink.gain, false));
             shared.chain.set(&sink.fx);
             shared.demand.set(sink.sleeps_with.is_some(), recorded);
+            shared.prompt.store(sink.prompt, std::sync::atomic::Ordering::Relaxed);
         }
         for link in &graph.links {
             let shared = registry.links.entry(link.id).or_default();
@@ -201,6 +204,7 @@ impl Engine {
             links: graph.links.iter().map(|l| (l.id, l.source, l.sink)).collect(),
             branches: graph.sources.iter().flat_map(|s| s.branches.iter().map(|b| (b.id, s.id))).collect(),
             link_branches: graph.links.iter().filter_map(|l| l.branch.map(|branch| (l.id, branch))).collect(),
+            prompt_sinks: graph.sinks.iter().filter(|s| s.prompt).map(|s| s.id).collect(),
             latency_ms: graph.latency_ms.clamp(MIN_LATENCY_MS, MAX_LATENCY_MS),
             raw_capture: graph.raw_capture,
             listen: graph.listen.as_ref().map(|listen| (listen.target, listen.endpoint.clone())),
@@ -645,6 +649,9 @@ impl Control {
                 SourceKind::Silence => {
                     wanted_captures.insert(CaptureKey { source: *id, target: CaptureTarget::Silence });
                 }
+                SourceKind::Inlet { name } => {
+                    wanted_captures.insert(CaptureKey { source: *id, target: CaptureTarget::Inlet(name.clone()) });
+                }
                 SourceKind::App { exe_path } => {
                     let processes = processes.get_or_insert_with(apps::snapshot_processes);
                     let roots = apps::program_roots(processes, exe_path);
@@ -727,11 +734,15 @@ impl Control {
             };
             let id = self.next_feed;
             self.next_feed += 1;
+            let latency_ms = match structure.prompt_sinks.contains(&sink_id) {
+                true => structure.latency_ms.min(PROMPT_LATENCY_MS),
+                false => structure.latency_ms,
+            };
             let (tx, rx) = pipe::feed(
                 id,
                 capture.rate,
                 sink.handle.rate,
-                structure.latency_ms,
+                latency_ms,
                 source_shared.clone(),
                 link_shared.clone(),
             );

@@ -39,6 +39,8 @@ pub(crate) enum CaptureTarget {
     /// Silence, made here at a steady pace: for effects that make sound of
     /// their own on a block nothing is plugged into.
     Silence,
+    /// What is pushed into the inlet of this name (see [`crate::inlet`]).
+    Inlet(String),
 }
 
 pub(crate) enum CaptureCmd {
@@ -102,10 +104,10 @@ pub(crate) fn spawn(
             let alive = alive.clone();
             move || {
                 let _com = ComGuard::new();
-                let stopped_by_owner = if target == CaptureTarget::Silence {
-                    run_silence(&shared, &command_rx, &stop, ready_tx)
-                } else {
-                    run(&target, &shared, &key, &command_rx, &stop, ready_tx)
+                let stopped_by_owner = match &target {
+                    CaptureTarget::Silence => run_silence(&shared, &command_rx, &stop, ready_tx),
+                    CaptureTarget::Inlet(name) => run_inlet(name, &shared, &key, &command_rx, &stop, ready_tx),
+                    _ => run(&target, &shared, &key, &command_rx, &stop, ready_tx),
                 };
                 // A source that is not running is silent to whoever follows it.
                 key.publish(0.0);
@@ -163,6 +165,8 @@ fn run(
     }
     let _ = ready.send(Ok(stream.format.rate));
     drop(ready);
+    // Windows does not say when a source stops on purpose.
+    shared.pauses.forget();
     shared.device_channels.store(stream.format.channels.min(u8::MAX as usize) as u8, std::sync::atomic::Ordering::Relaxed);
     log::info!("capture {target:?} started: {} Hz, {} channels", stream.format.rate, stream.format.channels);
 
@@ -291,33 +295,7 @@ fn run(
         // Nothing is arriving (a program that plays nothing sends
         // nothing): whoever follows this source hears silence.
         key.publish(0.0);
-        let now = Instant::now();
-        if !generating {
-            // Nobody needs silence made: none is owed when somebody does.
-            covered = now;
-            continue;
-        }
-        // Silence made here takes the place of the device's sound, for the
-        // pad to play into; but only once the device has really gone quiet,
-        // not between two of its packets, or the silence would be put into
-        // the middle of live sound. Then as much as the time gone by calls
-        // for, so that the line keeps its pace however late the wake-up.
-        if now.duration_since(last_real) < Duration::from_millis(SILENCE_AFTER_MS) {
-            continue;
-        }
-        let owed = (now.duration_since(covered).as_secs_f64() * rate as f64) as usize;
-        let most = rate as usize / 10;
-        let frames = owed.min(most);
-        if frames == 0 {
-            continue;
-        }
-        covered = if owed > most { now } else { covered + Duration::from_secs_f64(frames as f64 / rate as f64) };
-        block.clear();
-        block.resize(frames * CHANNELS, 0.0);
-        chain.run(&shared.chain, feeds.is_heard(), &mut block);
-        // Branches (blocks) run their own effects as the block is pushed.
-        shared.meter.report(peak(&block));
-        feeds.push(&block);
+        make_silence(generating, rate, last_real, &mut covered, shared, &mut feeds, &mut block, &mut chain);
     };
 
     if let Some(stream) = stream {
@@ -326,6 +304,141 @@ fn run(
         }
     }
     stopped_by_owner
+}
+
+/// Nothing arrives from the source. If something on it makes sound of its
+/// own (`generating`), make silence in the place of the source's sound, for
+/// the pad to play into; but only once the source has really gone quiet
+/// (`last_real` is when it last gave anything), not between two of its
+/// packets, or the silence would be put into the middle of live sound. Then
+/// as much as the time gone by since `covered` calls for, so that the line
+/// keeps its pace however late the wake-up.
+#[allow(clippy::too_many_arguments)]
+fn make_silence(
+    generating: bool,
+    rate: u32,
+    last_real: Instant,
+    covered: &mut Instant,
+    shared: &SourceShared,
+    feeds: &mut FanOut,
+    block: &mut Vec<f32>,
+    chain: &mut SourceChain,
+) {
+    let now = Instant::now();
+    if !generating {
+        // Nobody needs silence made: none is owed when somebody does.
+        *covered = now;
+        return;
+    }
+    if now.duration_since(last_real) < Duration::from_millis(SILENCE_AFTER_MS) {
+        return;
+    }
+    let owed = (now.duration_since(*covered).as_secs_f64() * rate as f64) as usize;
+    let most = rate as usize / 10;
+    let frames = owed.min(most);
+    if frames == 0 {
+        return;
+    }
+    *covered = if owed > most { now } else { *covered + Duration::from_secs_f64(frames as f64 / rate as f64) };
+    block.clear();
+    block.resize(frames * CHANNELS, 0.0);
+    chain.run(&shared.chain, feeds.is_heard(), block);
+    // Branches (blocks) run their own effects as the block is pushed.
+    shared.meter.report(peak(block));
+    feeds.push(block);
+}
+
+/// The stream of a source that is handed its sound from inside the program
+/// (see [`crate::inlet`]): whatever is pushed into the inlet called `name`,
+/// through the source's effects, into the feeds. Returns true if it ended
+/// because the owner asked.
+fn run_inlet(
+    name: &str,
+    shared: &SourceShared,
+    key: &KeyCell,
+    commands: &Receiver<CaptureCmd>,
+    stop: &Event,
+    ready: Sender<Result<u32, OpenError>>,
+) -> bool {
+    let Some(inlet) = crate::inlet::find(name) else {
+        let _ = ready.send(Err(OpenError::Missing));
+        return true;
+    };
+    let rate = inlet.rate();
+    let _ = ready.send(Ok(rate));
+    drop(ready);
+    shared.device_channels.store(CHANNELS as u8, Ordering::Relaxed);
+    log::info!("inlet {name} started: {rate} Hz");
+
+    let _priority = ProAudioPriority::enter();
+    let capacity = rate as usize * CHANNELS;
+    let mut feeds = FanOut::new(rate, capacity);
+    let mut block: Vec<f32> = Vec::with_capacity(capacity);
+    let mut chain = SourceChain::new(rate);
+    chain.state.prepare(&shared.chain);
+    let mut last_real = Instant::now();
+    let mut covered = last_real;
+    // What was pushed while nobody read is old.
+    inlet.discard();
+    shared.pauses.set(inlet.is_stopped());
+
+    loop {
+        chain.state.update(&shared.chain);
+        let generating = chain.state.has_generator() || feeds.has_generator();
+        if let Wake::Stop = wait_audio_or_stop(inlet.arrived(), stop, if generating { GENERATOR_TICK_MS } else { 100 }) {
+            return true;
+        }
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                CaptureCmd::AddFeed(feed) => feeds.add(feed),
+                CaptureCmd::RemoveFeed(id) => feeds.remove(id),
+            }
+        }
+        feeds.drop_abandoned();
+
+        block.clear();
+        inlet.take(&mut block);
+        // After the sound is taken: said in the order things happen, so
+        // this is how the source stands now.
+        shared.pauses.set(inlet.is_stopped());
+        if block.is_empty() {
+            key.publish(0.0);
+            make_silence(generating, rate, last_real, &mut covered, shared, &mut feeds, &mut block, &mut chain);
+            continue;
+        }
+        last_real = Instant::now();
+        covered = last_real;
+        shared.health.flowing();
+        apply_channel_mode(shared.channel_mode(), &mut block);
+        key.publish(peak(&block) * shared.gain.get());
+        let ran = chain.run(&shared.chain, feeds.is_heard(), &mut block);
+        shared.meter.report(peak(&block));
+        if !ran {
+            block.fill(0.0);
+        }
+        feeds.push(&block);
+    }
+}
+
+/// What the source's channel setting makes of stereo that is already here.
+fn apply_channel_mode(mode: crate::model::ChannelMode, stereo: &mut [f32]) {
+    use crate::model::ChannelMode;
+    if mode == ChannelMode::Stereo {
+        return;
+    }
+    for frame in stereo.chunks_exact_mut(CHANNELS) {
+        let (left, right) = (frame[0], frame[1]);
+        (frame[0], frame[1]) = match mode {
+            ChannelMode::Stereo => (left, right),
+            ChannelMode::Mono => {
+                let mid = (left + right) * 0.5;
+                (mid, mid)
+            }
+            ChannelMode::Left => (left, left),
+            ChannelMode::Right => (right, right),
+            ChannelMode::Swap => (right, left),
+        };
+    }
 }
 
 /// How long a microphone may send nothing before its stream is taken for
@@ -485,6 +598,7 @@ pub(super) unsafe fn open(target: &CaptureTarget) -> Result<Stream, OpenError> {
             CaptureTarget::Loopback(id) => open_endpoint(id, AUDCLNT_STREAMFLAGS_LOOPBACK, false)?,
             CaptureTarget::Process(pid) => open_process(*pid)?,
             CaptureTarget::Silence => return Err(OpenError::Failed("silence is made, not opened".into())),
+            CaptureTarget::Inlet(_) => return Err(OpenError::Failed("an inlet is read, not opened".into())),
         }
     };
     unsafe {

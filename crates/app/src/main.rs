@@ -12,6 +12,7 @@ mod hotkeys;
 mod i18n;
 mod import;
 mod intercept;
+mod own_output;
 mod keys;
 mod platform;
 mod plugin_settings;
@@ -275,6 +276,9 @@ fn main() {
 
     shared.shutdown();
     let _ = platform_thread.join();
+    // The programs given outputs of their own play where Windows plays
+    // again: their cables go with this process.
+    shared.core.lock().give_programs_back();
     shared.core.lock().save_if_due(true);
 }
 

@@ -158,11 +158,12 @@ struct Run {
     prompt: bool,
     /// Send the playback transfer with this number one transfer late.
     late: Option<usize>,
+    tap: Option<std::sync::Arc<dyn linemix_cable::Tap>>,
 }
 
 impl Run {
     fn new(quality: Quality) -> Self {
-        Self { quality, insert: None, prompt: false, late: None }
+        Self { quality, insert: None, prompt: false, late: None, tap: None }
     }
 }
 
@@ -203,7 +204,7 @@ fn pass_through(run: Run) -> Outcome {
     // test's doing rather than the cable's.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Run { quality, insert, prompt, late } = run;
+    let Run { quality, insert, prompt, late, tap } = run;
     let sample_bytes = quality.sample_bytes();
     // A packet per frame at full speed, per microframe at high speed.
     let packets_per_ms = quality.packets_per_ms() as usize;
@@ -215,6 +216,7 @@ fn pass_through(run: Run) -> Outcome {
     let host = CableHost::start(0).unwrap();
     let busid = host.add(CableSpec { prompt, ..spec(1, quality) });
     host.set_insert(1, insert);
+    host.set_tap(1, tap);
     let mut usb = Host::import(host.port(), &busid).expect("import");
     usb.control_out([0x00, 9, 1, 0, 0, 0, 0, 0]);
     usb.control_out([0x01, 11, 1, 0, 1, 0, 0, 0]);
@@ -509,3 +511,73 @@ fn an_insert_processes_what_passes_and_an_idle_one_changes_nothing() {
     }
 }
 
+
+/// A tap that keeps what it is given.
+#[derive(Default)]
+struct Kept {
+    sound: std::sync::Mutex<Vec<f32>>,
+    stops: std::sync::atomic::AtomicU32,
+}
+
+impl linemix_cable::Tap for Kept {
+    fn sound(&self, stereo: &[f32]) {
+        self.sound.lock().unwrap().extend_from_slice(stereo);
+    }
+
+    fn stopped(&self) {
+        self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_tap_is_given_all_that_is_played_as_it_was_played() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    for quality in [Quality::Standard, Quality::High, Quality::Ultra] {
+        let kept = Arc::new(Kept::default());
+        // The cable halves what passes through it: the tap gets the sound
+        // as it was played, the recording side as the cable made it.
+        let half: linemix_cable::InsertFactory = Arc::new(|_rate| Box::new(Gain { factor: 0.5, active: true }));
+        let outcome = pass_through(Run { tap: Some(kept.clone()), insert: Some(half), ..Run::new(quality) });
+        let full = (1u32 << (8 * quality.sample_bytes() - 1)) as f32;
+        let given = kept.sound.lock().unwrap().clone();
+        // Every transfer, the last ones too, which the recording side had
+        // not been asked for when the run ended.
+        assert_eq!(given.len(), outcome.played.len(), "{quality:?}");
+        for (at, (given, played)) in given.iter().zip(&outcome.played).enumerate() {
+            assert_eq!(*given, *played as f32 / full, "{quality:?}, sample {at}");
+        }
+        assert_ne!(outcome.heard[..8], outcome.played[outcome.offset()..][..8], "the cable did not process");
+        // Unplugged at the end of the run: told that the sound stopped.
+        let waited = Instant::now();
+        while kept.stops.load(Ordering::SeqCst) == 0 {
+            assert!(waited.elapsed() < Duration::from_secs(2), "{quality:?}: never told that it stopped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn a_tap_is_told_when_windows_stops_playing() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    let kept = Arc::new(Kept::default());
+    let host = CableHost::start(0).unwrap();
+    let busid = host.add(spec(7, Quality::High));
+    host.set_tap(7, Some(kept.clone()));
+    let mut usb = Host::import(host.port(), &busid).expect("import");
+    usb.control_out([0x00, 9, 1, 0, 0, 0, 0, 0]);
+    // Recording starts and stops: nothing to the tap.
+    usb.control_out([0x01, 11, 1, 0, 2, 0, 0, 0]);
+    usb.control_out([0x01, 11, 0, 0, 2, 0, 0, 0]);
+    assert_eq!(kept.stops.load(Ordering::SeqCst), 0);
+    // Playback starts: not a stop. It stops: told, before Windows has its answer.
+    usb.control_out([0x01, 11, 1, 0, 1, 0, 0, 0]);
+    assert_eq!(kept.stops.load(Ordering::SeqCst), 0);
+    usb.control_out([0x01, 11, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(kept.stops.load(Ordering::SeqCst), 1);
+    // The device is set up anew while playing: a stop too.
+    usb.control_out([0x01, 11, 1, 0, 1, 0, 0, 0]);
+    usb.control_out([0x00, 9, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(kept.stops.load(Ordering::SeqCst), 2);
+}

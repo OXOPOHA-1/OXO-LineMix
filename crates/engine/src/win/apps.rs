@@ -3,7 +3,8 @@
 
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{CloseHandle, S_OK};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, S_OK};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2,
     IAudioSessionManager2, eRender,
@@ -16,7 +17,11 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use super::{ComGuard, devices, utf16_until_nul, wide};
 
@@ -111,7 +116,8 @@ pub fn program_roots(processes: &[ProcessEntry], exe_path: &str) -> Vec<u32> {
     roots
 }
 
-/// A program that has an audio session open.
+/// A program that can be taken as a source: one with an audio session
+/// open, or one with a window on the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppInfo {
     /// Full path of the executable; this identifies the program.
@@ -122,27 +128,155 @@ pub struct AppInfo {
     pub playing: bool,
 }
 
-/// Programs that currently have an audio session on any output device.
+/// Programs that can be taken as a source: those with an audio session on
+/// any output device, and those with a window open that have made no sound
+/// yet. (Only the first were offered once: a browser just started, with
+/// nothing played in it, has no session, and was not in the list however
+/// often one looked, until something was played in it.)
 pub fn list_audio_apps() -> Vec<AppInfo> {
     let _com = ComGuard::new();
     let processes = snapshot_processes();
     let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|p| (p.pid, p)).collect();
     let own_pid = std::process::id();
-
-    let mut apps: Vec<AppInfo> = Vec::new();
-    for (pid, playing) in session_processes().unwrap_or_default() {
+    let program_of = |pid: u32| {
         let root = top_of_program(&by_pid, pid);
-        if root == own_pid {
-            continue;
-        }
-        let Some(exe_path) = process_path(root).or_else(|| process_path(pid)) else { continue };
-        match apps.iter_mut().find(|app| app.exe_path.eq_ignore_ascii_case(&exe_path)) {
-            Some(app) => app.playing |= playing,
-            None => apps.push(AppInfo { name: display_name(&exe_path), exe_path, playing }),
-        }
-    }
+        if root == own_pid { None } else { process_path(root).or_else(|| process_path(pid)) }
+    };
+    let with_sound: Vec<(String, bool)> =
+        session_processes().unwrap_or_default().into_iter().filter_map(|(pid, playing)| Some((program_of(pid)?, playing))).collect();
+    let with_windows: Vec<String> = window_processes().into_iter().filter_map(program_of).collect();
+    let windows_own = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let mut apps: Vec<AppInfo> = offered(with_sound, with_windows, &windows_own)
+        .into_iter()
+        .map(|(exe_path, playing)| AppInfo { name: display_name(&exe_path), exe_path, playing })
+        .collect();
     apps.sort_by(|a, b| b.playing.cmp(&a.playing).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     apps
+}
+
+/// The programs to offer, each once, with whether it is playing: every one
+/// with a sound session, then those that only have a window, but not
+/// Windows' own (the shell and its hosts have windows all the time and
+/// would crowd the list; with a sound session they are offered as before).
+fn offered(with_sound: Vec<(String, bool)>, with_windows: Vec<String>, windows_own: &str) -> Vec<(String, bool)> {
+    let mut programs: Vec<(String, bool)> = Vec::new();
+    for (path, playing) in with_sound {
+        match programs.iter_mut().find(|(known, _)| known.eq_ignore_ascii_case(&path)) {
+            Some(program) => program.1 |= playing,
+            None => programs.push((path, playing)),
+        }
+    }
+    let windows_own = format!("{}\\", windows_own.trim_end_matches('\\').to_lowercase());
+    for path in with_windows {
+        if !path.to_lowercase().starts_with(&windows_own) && !programs.iter().any(|(known, _)| known.eq_ignore_ascii_case(&path)) {
+            programs.push((path, false));
+        }
+    }
+    programs
+}
+
+/// The processes that have a window of their own on the screen: shown,
+/// titled, belonging to no other window, not a tool window, and not one
+/// Windows keeps hidden (a suspended store app's).
+fn window_processes() -> Vec<u32> {
+    unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
+        unsafe {
+            let found = &mut *(found.0 as *mut Vec<u32>);
+            let mut cloaked = 0u32;
+            let hidden = DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4).is_ok() && cloaked != 0;
+            let own = IsWindowVisible(window).as_bool()
+                && GetWindowTextLengthW(window) > 0
+                && GetWindow(window, GW_OWNER).is_err()
+                && GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+                && !hidden;
+            let mut pid = 0u32;
+            if own && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid != 0 && !found.contains(&pid) {
+                found.push(pid);
+            }
+            true.into()
+        }
+    }
+    let mut found: Vec<u32> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&raw mut found as isize));
+    }
+    found
+}
+
+/// One audio session of a program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramSession {
+    /// The process that holds it: for a browser, not its main process but
+    /// the helper that plays its sound.
+    pub pid: u32,
+    /// The playback endpoint it is on, as Windows gives its id.
+    pub endpoint: String,
+    /// Making sound right now (as opposed to merely holding the session).
+    pub playing: bool,
+}
+
+/// The audio sessions of the program at `exe_path` on every active playback
+/// endpoint, from one look at the processes and one at the sessions. A
+/// session is the program's when the top-most process of the program it is
+/// in (or, if that cannot be read, its own process) runs `exe_path`, case
+/// ignored: in any language, a user's folder need not be in Latin letters.
+pub fn program_sessions(exe_path: &str) -> Vec<ProgramSession> {
+    let _com = ComGuard::new();
+    let processes = snapshot_processes();
+    let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|p| (p.pid, p)).collect();
+    let wanted = exe_path.to_lowercase();
+    // A process holds sessions on several devices: asked about once.
+    let mut belongs: HashMap<u32, bool> = HashMap::new();
+    let mut found = Vec::new();
+    unsafe {
+        let Ok(collection) = devices::enumerator().and_then(|enumerator| enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)) else {
+            return found;
+        };
+        for index in 0..collection.GetCount().unwrap_or(0) {
+            let Ok(device) = collection.Item(index) else { continue };
+            let Ok(endpoint) = devices::device_id(&device) else { continue };
+            for (pid, playing) in sessions_of(&device) {
+                let ours = *belongs.entry(pid).or_insert_with(|| {
+                    let root = top_of_program(&by_pid, pid);
+                    process_path(root).or_else(|| process_path(pid)).is_some_and(|path| path.to_lowercase() == wanted)
+                });
+                if ours {
+                    found.push(ProgramSession { pid, endpoint: endpoint.clone(), playing });
+                }
+            }
+        }
+    }
+    found
+}
+
+/// `(pid, is_playing)` for every live audio session on one render device.
+fn sessions_of(device: &windows::Win32::Media::Audio::IMMDevice) -> Vec<(u32, bool)> {
+    let mut found: Vec<(u32, bool)> = Vec::new();
+    unsafe {
+        let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return found };
+        let Ok(sessions) = manager.GetSessionEnumerator() else { return found };
+        for session_index in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(session) = sessions.GetSession(session_index) else { continue };
+            let Ok(control) = windows::core::Interface::cast::<IAudioSessionControl2>(&session) else { continue };
+            if control.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let Ok(state) = control.GetState() else { continue };
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let Ok(pid) = control.GetProcessId() else { continue };
+            if pid == 0 {
+                continue;
+            }
+            let playing = state == AudioSessionStateActive;
+            match found.iter_mut().find(|(p, _)| *p == pid) {
+                Some(entry) => entry.1 |= playing,
+                None => found.push((pid, playing)),
+            }
+        }
+    }
+    found
 }
 
 /// `(pid, is_playing)` for every live audio session on every render device.
@@ -152,23 +286,7 @@ fn session_processes() -> windows::core::Result<Vec<(u32, bool)>> {
         let collection = devices::enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
         for index in 0..collection.GetCount()? {
             let Ok(device) = collection.Item(index) else { continue };
-            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
-            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
-            for session_index in 0..sessions.GetCount().unwrap_or(0) {
-                let Ok(session) = sessions.GetSession(session_index) else { continue };
-                let Ok(control) = windows::core::Interface::cast::<IAudioSessionControl2>(&session) else { continue };
-                if control.IsSystemSoundsSession() == S_OK {
-                    continue;
-                }
-                let Ok(state) = control.GetState() else { continue };
-                if state == AudioSessionStateExpired {
-                    continue;
-                }
-                let Ok(pid) = control.GetProcessId() else { continue };
-                if pid == 0 {
-                    continue;
-                }
-                let playing = state == AudioSessionStateActive;
+            for (pid, playing) in sessions_of(&device) {
                 match found.iter_mut().find(|(p, _)| *p == pid) {
                     Some(entry) => entry.1 |= playing,
                     None => found.push((pid, playing)),
@@ -248,6 +366,28 @@ fn units_at(block: &[u8], data: *const std::ffi::c_void, count: usize) -> Vec<u1
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_with_a_window_and_no_sound_yet_is_offered() {
+        let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+        let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let with_sound = vec![(chrome.to_owned(), false), (chrome.to_uppercase(), true), (r"C:\Windows\explorer.exe".to_owned(), true)];
+        let with_windows = vec![edge.to_owned(), chrome.to_owned(), r"C:\WINDOWS\System32\notepad.exe".to_owned(), edge.to_owned()];
+        let offered = offered(with_sound, with_windows, r"C:\Windows");
+        // The one with sound once, playing; Windows' own only where it has
+        // sound; the silent browser offered, once.
+        assert_eq!(offered, vec![(chrome.to_owned(), true), (r"C:\Windows\explorer.exe".to_owned(), true), (edge.to_owned(), false)]);
+    }
+
+    #[test]
+    fn the_windows_on_the_screen_are_read_without_harm() {
+        // Whatever is open while the tests run: no process twice.
+        let found = window_processes();
+        let mut once = found.clone();
+        once.sort_unstable();
+        once.dedup();
+        assert_eq!(once.len(), found.len());
+    }
 
     #[test]
     fn text_is_read_from_any_place_in_the_block_and_never_past_it() {

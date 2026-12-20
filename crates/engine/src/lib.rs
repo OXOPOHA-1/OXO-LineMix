@@ -8,6 +8,7 @@
 pub mod dsp;
 pub mod cue;
 mod engine;
+pub mod inlet;
 mod keys;
 pub mod fx;
 pub mod model;

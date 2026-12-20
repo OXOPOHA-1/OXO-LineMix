@@ -18,11 +18,13 @@
 pub mod attach;
 pub mod defaults;
 mod host;
+pub mod levels;
+pub mod per_program;
 mod session;
 pub mod uac1;
 pub mod uac2;
 pub mod usbip;
 
 pub use host::{CableHost, CableInfo};
-pub use session::{Insert, InsertFactory, RecordingWatch};
+pub use session::{Insert, InsertFactory, RecordingWatch, Tap};
 pub use uac1::{CableSpec, Quality};

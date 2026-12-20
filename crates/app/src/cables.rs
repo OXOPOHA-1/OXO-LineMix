@@ -87,6 +87,17 @@ pub fn serial_of(cable: &config::Cable) -> String {
     spec_of(cable).serial()
 }
 
+/// What a program's own output is plugged in as: a cable of the usual kind
+/// at 48 kHz and 24 bits, which carries what Windows mixes unchanged.
+fn own_spec(cable: &crate::own_output::OwnCable) -> CableSpec {
+    CableSpec { id: cable.id, name: cable.name.clone(), quality: linemix_cable::Quality::High, prompt: false }
+}
+
+/// The serial number of a program's own output.
+pub fn own_serial(cable: &crate::own_output::OwnCable) -> String {
+    own_spec(cable).serial()
+}
+
 /// Page the driver that cables need can be downloaded from.
 pub const DRIVER_URL: &str = "https://github.com/vadimgrn/usbip-win2/releases/latest";
 
@@ -163,16 +174,20 @@ impl Cables {
         attach::is_available()
     }
 
-    /// Make the plugged-in cables match the configuration.
-    pub fn sync(&self, cables: &[config::Cable]) {
+    /// Make the plugged-in cables match the configuration, and the
+    /// programs' own outputs `own` (see `own_output`).
+    pub fn sync(&self, cables: &[config::Cable], own: &[crate::own_output::OwnCable]) {
         for cable in cables {
             self.set_fx(cable.id, &cable.fx);
         }
-        self.chains.lock().retain(|id, _| cables.iter().any(|cable| cable.id == *id));
+        self.chains.lock().retain(|id, _| cables.iter().any(|cable| cable.id == *id) || own.iter().any(|cable| cable.id == *id));
         let wanted = cables
             .iter()
             .filter(|cable| cable.enabled)
             .map(|cable| (spec_of(cable), cable.default_roles))
+            // An own output never keeps a role Windows gives it on arrival:
+            // nothing but its program is to play into it.
+            .chain(own.iter().map(|cable| (own_spec(cable), 0)))
             .collect();
         let _ = self.requests.send(Request::Sync(wanted));
     }
@@ -245,7 +260,12 @@ impl Worker {
                 return;
             }
             match CableHost::start(0) {
-                Ok(host) => self.host = Some(host),
+                Ok(host) => {
+                    self.host = Some(host);
+                    // No program's own volume changes reach what a cable
+                    // carries (see the module).
+                    linemix_cable::levels::keep();
+                }
                 Err(error) => {
                     for (spec, _) in &wanted {
                         self.set(spec.id, Some(CableState::Failed(error.to_string())));
@@ -285,6 +305,12 @@ impl Worker {
             let recording = self.recording.clone();
             let watch: RecordingWatch = Arc::new(move |on| recording(id, on));
             host.set_watch(id, Some(watch));
+            // A program's own output hands what is played into it straight
+            // to the engine (see `own_output`).
+            if crate::own_output::is_own(id) {
+                let tap = crate::own_output::Handover::new(id, quality.rate()).map(|tap| Arc::new(tap) as Arc<dyn linemix_cable::Tap>);
+                host.set_tap(id, tap);
+            }
             if host.list().iter().any(|cable| cable.spec.id == id && cable.attached) {
                 self.set(id, Some(CableState::On));
                 continue;

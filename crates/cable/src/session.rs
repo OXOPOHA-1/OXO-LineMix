@@ -31,6 +31,11 @@ use crate::usbip::{self, Command, DIR_IN, DIR_OUT, ECONNRESET, EPIPE, IsoPacket,
 /// Little-endian signed PCM of 2 or 3 bytes a sample to floats.
 fn decode(wire: &[u8], sample_bytes: usize, samples: &mut Vec<f32>) {
     samples.clear();
+    decode_more(wire, sample_bytes, samples);
+}
+
+/// The same, added to what `samples` holds.
+fn decode_more(wire: &[u8], sample_bytes: usize, samples: &mut Vec<f32>) {
     if sample_bytes == 2 {
         samples.extend(wire.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
     } else {
@@ -265,6 +270,19 @@ pub type InsertFactory = Arc<dyn Fn(u32) -> Box<dyn Insert> + Send + Sync>;
 /// stops (`false`) recording from the cable. Must return quickly.
 pub type RecordingWatch = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Something that is given what Windows plays into a cable the moment it
+/// arrives, ahead of the cable's recording side (which gets it when it is
+/// due, a transfer later, and hands it on through Windows): for a listener
+/// inside the program that wants it with no delay it can do without.
+/// Called from the cable's own thread; must return quickly.
+pub trait Tap: Send + Sync {
+    /// Interleaved stereo at the cable's rate, as it was played: before
+    /// whatever the cable itself does to the sound on its way through.
+    fn sound(&self, stereo: &[f32]);
+    /// Windows stopped playing into the cable.
+    fn stopped(&self);
+}
+
 /// One playback packet entering the cable: whole sample frames only,
 /// whatever the host sent, and through the insert if it is active. Marks
 /// the packet transferred, or failed if it points outside the transfer.
@@ -446,6 +464,9 @@ pub(crate) struct Session {
     /// Told when recording starts or stops. Held while it is told, so that
     /// what it is told comes in the order it happened.
     watch: Mutex<Option<RecordingWatch>>,
+    /// Given the playback audio as it arrives, and working memory for it.
+    tap: Option<Arc<dyn Tap>>,
+    tapped: Mutex<Vec<f32>>,
 }
 
 impl Session {
@@ -454,6 +475,7 @@ impl Session {
         stream: &TcpStream,
         insert: Option<Box<dyn Insert>>,
         watch: Option<RecordingWatch>,
+        tap: Option<Arc<dyn Tap>>,
     ) -> std::io::Result<Arc<Self>> {
         let packets_per_ms = spec.quality.packets_per_ms();
         Ok(Arc::new(Self {
@@ -476,6 +498,8 @@ impl Session {
             stop: AtomicBool::new(false),
             gaps: AtomicU32::new(0),
             watch: Mutex::new(watch),
+            tap,
+            tapped: Mutex::new(Vec::with_capacity(4096)),
         }))
     }
 
@@ -552,6 +576,26 @@ impl Session {
         if let Ok(pacer) = pacer {
             let _ = pacer.join();
         }
+        // Unplugged: nothing plays into it any more.
+        if let Some(tap) = &self.tap {
+            tap.stopped();
+        }
+    }
+
+    /// Hand the audio of a playback transfer to the tap.
+    fn tap(&self, tap: &dyn Tap, packets: &[IsoPacket], data: &[u8]) {
+        let frame_bytes = self.spec.frame_bytes();
+        let sample_bytes = self.spec.quality.sample_bytes();
+        let mut samples = self.tapped.lock();
+        samples.clear();
+        for packet in packets {
+            let (from, to) = (packet.offset as usize, packet.offset as usize + packet.length as usize);
+            let Some(audio) = data.get(from..to) else { continue };
+            decode_more(&audio[..audio.len() - audio.len() % frame_bytes], sample_bytes, &mut samples);
+        }
+        if !samples.is_empty() {
+            tap.sound(&samples);
+        }
     }
 
     fn submit(&self, submit: Submit) {
@@ -606,6 +650,9 @@ impl Session {
         queue.next_free = first_slot + submit.packets.len() as i64;
         let data = if is_playback { submit.data } else { Vec::with_capacity(submit.buffer_length) };
         let mut packets = submit.packets;
+        if is_playback && let Some(tap) = &self.tap {
+            self.tap(&**tap, &packets, &data);
+        }
         if is_playback && self.spec.prompt {
             // Prompt mode: the audio is ready for the recording side now.
             let State { early, insert, samples, wire, .. } = &mut *state;
@@ -679,11 +726,14 @@ impl Session {
                 }
                 let mut state = self.state.lock();
                 state.configuration = value as u8;
-                state.playback_alt = 0;
+                let was_playing = std::mem::take(&mut state.playback_alt) == 1;
                 let was_recording = std::mem::take(&mut state.capture_alt) == 1;
                 state.ring.clear();
                 state.early.clear();
                 drop(state);
+                if was_playing && let Some(tap) = &self.tap {
+                    tap.stopped();
+                }
                 if was_recording {
                     self.recording(false);
                 }
@@ -712,6 +762,9 @@ impl Session {
                             // when it starts again.
                             state.ring.clear();
                             state.early.clear();
+                            if let Some(tap) = &self.tap {
+                                tap.stopped();
+                            }
                         }
                     }
                     (IF_CAPTURE, 0 | 1) => {

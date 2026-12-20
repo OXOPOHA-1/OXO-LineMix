@@ -131,6 +131,48 @@ pub struct SourceShared {
     /// sound is there the moment a cable wakes, at the price of the device
     /// running all the time.
     pub stay_awake: AtomicBool,
+    /// When its sound stops on purpose, where the source can tell.
+    pub pauses: Pauses,
+}
+
+/// A source that says when its sound stops on purpose (a program stopped
+/// playing into its own output), so that a line running dry then is taken
+/// for the pause it is, and not for sound that came late.
+#[derive(Default)]
+pub struct Pauses {
+    told: AtomicBool,
+    stopped: AtomicBool,
+    count: AtomicU32,
+}
+
+impl Pauses {
+    /// This source says when it stops; until it does, nothing is assumed.
+    pub fn told(&self) -> bool {
+        self.told.load(Ordering::Relaxed)
+    }
+
+    /// How things stand now: stopped, or sounding.
+    pub fn set(&self, stopped: bool) {
+        self.told.store(true, Ordering::Relaxed);
+        if self.stopped.swap(stopped, Ordering::AcqRel) != stopped && stopped {
+            self.count.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// The source is taken another way now, one that tells nothing.
+    pub fn forget(&self) {
+        self.told.store(false, Ordering::Relaxed);
+        self.stopped.store(false, Ordering::Release);
+    }
+
+    /// How many times it has stopped so far.
+    pub fn count(&self) -> u32 {
+        self.count.load(Ordering::Acquire)
+    }
 }
 
 impl SourceShared {
@@ -145,6 +187,7 @@ impl SourceShared {
             device_channels: AtomicU8::new(0),
             health: Health::default(),
             stay_awake: AtomicBool::new(false),
+            pauses: Pauses::default(),
         }
     }
 
@@ -221,6 +264,8 @@ pub struct SinkShared {
     /// [`crate::Engine::set_rewind`]). Its thread only tries the lock: a
     /// block missed while the ring is being changed is no harm.
     pub rewind: Mutex<Option<Arc<crate::rewind::Rewind>>>,
+    /// Played as soon as it can be (see `SinkSpec::prompt`).
+    pub prompt: AtomicBool,
 }
 
 impl SinkShared {
@@ -233,6 +278,7 @@ impl SinkShared {
             health: Health::default(),
             demand: Demand::default(),
             rewind: Mutex::new(None),
+            prompt: AtomicBool::new(false),
         }
     }
 }
@@ -400,6 +446,7 @@ fn build(
         fill: target as f64,
         running: false,
         parked: false,
+        dry: None,
         // A new cable fades in rather than starting with a click.
         gain: Ramp::new(dst_rate, 0.0),
         source,
@@ -650,6 +697,9 @@ pub struct FeedRx {
     running: bool,
     /// True while the link is fully muted and input is simply discarded.
     parked: bool,
+    /// It ran dry and whether that was sound come late is not known yet:
+    /// how many times its source had stopped by then (see [`Pauses`]).
+    dry: Option<u32>,
     /// The gain being applied: glides to every new setting, so that
     /// volume and mute changes never click.
     gain: Ramp,
@@ -697,9 +747,20 @@ impl FeedRx {
         self.discard(queued);
         self.resampler.reset();
         self.running = false;
+        self.dry = None;
         self.fill = self.target;
         self.chain.clear();
         self.gain.jump(0.0);
+    }
+
+    /// The line ran dry because sound came late: a little more cushion from
+    /// now on.
+    fn late(&mut self) {
+        self.target = (self.target + self.src_rate * CUSHION_STEP_SECONDS).min(self.base_target + self.src_rate * CUSHION_EXTRA_SECONDS);
+        self.calm = 0.0;
+        if self.listen.is_none() {
+            self.link.health.glitch("a cable ran dry: its source did not deliver in time");
+        }
     }
 
     /// Add this feed's contribution to `acc` (interleaved stereo at the
@@ -726,6 +787,7 @@ impl FeedRx {
                 self.discard(queued - keep);
             }
             self.running = false;
+            self.dry = None;
             return;
         }
         if self.parked {
@@ -743,6 +805,11 @@ impl FeedRx {
             }
             self.running = true;
             self.fill = self.target;
+            // It ran dry before this: late, unless its source has stopped
+            // since (the word that it stopped may come after the sound ends).
+            if self.dry.take().is_some_and(|stops| self.source.pauses.count() == stops) {
+                self.late();
+            }
         }
 
         // The reader stalled (device hiccup, suspended thread): jump back to
@@ -787,11 +854,12 @@ impl FeedRx {
             out[produced * CHANNELS..].fill(0.0);
             self.running = false;
             self.resampler.reset();
-            // A little more cushion from now on.
-            self.target = (self.target + self.src_rate * CUSHION_STEP_SECONDS).min(self.base_target + self.src_rate * CUSHION_EXTRA_SECONDS);
-            self.calm = 0.0;
-            if self.listen.is_none() {
-                self.link.health.glitch("a cable ran dry: its source did not deliver in time");
+            if !self.source.pauses.told() {
+                self.late();
+            } else if !self.source.pauses.is_stopped() {
+                // Late, or a pause it has not told of yet: seen when sound
+                // comes again.
+                self.dry = Some(self.source.pauses.count());
             }
         }
         if produced == frames {
@@ -910,6 +978,88 @@ mod tests {
             heard = heard.max(peak(&acc));
         }
         assert!((heard - 0.25).abs() < 0.01, "heard {heard}");
+    }
+
+    /// Run a line whose source gives nothing for 100 ms out of every
+    /// second, and say how many gaps were counted and how far the cushion
+    /// grew, ms. `told`: whether the source says that it stopped, and when:
+    /// before the line runs dry, or only when its sound comes again.
+    fn with_pauses(told: Option<bool>) -> (u32, f64) {
+        let source = Arc::new(SourceShared::new());
+        let link = Arc::new(LinkShared::new());
+        let (mut tx, mut rx) = feed(1, 48000, 48000, 15, source.clone(), link.clone());
+        let packet = 480;
+        let input = vec![0.25f32; packet * CHANNELS];
+        let mut acc = vec![0.0f32; packet * CHANNELS];
+        let mut scratch = vec![0.0f32; packet * CHANNELS];
+        if told.is_some() {
+            source.pauses.set(false);
+        }
+        for tick in 0..1000 {
+            let at = tick % 100;
+            if at < 90 {
+                if at == 0 && told == Some(false) && tick > 0 {
+                    // Only now does it say that it had stopped.
+                    source.pauses.set(true);
+                }
+                if told.is_some() {
+                    source.pauses.set(false);
+                }
+                tx.push(&input);
+            } else if at == 90 && told == Some(true) {
+                source.pauses.set(true);
+            }
+            acc.fill(0.0);
+            rx.mix_into(&mut acc, &mut scratch);
+        }
+        (link.health.read().0, (rx.target - rx.base_target) / 48.0)
+    }
+
+    #[test]
+    fn a_pause_the_source_tells_of_is_not_taken_for_sound_come_late() {
+        // Not told: every pause looks like lateness, and the cushion grows
+        // to its limit (this is how every source was treated before).
+        let (gaps, grown) = with_pauses(None);
+        assert!(gaps >= 6 && grown == CUSHION_EXTRA_SECONDS * 1000.0, "{gaps} gaps, grown {grown} ms");
+        // Told, before the line runs dry or only afterwards: no gap is
+        // counted and the cushion stays what it was.
+        for when in [true, false] {
+            let (gaps, grown) = with_pauses(Some(when));
+            assert!(gaps == 0 && grown == 0.0, "told {when}: {gaps} gaps, grown {grown} ms");
+        }
+        // Taken another way afterwards, it is a source that tells nothing.
+        let pauses = Pauses::default();
+        pauses.set(true);
+        assert!(pauses.told() && pauses.is_stopped() && pauses.count() == 1);
+        pauses.forget();
+        assert!(!pauses.told() && !pauses.is_stopped());
+    }
+
+    #[test]
+    fn a_source_that_tells_of_its_pauses_is_still_found_late_when_it_is() {
+        // It says when it stops, and never stops: three packets late every
+        // half second is lateness, counted when its sound comes again.
+        let source = Arc::new(SourceShared::new());
+        let link = Arc::new(LinkShared::new());
+        let (mut tx, mut rx) = feed(1, 48000, 48000, 15, source.clone(), link.clone());
+        source.pauses.set(false);
+        let packet = 480;
+        let input = vec![0.25f32; packet * CHANNELS];
+        let mut acc = vec![0.0f32; packet * CHANNELS];
+        let mut scratch = vec![0.0f32; packet * CHANNELS];
+        let mut owed = 0;
+        for tick in 0..300 {
+            owed += 1;
+            if tick % 50 >= 3 || tick < 50 {
+                for _ in 0..owed {
+                    tx.push(&input);
+                }
+                owed = 0;
+            }
+            acc.fill(0.0);
+            rx.mix_into(&mut acc, &mut scratch);
+        }
+        assert!(link.health.read().0 >= 1 && rx.target > rx.base_target, "{} gaps, cushion {}", link.health.read().0, rx.target);
     }
 
     #[test]

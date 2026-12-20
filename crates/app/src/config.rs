@@ -66,6 +66,30 @@ fn is_zero(value: &u8) -> bool {
     *value == 0
 }
 
+/// How the sound of a program taken as a source is taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgramSound {
+    /// What Windows hands over of it, with no delay and nothing changed for
+    /// the user, as LineMix has always taken programs. What a program plays
+    /// as a call (the voices in it) is not in it.
+    #[default]
+    Usual,
+    /// All of it, through an output of its own (see `own_output`): the
+    /// program plays into LineMix, which plays it on to the user, some
+    /// 0.06 s later (measured on the author's machine).
+    Whole,
+    /// All of it, and not played on to the user: heard only where the
+    /// lines take it.
+    WholeUnheard,
+}
+
+impl ProgramSound {
+    fn is_usual(&self) -> bool {
+        *self == Self::Usual
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Source {
     pub id: Id,
@@ -100,6 +124,9 @@ pub struct Source {
     pub pair: u8,
     #[serde(default)]
     pub hotkey: Option<Hotkey>,
+    /// How a program's sound is taken: see [`ProgramSound`].
+    #[serde(default, skip_serializing_if = "ProgramSound::is_usual")]
+    pub sound: ProgramSound,
     /// The effect chain.
     #[serde(default)]
     pub fx: ChainSpec,
@@ -2516,6 +2543,7 @@ mod tests {
             pair: 0,
             hotkey: None,
             fx: Default::default(),
+            sound: Default::default(),
             legacy_eq: Default::default(),
             awaiting: None,
             known: None,

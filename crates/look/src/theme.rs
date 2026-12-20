@@ -297,6 +297,9 @@ fn install_style(ctx: &egui::Context) {
         style.spacing.scroll.bar_width = 6.0;
         style.spacing.scroll.floating = true;
         style.interaction.tooltip_delay = TOOLTIP_DELAY;
+        // The words of the window are not a text to mark with the mouse:
+        // only what is typed into a field can be marked.
+        style.interaction.selectable_labels = false;
         // Hints wrap at this width, so that a long one fits a narrow window
         // instead of running off its edge.
         style.spacing.tooltip_width = 280.0;
