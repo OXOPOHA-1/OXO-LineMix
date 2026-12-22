@@ -12,6 +12,10 @@ Third-party parts
 The libraries built into the program are listed, with their licences, in THIRD-PARTY.md,
 which comes with the program as THIRD-PARTY.txt.
 
+The network voice is LLVC (https://github.com/KoeAI/LLVC), Copyright (c) 2023 Koe AI, under the MIT
+License, trained on LibriSpeech (https://www.openslr.org/12), CC BY 4.0. Its weights are built into the
+program; the licence text is in THIRD-PARTY.md.
+
 Virtual cables run on the usbip-win2 driver (https://github.com/vadimgrn/usbip-win2),
 Copyright (c) 2021-2026 Vadym Hrynchyshyn, under the BSD 2-Clause License. The installer of
 OXO LineMix carries its official signed installer, unchanged, and runs it only if the user

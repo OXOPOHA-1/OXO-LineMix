@@ -918,7 +918,7 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 
 [[package]]
 name = "linemix"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "crossbeam-channel",
  "eframe",
@@ -932,12 +932,13 @@ dependencies = [
  "serde",
  "serde_json",
  "windows",
+ "winit",
  "winresource",
 ]
 
 [[package]]
 name = "linemix-cable"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "log",
  "parking_lot 0.13.0",
@@ -947,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "linemix-engine"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -962,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "linemix-look"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "egui",
  "serde",
@@ -970,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "linemix-setup"
-version = "1.0.5"
+version = "1.0.6"
 dependencies = [
  "eframe",
  "egui",

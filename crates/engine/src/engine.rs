@@ -842,7 +842,8 @@ impl Control {
             self.opened(LISTEN_ID);
             return (None, ListenStatus::Off);
         };
-        let Some(endpoint) = endpoint.or_else(devices::default_render_id) else {
+        // An empty endpoint is none at all (see `ListenSpec::endpoint`).
+        let Some(endpoint) = endpoint.or_else(devices::default_render_id).filter(|endpoint| !endpoint.is_empty()) else {
             self.stop_listening();
             return (None, ListenStatus::NoDevice);
         };

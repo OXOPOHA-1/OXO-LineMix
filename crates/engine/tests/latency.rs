@@ -95,9 +95,11 @@ fn effects() -> Vec<(&'static str, Value)> {
         ("limiter", json!({ "type": "limiter", "ceiling_db": -1.0 })),
         ("limiter ahead", json!({ "type": "limiter", "ceiling_db": -1.0, "lookahead_ms": 4.0 })),
         ("limiter true peaks", json!({ "type": "limiter", "ceiling_db": -1.0, "lookahead_ms": 1.0, "true_peak": true })),
+        ("meter", json!({ "type": "meter" })),
         ("denoise", json!({ "type": "denoise" })),
         ("declick", json!({ "type": "declick" })),
         ("stereo", json!({ "type": "stereo", "width": 1.2 })),
+        ("stereo bass", json!({ "type": "stereo", "width": 1.2, "mono_safe": true, "mono_below_hz": 120.0 })),
         ("pitch", json!({ "type": "pitch", "semitones": 0.0 })),
         ("pitch long", json!({ "type": "pitch", "semitones": 0.0, "window_ms": 80.0 })),
         ("spectral", json!({ "type": "spectral" })),
@@ -111,7 +113,43 @@ fn effects() -> Vec<(&'static str, Value)> {
         ("ensemble", json!({ "type": "modulation", "mode": "ensemble" })),
         ("tremolo", json!({ "type": "modulation", "mode": "tremolo" })),
         ("reverb", json!({ "type": "reverb", "pre_delay_ms": 250.0 })),
+        ("tape", json!({ "type": "tape", "drive": 0.3 })),
     ]
+}
+
+#[test]
+fn a_compared_chain_stays_in_step_with_itself_and_says_the_same_delay() {
+    // A limiter that looks ahead 5 ms: compared, the chain plays its input
+    // held back by those 5 ms, so the two takes line up at no lag at all,
+    // and the delay the chain reports does not change.
+    let spec: ChainSpec = serde_json::from_value(json!({ "slots": [
+        { "id": 1, "enabled": true, "effect": { "type": "limiter", "ceiling_db": -1.0, "lookahead_ms": 5.0 } }
+    ] }))
+    .unwrap();
+    let input = noise(RATE as usize);
+    let play = |on: bool| {
+        let shared = ChainShared::new();
+        shared.set(&spec);
+        shared.set_comparing(on);
+        let mut state = ChainState::new(RATE);
+        state.prepare(&shared);
+        let mut out = input.clone();
+        for block in out.chunks_mut(BLOCK * 2) {
+            // The chain's window is open the whole time.
+            shared.watch_compare();
+            state.process(&shared, block);
+        }
+        (out, state.latency())
+    };
+    let ((effects, delay), (compared, compared_delay)) = (play(false), play(true));
+    assert_eq!(delay, 240);
+    assert_eq!(compared_delay, delay);
+    let from = RATE as usize / 2;
+    let score = |lag: isize| -> f64 {
+        (from..RATE as usize - 200).map(|n| f64::from(effects[n * 2]) * f64::from(compared[(n as isize + lag) as usize * 2])).sum()
+    };
+    let best = (-100..=100).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
+    assert_eq!(best, 0);
 }
 
 #[test]
@@ -142,4 +180,76 @@ fn every_effect_adds_the_delay_it_says() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_network_voice_comes_out_as_late_as_the_chain_says() {
+    // Nothing of the waveform is left to match: the voice is made anew. Its
+    // loudness follows the speaker's, though: syllables of uneven lengths
+    // go in, and the rise and fall of what comes out must match theirs the
+    // chain's delay later. And later by what the network itself takes to
+    // answer such a sound: the published one alone, with nothing around it,
+    // follows these syllables 5.0 ms late (real speech, over eleven
+    // recordings, 0.1 ms late at the mean, from -2.5 to 2.5). To the frame
+    // the delay is checked where the bare network can be reached: see
+    // `it_is_the_bare_network_held_back_by_what_is_said_to_the_frame`.
+    const ANSWERS_MS: f64 = 5.0;
+    for rate in [44_100u32, 48_000, 96_000, 192_000] {
+        let fs = f64::from(rate);
+        let effect: Effect = serde_json::from_value(json!({ "type": "voice", "way": "network" })).unwrap();
+        let claimed_ms = effect.latency_ms();
+        let spec: ChainSpec = serde_json::from_value(json!({ "slots": [ { "id": 1, "enabled": true, "effect": effect } ] })).unwrap();
+        let shared = ChainShared::new();
+        shared.set(&spec);
+        let mut state = ChainState::new(rate);
+        state.prepare(&shared);
+        let (mut phase, mut said, mut left, mut sounding, mut seed) = (0.0f64, 0.0f64, 0.0f64, false, 7u32);
+        let input: Vec<f32> = (0..rate as usize * 4)
+            .flat_map(|n| {
+                left -= 1.0 / fs;
+                if left <= 0.0 {
+                    // The next syllable or gap, 60 to 180 ms.
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    left = 0.06 + 0.12 * f64::from(seed >> 16 & 0xff) / 255.0;
+                    sounding = !sounding;
+                }
+                // Edges of some five milliseconds.
+                said += ((if sounding { 1.0 } else { 0.0 }) - said) / (0.002 * fs);
+                phase += (125.0 + 20.0 * (n as f64 / fs * 5.0).sin()) / fs;
+                let v = (said * 0.12 * (1..30).map(|h| (std::f64::consts::TAU * f64::from(h) * phase).sin() / f64::from(h)).sum::<f64>()) as f32;
+                [v, v]
+            })
+            .collect();
+        let mut out = input.clone();
+        for block in out.chunks_mut(rate as usize / 100 * 2) {
+            state.process(&shared, block);
+        }
+        // Loudness every half a millisecond, over one period of the voice.
+        let step = fs / 2000.0;
+        let loudness = |sound: &[f32]| -> Vec<f64> {
+            (0..7900)
+                .map(|n| {
+                    let from = (f64::from(n) * step) as usize;
+                    sound[from * 2..(from + rate as usize / 125) * 2].iter().map(|v| f64::from(*v).powi(2)).sum::<f64>().sqrt()
+                })
+                .collect()
+        };
+        let (came, went) = (loudness(&input), loudness(&out));
+        let score = |lag: usize| {
+            let pairs = || came[1000..7700].iter().zip(&went[1000 + lag..]);
+            let count = 6700.0;
+            let (a, b) = pairs().fold((0.0, 0.0), |(a, b), (x, y)| (a + x / count, b + y / count));
+            let (ab, aa, bb) = pairs().fold((0.0, 0.0, 0.0), |(ab, aa, bb), (x, y)| (ab + (x - a) * (y - b), aa + (x - a).powi(2), bb + (y - b).powi(2)));
+            ab / (aa * bb).sqrt()
+        };
+        let best = (0..200).max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap();
+        let claimed = state.latency() as f64 * 1000.0 / fs;
+        let heard = best as f64 / 2.0;
+        if std::env::var_os("LATENCY_REPORT").is_some() {
+            println!("network voice at {rate} Hz: the chain says {claimed:.2} ms, its loudness follows {heard:.1} ms later (match {:.2})", score(best));
+        }
+        assert!(score(best) > 0.8, "{rate} Hz: the loudness does not follow the voice");
+        assert!((heard - claimed - ANSWERS_MS).abs() <= 1.5, "{rate} Hz: heard {heard} ms later, the chain says {claimed:.2}");
+        assert!((f64::from(claimed_ms) - claimed).abs() < 0.05, "{rate} Hz: the setting says {claimed_ms} ms, the chain {claimed:.2}");
+    }
 }

@@ -247,7 +247,7 @@ impl App {
             write(core, owner, slot_id, spec);
         }
         if let Some(on) = asked.listen {
-            core.set_listen(on.then_some(owner));
+            core.set_listen(on.then_some(owner), "the soundboard window");
         }
         for (pad, action) in asked.actions {
             core.pad_action(owner, slot_id, pad, action);

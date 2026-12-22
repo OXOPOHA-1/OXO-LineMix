@@ -249,6 +249,11 @@ const MSG_ICON: u32 = WM_APP + 5;
 /// go and come back (`intercept` uses `WM_APP + 6` and `+ 7`).
 const MSG_REST: u32 = WM_APP + 9;
 const MSG_WAKE: u32 = WM_APP + 10;
+/// Another copy, just started, asks whether this one is on its way out:
+/// answered with `GOING`. (One from before the message answers 0, as one
+/// that stays does.)
+const MSG_GOING: u32 = WM_APP + 11;
+const GOING: isize = 1;
 const MENU_OPEN: usize = 1;
 const MENU_QUIT: usize = 2;
 /// Tray menu items from here up choose a profile, by its place in the list.
@@ -274,11 +279,18 @@ const COPY_OPEN_FILE: usize = 0x4C4D_5846;
 const LONGEST_PATH: usize = 32_768;
 
 /// Ask an already running instance to show its window and, with `file`, to
-/// open that settings file. Returns false if there is none.
+/// open that settings file. Returns false if there is none, or if it is on
+/// its way out: what it is asked for then would be lost with it. Also if it
+/// does not say whether it is, being too busy for an answer: ask it again.
 pub fn activate_running_instance(file: Option<&std::path::Path>) -> bool {
     unsafe {
         match FindWindowW(HELPER_CLASS, PCWSTR::null()) {
             Ok(hwnd) if !hwnd.is_invalid() => {
+                let mut answer = 0usize;
+                let answered = SendMessageTimeoutW(hwnd, MSG_GOING, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut answer)).0 != 0;
+                if !answered || answer as isize == GOING {
+                    return false;
+                }
                 if let Some(file) = file {
                     use std::os::windows::ffi::OsStrExt;
                     let path: Vec<u16> = file.as_os_str().encode_wide().collect();
@@ -423,6 +435,10 @@ unsafe fn run(shared: Arc<Shared>) {
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // Before the listener, which may be in the middle of something else.
+    if message == MSG_GOING {
+        return LRESULT(if crate::ending() { GOING } else { 0 });
+    }
     let handled = LISTENER.with(|slot| {
         // `try_borrow_mut`: showing the tray menu runs a nested message loop
         // that re-enters this procedure.

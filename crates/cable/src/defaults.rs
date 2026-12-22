@@ -1,14 +1,11 @@
-//! Keeps a newly plugged cable from becoming the Windows default device.
+//! Windows' default devices and the cables' endpoints, as Windows has them.
 //!
 //! The first time Windows meets an audio device it makes it the default for
 //! playback and recording. For a real headset that is helpful; for a virtual
-//! cable it silently sends all sound into a pipe nobody is listening to. So
-//! the defaults are noted before a cable is plugged in and put back if the
-//! cable took them.
-//!
-//! A cable the user has deliberately made their default keeps that role:
-//! which roles a cable holds is recorded while it is plugged in (see
-//! [`held_by`]) and passed back as `keep` the next time it is plugged in.
+//! cable it silently sends all sound into a pipe (a call played into the
+//! cable comes out of its microphone with the voice). [`look`] tells how
+//! things stand, [`crate::roles`] decides which roles go back where, and
+//! [`give_role`] gives one back.
 //!
 //! Windows also remembers the sample format of every device it has seen. A
 //! cable whose quality was changed would come back with a remembered format
@@ -22,17 +19,26 @@
 //! carry the same one. So a format is only ever set on the cable itself, and
 //! nothing else plugged in meanwhile is touched.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_Get_Device_IDW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW, CR_SUCCESS, MAX_DEVICE_ID_LEN,
 };
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
     eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::System::Com::STGM_READ;
 use windows::core::{GUID, PCWSTR};
+
+use crate::roles::{Endpoint, Kind, Snapshot};
 
 mod policy {
     // COM method names keep their Windows spelling.
@@ -90,6 +96,11 @@ const SLOTS: [(EDataFlow, ERole); 6] = [
     (eCapture, eCommunications),
 ];
 
+/// The states of an endpoint whose hardware is there: in use, or switched
+/// off by the user in Windows. (Switched off and unplugged, it counts as not
+/// present, like any other.)
+const THERE: DEVICE_STATE = DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0);
+
 struct Com(bool);
 
 impl Com {
@@ -110,7 +121,7 @@ fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
-unsafe fn id_of(device: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn id_of(device: &IMMDevice) -> Option<String> {
     unsafe {
         let raw = device.GetId().ok()?;
         let id = String::from_utf16_lossy(raw.as_wide());
@@ -124,14 +135,48 @@ unsafe fn id_of(device: &IMMDevice) -> Option<String> {
 /// else. Each cable has its own (`CableSpec::serial`), so this tells cables
 /// apart whatever Windows calls them.
 pub fn cable_serial_of(endpoint: &str) -> Option<String> {
-    let path: Vec<u16> = format!("SWD\\MMDEVAPI\\{endpoint}").encode_utf16().chain(std::iter::once(0)).collect();
+    // Above the endpoint: the USB interface it is on, then the device.
+    serial_above(&format!("SWD\\MMDEVAPI\\{endpoint}"), 4)
+}
+
+/// The serial number of the LineMix cable whose USB device or interface has
+/// the instance id `instance` (what an endpoint names as its hardware, e.g.
+/// "USB\VID_1209&PID_0001&MI_00\3&…"); `None` for anything else.
+///
+/// For a cable just plugged in, Windows lists its endpoints a moment before
+/// it links them to the device tree: [`cable_serial_of`] knows nothing of
+/// them yet, while their interface, the endpoints' parent, is there already.
+pub fn cable_serial_of_hardware(instance: &str) -> Option<String> {
+    if !is_cable_hardware(instance) {
+        return None;
+    }
+    serial_in(instance).or_else(|| serial_above(instance, 2))
+}
+
+/// Whether `instance` is the instance id of a LineMix cable's USB device or
+/// of one of its interfaces, by vendor and product only: what a device
+/// whose serial is not known yet is recognised by.
+pub fn is_cable_hardware(instance: &str) -> bool {
+    let mut parts = instance.split('\\');
+    let (Some(bus), Some(hardware)) = (parts.next(), parts.next()) else { return false };
+    let hardware = hardware.to_ascii_uppercase();
+    bus.eq_ignore_ascii_case("USB")
+        && [crate::uac1::PRODUCT_ID, crate::uac2::PRODUCT_ID].into_iter().any(|product| {
+            let ours = format!("VID_{:04X}&PID_{product:04X}", crate::uac1::VENDOR_ID);
+            hardware == ours || hardware.strip_prefix(&ours).is_some_and(|rest| rest.starts_with("&MI_"))
+        })
+}
+
+/// The serial in the instance id of a cable's USB device found among the
+/// first `levels` parents of the device node with instance id `instance`.
+fn serial_above(instance: &str, levels: usize) -> Option<String> {
+    let path: Vec<u16> = instance.encode_utf16().chain(std::iter::once(0)).collect();
     let mut node = 0u32;
     unsafe {
         if CM_Locate_DevNodeW(&mut node, PCWSTR(path.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
             return None;
         }
-        // Above the endpoint: the USB interface it is on, then the device.
-        for _ in 0..4 {
+        for _ in 0..levels {
             let mut parent = 0u32;
             if CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS {
                 return None;
@@ -167,40 +212,124 @@ unsafe fn is_of_cable(device: &IMMDevice, serial: &str) -> bool {
     unsafe { id_of(device) }.and_then(|id| cable_serial_of(&id)).is_some_and(|own| own.eq_ignore_ascii_case(serial))
 }
 
-/// The audio endpoints at one moment: who is default, and who exists.
-pub struct Defaults {
-    roles: [Option<String>; 6],
-    /// Ids of every live endpoint.
-    live: Vec<String>,
+/// The audio endpoint property that names the hardware it is part of, as
+/// "{1}.USB\\VID_1209&PID_0001&MI_00\\3&…".
+const HARDWARE: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 2 };
+
+/// What each endpoint was found to be, and when. Asking a device about itself
+/// takes Windows several times as long as all the rest of a look, and while
+/// a cable is arriving it is looked twenty times a second.
+static KNOWN: Mutex<BTreeMap<String, (Endpoint, Instant)>> = Mutex::new(BTreeMap::new());
+/// How long that is believed: a device may be given another name in Windows.
+const BELIEVED: Duration = Duration::from_secs(60);
+
+/// What `device` (whose id is `id`) is, asked now or within the last minute
+/// (see [`KNOWN`]).
+pub(crate) unsafe fn told(device: &IMMDevice, id: String) -> Endpoint {
+    let now = Instant::now();
+    let fresh = |at: &Instant| now.saturating_duration_since(*at) < BELIEVED;
+    let known = || KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((endpoint, _)) = known().get(&id).filter(|(_, at)| fresh(at)) {
+        return endpoint.clone();
+    }
+    let (endpoint, whole) = unsafe { describe(device, id) };
+    // One just plugged in may not say yet what it is part of: it is asked
+    // again each time until it does.
+    if whole {
+        let mut known = known();
+        known.retain(|_, (_, at)| fresh(at));
+        known.insert(endpoint.id.clone(), (endpoint.clone(), now));
+    }
+    endpoint
 }
 
-fn live_ids(enumerator: &IMMDeviceEnumerator) -> Vec<String> {
-    let mut ids = Vec::new();
+/// What `device` (whose id is `id`) is: its name, and whether it is a
+/// LineMix cable's and whose. By the hardware it names first, as
+/// `linemix::core::lookup_cable` does; a walk up the device tree only for
+/// an endpoint on a cable, or one that names no hardware.
+/// And whether that is all there is to know: which hardware it is part of,
+/// and which cable that is if it is one.
+unsafe fn describe(device: &IMMDevice, id: String) -> (Endpoint, bool) {
+    let (name, hardware) = unsafe {
+        match device.OpenPropertyStore(STGM_READ) {
+            Ok(store) => {
+                let read = |key: &PROPERTYKEY| store.GetValue(key).map(|value| value.to_string()).unwrap_or_default();
+                let hardware = read(&HARDWARE);
+                let hardware = match hardware.strip_prefix('{').and_then(|rest| rest.split_once("}.")) {
+                    Some((_, path)) => path.to_owned(),
+                    None => hardware,
+                };
+                (read(&PKEY_Device_FriendlyName), hardware)
+            }
+            Err(_) => (String::new(), String::new()),
+        }
+    };
+    let ours = is_cable_hardware(&hardware);
+    let serial = cable_serial_of_hardware(&hardware).or_else(|| (ours || hardware.is_empty()).then(|| cable_serial_of(&id)).flatten());
+    let kind = match serial {
+        Some(serial) => Kind::Cable(serial),
+        None if ours => Kind::CableNotYet,
+        None => Kind::Device,
+    };
+    let whole = !hardware.is_empty() && kind != Kind::CableNotYet;
+    (Endpoint { id, name, kind }, whole)
+}
+
+/// How things stand now: who holds each default role, and every live
+/// endpoint, each told apart as a cable's or not. `None` when Windows could
+/// not be asked, which says nothing about who holds what.
+pub fn look() -> Option<Snapshot> {
+    let _com = Com::new();
+    let mut snapshot = Snapshot { choosing: crate::choosing::now(), ..Snapshot::default() };
+    let enumerator = enumerator().ok()?;
     unsafe {
+        // Who holds the roles is asked before who is there. A device
+        // unplugged in between is then seen gone with its roles still on it;
+        // the other way about it would be there, its roles on a cable
+        // already: just what the user choosing the cable looks like.
+        let holders = SLOTS.map(|(flow, role)| {
+            let device = enumerator.GetDefaultAudioEndpoint(flow, role).ok()?;
+            Some((id_of(&device)?, device))
+        });
         for flow in [eRender, eCapture] {
-            let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
+            let collection = enumerator.EnumAudioEndpoints(flow, THERE).ok()?;
             for index in 0..collection.GetCount().unwrap_or(0) {
-                if let Some(id) = collection.Item(index).ok().and_then(|device| id_of(&device)) {
-                    ids.push(id);
+                if let Ok(device) = collection.Item(index)
+                    && let Some(id) = id_of(&device)
+                {
+                    let live = device.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE);
+                    let endpoint = told(&device, id);
+                    if live {
+                        snapshot.live.push(endpoint);
+                    } else if endpoint.kind != Kind::Device {
+                        snapshot.off.push(endpoint);
+                    }
                 }
             }
         }
+        for (slot, holder) in holders.into_iter().enumerate() {
+            let Some((id, device)) = holder else { continue };
+            snapshot.holders[slot] = Some(match snapshot.live.iter().find(|endpoint| endpoint.id == id) {
+                Some(endpoint) => endpoint.clone(),
+                None => told(&device, id),
+            });
+        }
     }
-    ids
+    Some(snapshot)
 }
 
-/// Note the current endpoints and defaults.
-pub fn snapshot() -> Defaults {
+/// Make endpoint `to` the default for role `slot` (bit number, see
+/// [`crate::roles::ROLE_NAMES`]). Returns whether Windows took it.
+pub fn give_role(to: &str, slot: usize) -> Result<(), String> {
+    let Some(&(_, role)) = SLOTS.get(slot) else { return Err(format!("no role {slot}")) };
     let _com = Com::new();
-    let mut roles: [Option<String>; 6] = Default::default();
-    let mut live = Vec::new();
-    if let Ok(enumerator) = enumerator() {
-        for (slot, (flow, role)) in roles.iter_mut().zip(SLOTS) {
-            *slot = unsafe { enumerator.GetDefaultAudioEndpoint(flow, role).ok().and_then(|d| id_of(&d)) };
-        }
-        live = live_ids(&enumerator);
+    let wide: Vec<u16> = to.encode_utf16().chain(std::iter::once(0)).collect();
+    let policy: windows::core::Result<IPolicyConfig> = unsafe { CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) };
+    match policy {
+        Ok(policy) if policy::set_default(&policy, PCWSTR(wide.as_ptr()), role) => Ok(()),
+        Ok(_) => Err("Windows refused".to_owned()),
+        Err(error) => Err(format!("audio policy interface unavailable: {error}")),
     }
-    Defaults { roles, live }
 }
 
 /// The playback and the recording endpoint of the cable whose serial is
@@ -215,14 +344,15 @@ pub fn endpoints_of(serial: &str) -> (Option<String>, Option<String>) {
     (of(eRender), of(eCapture))
 }
 
-/// How many live endpoints belong to the cable whose serial is `serial`.
-pub fn live_endpoints(serial: &str) -> usize {
+/// How many endpoints of the cable whose serial is `serial` are there, those
+/// the user switched off in Windows too.
+pub fn endpoints_there(serial: &str) -> usize {
     let _com = Com::new();
     let Ok(enumerator) = enumerator() else { return 0 };
     let mut count = 0;
     unsafe {
         for flow in [eRender, eCapture] {
-            let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
+            let Ok(collection) = enumerator.EnumAudioEndpoints(flow, THERE) else { continue };
             for index in 0..collection.GetCount().unwrap_or(0) {
                 if let Ok(device) = collection.Item(index)
                     && is_of_cable(&device, serial)
@@ -233,68 +363,6 @@ pub fn live_endpoints(serial: &str) -> usize {
         }
     }
     count
-}
-
-/// How many endpoints have appeared since `before`. A cable that has fully
-/// arrived accounts for two.
-pub fn arrived_since(before: &Defaults) -> usize {
-    let _com = Com::new();
-    let Ok(enumerator) = enumerator() else { return 0 };
-    live_ids(&enumerator).iter().filter(|id| !before.live.contains(id)).count()
-}
-
-/// Which default roles endpoints of the cable whose serial is `serial` hold right
-/// now, as a bit per role.
-pub fn held_by(serial: &str) -> u8 {
-    let _com = Com::new();
-    let Ok(enumerator) = enumerator() else { return 0 };
-    let mut held = 0;
-    for (bit, (flow, role)) in SLOTS.into_iter().enumerate() {
-        let holds = unsafe {
-            enumerator
-                .GetDefaultAudioEndpoint(flow, role)
-                .ok()
-                .is_some_and(|device| is_of_cable(&device, serial))
-        };
-        if holds {
-            held |= 1 << bit;
-        }
-    }
-    held
-}
-
-/// Put back every default role that has moved from where it was in `before`
-/// to an endpoint that did not exist then, i.e. to the cable that was just
-/// plugged in. Roles in `keep` (the ones the user gave that cable) are left
-/// alone. Returns how many were put back.
-pub fn restore_taken(before: &Defaults, keep: u8) -> usize {
-    let _com = Com::new();
-    let Ok(enumerator) = enumerator() else { return 0 };
-    let mut restored = 0;
-    for (bit, ((flow, role), previous)) in SLOTS.into_iter().zip(&before.roles).enumerate() {
-        if keep & (1 << bit) != 0 {
-            continue;
-        }
-        // Nothing to go back to (there was no device of this kind at all).
-        let Some(previous) = previous else { continue };
-        unsafe {
-            let Ok(current) = enumerator.GetDefaultAudioEndpoint(flow, role) else { continue };
-            let Some(current) = id_of(&current) else { continue };
-            if current == *previous || before.live.contains(&current) {
-                // Unchanged, or moved to a device that was already there:
-                // the user (or another program) did that, not our cable.
-                continue;
-            }
-            let wide: Vec<u16> = previous.encode_utf16().chain(std::iter::once(0)).collect();
-            let policy: windows::core::Result<IPolicyConfig> = CoCreateInstance(&POLICY_CONFIG_CLIENT, None, CLSCTX_ALL);
-            match policy {
-                Ok(policy) if policy::set_default(&policy, PCWSTR(wide.as_ptr()), role) => restored += 1,
-                Ok(_) => log::warn!("could not restore a default audio device"),
-                Err(error) => log::warn!("audio policy interface unavailable: {error}"),
-            }
-        }
-    }
-    restored
 }
 
 /// Tell Windows to run the endpoints of the cable whose serial is `serial` at `rate` Hz,
@@ -333,7 +401,9 @@ pub fn set_format_of_cable(serial: &str, rate: u32, sample_bytes: usize) -> usiz
     let mut targets: Vec<String> = Vec::new();
     unsafe {
         for flow in [eRender, eCapture] {
-            let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
+            // A side switched off too: switched on again, it must not come
+            // back with a format it no longer offers.
+            let Ok(collection) = enumerator.EnumAudioEndpoints(flow, THERE) else { continue };
             for index in 0..collection.GetCount().unwrap_or(0) {
                 let Ok(device) = collection.Item(index) else { continue };
                 if is_of_cable(&device, serial)
@@ -373,5 +443,22 @@ mod tests {
         assert_eq!(serial_in(&device("SWD/MMDEVAPI/{0.0.0.00000000}.{c0b9d626-2a7f-4925-a5de-8819f3b18c10}")), None);
         assert_eq!(serial_in(&device("USB/VID_046D&PID_0A8F/LMX60C0C1819ECE")), None);
         assert_eq!(serial_in(&device("USB/ROOT_HUB30/1&2728ef4&0&0")), None);
+    }
+
+    #[test]
+    fn a_cables_device_and_its_interfaces_are_known_by_vendor_and_product() {
+        let device = |text: &str| text.replace('/', "\\");
+        assert!(is_cable_hardware(&device("USB/VID_1209&PID_0001&MI_00/3&3BB3A32&0&0000")));
+        assert!(is_cable_hardware(&device("usb/vid_1209&pid_0002&mi_01/3&3bb3a32&0&0001")));
+        assert!(is_cable_hardware(&device("USB/VID_1209&PID_0001/LMXECFEC3A85AB6")));
+        // Another product of the same vendor, another vendor, and what is not USB are not.
+        assert!(!is_cable_hardware(&device("USB/VID_1209&PID_0003&MI_00/3&3BB3A32&0&0000")));
+        assert!(!is_cable_hardware(&device("USB/VID_1209&PID_00010&MI_00/3&3BB3A32&0&0000")));
+        assert!(!is_cable_hardware(&device("USB/VID_046D&PID_0A8F&MI_00/6&1a2b&0&0000")));
+        assert!(!is_cable_hardware(&device("HDAUDIO/FUNC_01&VEN_10EC&DEV_0897/5&7CD6B1E&0&0001")));
+        assert!(!is_cable_hardware(""));
+        // The device's own instance id gives the serial without a walk.
+        assert_eq!(cable_serial_of_hardware(&device("USB/VID_1209&PID_0001/LMXECFEC3A85AB6")).as_deref(), Some("LMXECFEC3A85AB6"));
+        assert_eq!(cable_serial_of_hardware(&device("USB/VID_046D&PID_0A8F/LMXECFEC3A85AB6")), None);
     }
 }

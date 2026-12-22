@@ -126,7 +126,7 @@ pub(crate) fn wait_audio_or_stop(audio: &Event, stop: &Event, ms: u32) -> Wake {
 /// can then fall behind in a pause, and the line crackles. Every program
 /// that processes sound in real time does this on its audio threads; it
 /// changes nothing that can be heard (those numbers are far below -300 dB).
-pub(crate) fn flush_denormals() {
+pub fn flush_denormals() {
     #[cfg(target_arch = "x86_64")]
     #[allow(deprecated)]
     unsafe {

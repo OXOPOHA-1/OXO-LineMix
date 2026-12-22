@@ -98,10 +98,15 @@ fn mutex_there(name: PCWSTR) -> bool {
 /// `window_proc` in the program's `platform.rs`).
 const LEAVING: usize = 1;
 
+/// The longest a LineMix takes to go: should it hang on its way out, it ends
+/// itself by force half a minute after it was quit (see `end_for_certain` in
+/// the program's `main.rs`).
+const GOES_WITHIN: std::time::Duration = std::time::Duration::from_secs(35);
+
 /// Ask a running LineMix to quit for good (its cables too: it may be set to
 /// keep them after quitting, with no icon left to quit it from), and wait
-/// for it to go, a few seconds at most. Returns whether it is gone. It
-/// waits: not for the thread that draws the window.
+/// for it to go, a moment as a rule. Returns whether it is gone. It waits:
+/// not for the thread that draws the window.
 pub fn ask_linemix_to_leave() -> bool {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW};
@@ -123,7 +128,7 @@ pub fn ask_linemix_to_leave() -> bool {
             stays = answered && answer != LEAVING;
         }
     }
-    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(if stays { 3 } else { 8 });
+    let give_up = std::time::Instant::now() + if stays { std::time::Duration::from_secs(3) } else { GOES_WITHIN };
     while linemix_running() && std::time::Instant::now() < give_up {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

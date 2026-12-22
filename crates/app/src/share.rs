@@ -715,7 +715,7 @@ fn model_of(hardware: &str) -> Option<&str> {
 /// when it has met two of the same ("Microphone (2- FIFINE 683
 /// Microphone)"): a device keeps its old self around after its driver is
 /// put in again, and the number comes and goes with that.
-fn plain_name(name: &str) -> String {
+pub(crate) fn plain_name(name: &str) -> String {
     let strip = |part: &str| -> String {
         let digits = part.chars().take_while(char::is_ascii_digit).count();
         match part[digits..].strip_prefix("- ") {
@@ -785,6 +785,7 @@ pub fn adopt_awaited(config: &mut Config, present: &[DeviceInfo]) -> bool {
             let taken = |id: &str| setup.sources.iter().any(|s| s.kind == kind_of(id.to_owned()));
             if let Some(device) = find_device(&awaited.name, &awaited.adapter, &awaited.hardware, awaited.twins, render, present, &cables, &taken) {
                 let kind = kind_of(device.id.clone());
+                log::info!("source {:?}: the device it waited for is {:?} here ({})", setup.sources[index].name, device.name, device.id);
                 let source = &mut setup.sources[index];
                 source.kind = kind;
                 source.awaiting = None;
@@ -802,6 +803,7 @@ pub fn adopt_awaited(config: &mut Config, present: &[DeviceInfo]) -> bool {
             let taken = |id: &str| setup.sinks.iter().any(|s| s.kind == SinkKind::Device { endpoint: id.to_owned() });
             if let Some(device) = find_device(&awaited.name, &awaited.adapter, &awaited.hardware, awaited.twins, true, present, &cables, &taken) {
                 let kind = SinkKind::Device { endpoint: device.id.clone() };
+                log::info!("output {:?}: the device it waited for is {:?} here ({})", setup.sinks[index].name, device.name, device.id);
                 let sink = &mut setup.sinks[index];
                 sink.kind = kind;
                 sink.awaiting = None;
@@ -1328,12 +1330,14 @@ pub fn apply(current: &Config, package: &Package, choices: &Choices, moved: &Has
         own_plugins(&mut fx, &mut config);
         if let Some(own) = config.cables.iter_mut().find(|own| own.name == cable.name) {
             // Joining what is here, the cable here stays as its owner set
-            // it up; a whole setup being moved brings its own.
+            // it up; a whole setup being moved brings its own. Never its
+            // default roles: which device is a default is a fact of one
+            // Windows (see `config::Cable::default_roles`), and the cable
+            // here keeps what it is in this one.
             if replace {
                 own.quality = cable.quality;
                 own.fx = fx;
                 own.enabled = cable.enabled;
-                own.default_roles = cable.default_roles;
                 cables += 1;
             }
         } else if config.cables.len() < MAX_CABLES
@@ -1344,10 +1348,11 @@ pub fn apply(current: &Config, package: &Package, choices: &Choices, moved: &Has
                 name: cable.name.clone(),
                 quality: cable.quality,
                 enabled: cable.enabled,
-                // A cable given to somebody does not make itself their
-                // default device; one moved with everything else stays what
-                // it was.
-                default_roles: if replace { cable.default_roles } else { 0 },
+                // Never a default device here: what it was on the computer
+                // the file came from says nothing of this one (a cable
+                // brought that way kept a role Windows had given it here,
+                // and a call was played into it).
+                default_roles: 0,
                 fx,
             });
             cables += 1;
@@ -1834,6 +1839,41 @@ mod tests {
         // The preset was here already.
         assert_eq!(after.presets.len(), 1);
         assert_eq!(applied.presets, 0);
+    }
+
+    #[test]
+    fn a_cables_default_roles_never_go_to_another_computer() {
+        let (mut config, present) = desktop();
+        // The cable is the communications playback device on this computer.
+        config.cables[0].default_roles = 4;
+        let (package, _) = build(&config, &Selection::all(&config), &present);
+        let package = round_trip(&package);
+        // Opened where nothing is set up: the whole setup moves.
+        let empty = Config::default();
+        let choices = Choices::all(&package, &empty, &[]);
+        assert!(choices.replace);
+        let after = apply(&empty, &package, &choices, &HashMap::new()).config;
+        assert_eq!(after.cables.len(), 1);
+        assert_eq!(after.cables[0].default_roles, 0);
+        // Joined to what is here: a new cable comes without roles either.
+        let mut here = Config::default();
+        here.cables.push(Cable { id: 1, name: "Другой".into(), quality: Default::default(), enabled: true, default_roles: 1, fx: Default::default() });
+        let mut choices = Choices::all(&package, &here, &[]);
+        choices.replace = false;
+        let after = apply(&here, &package, &choices, &HashMap::new()).config;
+        let came = after.cables.iter().find(|cable| cable.name == "Стрим").unwrap();
+        assert_eq!(came.default_roles, 0);
+        assert_eq!(after.cables.iter().find(|cable| cable.name == "Другой").unwrap().default_roles, 1);
+        // A cable of the same name here, the whole setup replaced: it keeps
+        // what it is in this Windows.
+        let mut here = Config::default();
+        here.cables.push(Cable { id: 1, name: "Стрим".into(), quality: Default::default(), enabled: false, default_roles: 8, fx: Default::default() });
+        let mut choices = Choices::all(&package, &here, &[]);
+        choices.replace = true;
+        let after = apply(&here, &package, &choices, &HashMap::new()).config;
+        assert_eq!(after.cables.len(), 1);
+        assert!(after.cables[0].enabled);
+        assert_eq!(after.cables[0].default_roles, 8);
     }
 
     #[test]

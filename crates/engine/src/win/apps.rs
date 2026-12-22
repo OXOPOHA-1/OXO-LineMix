@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, S_OK};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, IAudioSessionControl2,
     IAudioSessionManager2, eRender,
@@ -245,6 +246,64 @@ pub fn program_sessions(exe_path: &str) -> Vec<ProgramSession> {
                 }
             }
         }
+    }
+    found
+}
+
+/// A program with an audio session on one playback endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Player {
+    pub pid: u32,
+    /// The program's executable (of its top-most process), if it can be read.
+    pub program: Option<String>,
+    /// Its stream is running: Windows says the session is active. An
+    /// inactive one is only listed: Windows keeps a program's session on an
+    /// endpoint after its stream has closed, until the program ends.
+    pub active: bool,
+    /// Active, with a signal in it right now (Windows' own peak meter of
+    /// the session above zero); `false` for an active stream of silence.
+    pub sounding: bool,
+}
+
+/// Every program with an audio session on playback endpoint `endpoint` (an
+/// id as Windows gives it), active or not; LineMix itself included. One
+/// entry per process: active if any of its sessions is.
+pub fn players_on(endpoint: &str) -> Vec<Player> {
+    let _com = ComGuard::new();
+    let Ok(device) = devices::open_device(endpoint) else { return Vec::new() };
+    let processes = snapshot_processes();
+    let by_pid: HashMap<u32, &ProcessEntry> = processes.iter().map(|p| (p.pid, p)).collect();
+    let mut found: Vec<Player> = Vec::new();
+    unsafe {
+        let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { return found };
+        let Ok(sessions) = manager.GetSessionEnumerator() else { return found };
+        for index in 0..sessions.GetCount().unwrap_or(0) {
+            let Ok(session) = sessions.GetSession(index) else { continue };
+            let Ok(control) = windows::core::Interface::cast::<IAudioSessionControl2>(&session) else { continue };
+            if control.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let Ok(state) = control.GetState() else { continue };
+            let Ok(pid) = control.GetProcessId() else { continue };
+            if state == AudioSessionStateExpired || pid == 0 {
+                continue;
+            }
+            let active = state == AudioSessionStateActive;
+            let sounding = active
+                && windows::core::Interface::cast::<IAudioMeterInformation>(&session)
+                    .and_then(|meter| meter.GetPeakValue())
+                    .is_ok_and(|peak| peak > 0.0);
+            match found.iter_mut().find(|player| player.pid == pid) {
+                Some(player) => {
+                    player.active |= active;
+                    player.sounding |= sounding;
+                }
+                None => found.push(Player { pid, program: None, active, sounding }),
+            }
+        }
+    }
+    for player in &mut found {
+        player.program = process_path(top_of_program(&by_pid, player.pid)).or_else(|| process_path(player.pid));
     }
     found
 }

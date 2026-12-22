@@ -161,7 +161,9 @@ pub enum ListenTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListenSpec {
     pub target: ListenTarget,
-    /// Render endpoint to listen on; `None` follows the Windows default.
+    /// Render endpoint to listen on; `None` follows the Windows default,
+    /// and an empty one is none (the default is not to be used: the
+    /// application said nowhere).
     pub endpoint: Option<String>,
     /// Linear gain of the copy, 1.0 = unity.
     pub gain: f32,

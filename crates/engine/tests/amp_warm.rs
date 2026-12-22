@@ -5,6 +5,9 @@
 //! memory at that moment than any later one does. (A table built on first
 //! use is asked for by whoever comes first.)
 //!
+//! The network voice has the same to answer for: its weights and its
+//! filters' curve.
+//!
 //! Alone in its file, and so in its process: a test beside it that made an
 //! amplifier earlier would have built everything already.
 
@@ -60,30 +63,44 @@ fn asked(run: impl FnOnce()) -> usize {
     ASKED.with(Cell::get)
 }
 
-/// A line with one plain effect, and with an amplifier (its pedal on) after it.
-fn chain(with_amp: bool) -> ChainSpec {
+/// A line with one plain effect, and with another after it.
+fn chain(another: Option<&serde_json::Value>) -> ChainSpec {
     let mut slots = vec![json!({ "id": 1, "enabled": true, "effect": { "type": "stereo", "width": 1.2 } })];
-    if with_amp {
-        slots.push(json!({ "id": 2, "enabled": true, "effect": { "type": "amp", "pedal": true } }));
+    if let Some(effect) = another {
+        slots.push(json!({ "id": 2, "enabled": true, "effect": effect }));
     }
     serde_json::from_value(json!({ "slots": slots })).unwrap()
 }
 
-#[test]
-fn the_first_amplifier_added_to_a_running_line_asks_for_no_more_than_the_next() {
+/// How many times the sound's thread asks for memory when `effect` is added
+/// to a running line: the first time in the program's life, and the next.
+fn first_and_next(effect: &serde_json::Value) -> (usize, usize) {
     let added = || {
         let shared = ChainShared::new();
-        shared.set(&chain(false));
+        shared.set(&chain(None));
         let mut state = ChainState::new(48_000);
         state.prepare(&shared);
         let mut block = vec![0.1f32; 960];
         state.process(&shared, &mut block);
-        // The amplifier's setting is given here; the amplifier itself is
-        // made with the next block of sound.
-        shared.set(&chain(true));
-        asked(|| state.process(&shared, &mut block))
+        // The effect's setting is given here; the effect itself is made
+        // with the next blocks of sound. (The network's first chunk comes
+        // with the second.)
+        shared.set(&chain(Some(effect)));
+        asked(|| (0..4).for_each(|_| state.process(&shared, &mut block)))
     };
-    let (first, next) = (added(), added());
+    (added(), added())
+}
+
+#[test]
+fn the_first_amplifier_added_to_a_running_line_asks_for_no_more_than_the_next() {
+    let (first, next) = first_and_next(&json!({ "type": "amp", "pedal": true }));
     assert!(next > 0, "the amplifier was not made where this test looks");
     assert_eq!(first, next, "the first amplifier of the program built something of its own on the sound's thread");
+}
+
+#[test]
+fn the_first_network_voice_added_to_a_running_line_asks_for_no_more_than_the_next() {
+    let (first, next) = first_and_next(&json!({ "type": "voice", "way": "network" }));
+    assert!(next > 0, "the voice was not made where this test looks");
+    assert_eq!(first, next, "the first network voice of the program built something of its own on the sound's thread");
 }

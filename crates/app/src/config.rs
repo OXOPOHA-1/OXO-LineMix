@@ -234,15 +234,54 @@ pub struct Cable {
     /// Plugged into Windows (visible to every program).
     #[serde(default)]
     pub enabled: bool,
-    /// Which Windows "default device" roles the user has given this cable,
-    /// one bit per role. A cable never takes a default role by itself; this
-    /// records the ones it was given so they survive a restart.
+    /// Which Windows "default device" roles the user has given this cable
+    /// in Windows, on this computer, one bit per role (see
+    /// `linemix_cable::roles`). A cable never takes a default role by
+    /// itself; this records the ones the user gave it so they survive a
+    /// restart. Never carried to another computer by a file (`share`).
     #[serde(default)]
     pub default_roles: u8,
     /// Effects applied inside the cable to everything that passes through
     /// it, whichever program plays into it.
     #[serde(default)]
     pub fx: ChainSpec,
+}
+
+/// Whose an endpoint is, as far as telling LineMix's own cables apart goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// A device of the cable of this number, or one it had before it was
+    /// renamed (a renamed cable is a new device to Windows).
+    Cable(u32),
+    /// A device that is here and is none of the cables: a real one, or
+    /// another maker's virtual cable.
+    Other,
+    /// Not here now (unplugged, its cable switched off, the devices not told
+    /// yet): only what was noted of it tells.
+    Unknown,
+}
+
+/// The endpoint a source takes its sound from, if it takes it from a device.
+fn source_endpoint(kind: &SourceKind) -> Option<&str> {
+    match kind {
+        SourceKind::Device { endpoint } | SourceKind::Loopback { endpoint } => Some(endpoint),
+        SourceKind::App { .. } | SourceKind::Silence | SourceKind::Inlet { .. } => None,
+    }
+}
+
+/// What a new cable is called, before its number.
+pub const NEW_CABLE: &str = "LineMix Cable";
+
+/// Whether a source or an output on `endpoint`, whose device was last seen
+/// as `seen`, is `cable`: by what Windows says of the endpoint (`owner`),
+/// and, while that says nothing, by the name the device had then, which for
+/// a cable is the cable's own.
+fn is_of_cable(endpoint: &str, seen: Option<&Awaited>, cable: &Cable, owner: &dyn Fn(&str) -> Owner) -> bool {
+    match owner(endpoint) {
+        Owner::Cable(id) => id == cable.id,
+        Owner::Other => false,
+        Owner::Unknown => seen.is_some_and(|seen| !seen.adapter.is_empty() && crate::share::plain_name(&seen.adapter) == crate::share::plain_name(&cable.name)),
+    }
 }
 
 /// A processing block: it takes one source, runs it through its effects
@@ -1036,6 +1075,12 @@ static ENCODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// so that two writes never meet over the same temporary file.
 static WRITTEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
 
+/// Whether the newest config made ready to write is on the disk. One that is
+/// being written just now is waited for.
+pub fn all_written() -> bool {
+    *WRITTEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) >= ENCODED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A config made ready to write: it can be written on another thread, so
 /// that the window never waits for the disk.
 pub struct Encoded {
@@ -1478,6 +1523,133 @@ impl Config {
         }
     }
 
+    /// The LineMix cable that source or output `id` of the live profile is
+    /// (its device is one of the cable's, see `is_of_cable`), if it is one.
+    pub fn cable_of_line(&self, id: Id, owner: &dyn Fn(&str) -> Owner) -> Option<u32> {
+        let (endpoint, seen) = if let Some(source) = self.sources.iter().find(|s| s.id == id) {
+            (source_endpoint(&source.kind)?, source.known.as_ref().or(source.awaiting.as_ref()))
+        } else {
+            let sink = self.sinks.iter().find(|s| s.id == id)?;
+            let SinkKind::Device { endpoint } = &sink.kind;
+            (endpoint.as_str(), sink.known.as_ref().or(sink.awaiting.as_ref()))
+        };
+        self.cables.iter().find(|cable| is_of_cable(endpoint, seen, cable, owner)).map(|cable| cable.id)
+    }
+
+    /// Whether another cable than `id` is called `name`: lines of a cable
+    /// that is switched off are known by its name (see [`is_of_cable`]), so
+    /// no two are to have the same.
+    fn cable_name_taken(&self, id: u32, name: &str) -> bool {
+        let plain = crate::share::plain_name;
+        self.cables.iter().any(|cable| cable.id != id && plain(&cable.name) == plain(name))
+    }
+
+    /// `name` for cable `id`, with a number after it if another cable is
+    /// called that already.
+    fn free_cable_name(&self, id: u32, name: &str) -> String {
+        if !self.cable_name_taken(id, name) {
+            return name.to_owned();
+        }
+        (2..).map(|number| format!("{name} {number}")).find(|name| !self.cable_name_taken(id, name)).unwrap_or_else(|| name.to_owned())
+    }
+
+    /// What cable `id` is called when it is made: with its own number, or
+    /// the next that no cable was given for a name.
+    pub fn new_cable_name(&self, id: u32) -> String {
+        (id..).map(|number| format!("{NEW_CABLE} {number}")).find(|name| !self.cable_name_taken(id, name)).unwrap_or_else(|| NEW_CABLE.to_owned())
+    }
+
+    /// Call cable `id` `name`. One cable has one name: it is what Windows
+    /// shows the cable as once it is plugged in again, and what every source
+    /// and output of it, in every profile, is called here. What they noted
+    /// of its device is made the new name too: to Windows the renamed cable
+    /// is a new device, and they find it again by that (see
+    /// `share::follow_devices`). Lines of any other device are not touched.
+    /// Returns false, changing nothing, for a blank name, a cable that is
+    /// not there, or the name it has.
+    pub fn rename_cable(&mut self, id: u32, name: &str, owner: &dyn Fn(&str) -> Owner) -> bool {
+        let Some(cable) = self.cables.iter().find(|c| c.id == id).cloned() else { return false };
+        let name = name.trim();
+        // The name it has stays as it is, though another cable may have the
+        // same (from before no two could): a field left as it was is no
+        // reason to plug a cable in again.
+        if name.is_empty() || name == cable.name {
+            return false;
+        }
+        let name = &*self.free_cable_name(id, name);
+        // With its number: "Voice" typed for the cable that is "Voice 2".
+        if name == cable.name {
+            return false;
+        }
+        let renamed = |seen: &mut Option<Awaited>| {
+            if let Some(seen) = seen {
+                seen.name = match seen.name.strip_suffix(&format!(" ({})", seen.adapter)) {
+                    Some(what) => format!("{what} ({name})"),
+                    None => name.to_owned(),
+                };
+                seen.adapter = name.to_owned();
+                // The hardware path holds the serial number, and that goes
+                // with the old name.
+                seen.hardware.clear();
+            }
+        };
+        self.each_setup_mut(|setup| {
+            for source in &mut setup.sources {
+                let Some(endpoint) = source_endpoint(&source.kind) else { continue };
+                if is_of_cable(endpoint, source.known.as_ref().or(source.awaiting.as_ref()), &cable, owner) {
+                    source.name = name.to_owned();
+                    renamed(&mut source.known);
+                    renamed(&mut source.awaiting);
+                }
+            }
+            for sink in &mut setup.sinks {
+                let SinkKind::Device { endpoint } = &sink.kind;
+                if is_of_cable(endpoint, sink.known.as_ref().or(sink.awaiting.as_ref()), &cable, owner) {
+                    sink.name = name.to_owned();
+                    renamed(&mut sink.known);
+                    renamed(&mut sink.awaiting);
+                }
+            }
+        });
+        if let Some(cable) = self.cables.iter_mut().find(|c| c.id == id) {
+            cable.name = name.to_owned();
+        }
+        true
+    }
+
+    /// Every source and output of the live setup that was last seen as one
+    /// of the cables is called what the cable is, unless the user called it
+    /// something else: a setting written before a cable's name and its
+    /// lines' names were kept as one may hold such a name, and it stays
+    /// until the line or the cable is renamed. Windows is not touched.
+    fn name_lines_after_cables(&mut self) {
+        let unknown = |_: &str| Owner::Unknown;
+        // A name nobody typed: the one Windows shows the device by, or one
+        // a cable is born with, left from before the cable was renamed.
+        let given_by_itself = |name: &str, seen: Option<&Awaited>| {
+            seen.is_some_and(|seen| name == seen.adapter || name == seen.name)
+                || name.strip_prefix(NEW_CABLE).is_some_and(|number| number.trim_start().parse::<u32>().is_ok())
+        };
+        for source in &mut self.sources {
+            let Some(endpoint) = source_endpoint(&source.kind) else { continue };
+            let seen = source.known.as_ref().or(source.awaiting.as_ref());
+            if let Some(cable) = self.cables.iter().find(|cable| is_of_cable(endpoint, seen, cable, &unknown))
+                && given_by_itself(&source.name, seen)
+            {
+                source.name.clone_from(&cable.name);
+            }
+        }
+        for sink in &mut self.sinks {
+            let SinkKind::Device { endpoint } = &sink.kind;
+            let seen = sink.known.as_ref().or(sink.awaiting.as_ref());
+            if let Some(cable) = self.cables.iter().find(|cable| is_of_cable(endpoint, seen, cable, &unknown))
+                && given_by_itself(&sink.name, seen)
+            {
+                sink.name.clone_from(&cable.name);
+            }
+        }
+    }
+
     /// The profile a press of `combo` switches to: of those whose key it is,
     /// the first after the live one, round the list, so that one key on
     /// several profiles steps through them. `None` if it is no profile's
@@ -1798,6 +1970,7 @@ impl Config {
             }
         }
         self.clear_stale_setup_keys();
+        self.name_lines_after_cables();
         highest
     }
 
@@ -1932,6 +2105,16 @@ mod tests {
         assert_eq!(loaded.cables, config.cables);
         assert_eq!(loaded.settings.latency_ms, 40);
         assert!(!Config::path().with_extension("json.tmp").exists(), "temporary file left behind");
+
+        // Made ready to write and not written is not saved: on its way out
+        // the program looks at this last.
+        assert!(all_written());
+        config.settings.latency_ms = 60;
+        let ready = config.encode().unwrap().expect("to be saved");
+        assert!(!all_written());
+        ready.write().expect("save what was made ready");
+        assert!(all_written());
+        assert_eq!(Config::load().settings.latency_ms, 60);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2790,5 +2973,172 @@ mod tests {
         config.clear_stale_keys();
         config.repair();
         assert!(matches!(&config.cables[0].fx.slots[0].effect, Effect::Gate(spec) if spec.key == Some(1)));
+    }
+
+    /// Cable 1 "Stream", played into by output 3 and taken from by source
+    /// 1; source 2 and output 4 are a microphone and speakers.
+    fn on_a_cable() -> Config {
+        let text = r#"{
+            "sources": [{"id": 1, "kind": {"type": "device", "endpoint": "stream-out"}, "name": "Stream",
+                         "known": {"name": "Microphone (Stream)", "adapter": "Stream", "hardware": "USB\\VID_1209&PID_0001\\LMX1"}},
+                        {"id": 2, "kind": {"type": "device", "endpoint": "mic"}, "name": "Mic",
+                         "known": {"name": "Microphone (Realtek)", "adapter": "Realtek"}}],
+            "sinks": [{"id": 3, "kind": {"type": "device", "endpoint": "stream-in"}, "name": "Stream",
+                       "known": {"name": "Speakers (Stream)", "adapter": "Stream"}},
+                      {"id": 4, "kind": {"type": "device", "endpoint": "speakers"}, "name": "Desk",
+                       "known": {"name": "Speakers (Realtek)", "adapter": "Realtek"}}],
+            "links": [{"id": 5, "source": 2, "sink": 3}, {"id": 6, "source": 1, "sink": 4}],
+            "cables": [{"id": 1, "name": "Stream", "enabled": true}]
+        }"#;
+        let mut config: Config = serde_json::from_str(text).unwrap();
+        config.repair();
+        config
+    }
+
+    /// What Windows says of the endpoints of `on_a_cable`.
+    fn windows_says(endpoint: &str) -> Owner {
+        match endpoint {
+            "stream-in" | "stream-out" => Owner::Cable(1),
+            "mic" | "speakers" => Owner::Other,
+            _ => Owner::Unknown,
+        }
+    }
+
+    #[test]
+    fn a_cable_renamed_from_its_output_is_renamed_everywhere_and_in_windows() {
+        let mut config = on_a_cable();
+        // The output that plays into the cable is the cable.
+        assert_eq!(config.cable_of_line(3, &windows_says), Some(1));
+        assert_eq!(config.cable_of_line(1, &windows_says), Some(1));
+        // Its other side in another profile too.
+        let second = config.new_profile("B".into());
+        config.switch_profile(second);
+        config.sinks.push(Sink { id: 30, ..on_a_cable().sinks[0].clone() });
+        config.switch_profile(config.profiles[0].id);
+
+        assert!(config.rename_cable(1, "  Voice ", &windows_says));
+        // The name Windows is given: the cable's own (see `cables::spec_of`).
+        assert_eq!(config.cables[0].name, "Voice");
+        let name = |config: &Config, id: Id| config.sources.iter().map(|s| (s.id, &s.name)).chain(config.sinks.iter().map(|s| (s.id, &s.name))).find(|(i, _)| *i == id).map(|(_, n)| n.clone());
+        assert_eq!(name(&config, 1).as_deref(), Some("Voice"));
+        assert_eq!(name(&config, 3).as_deref(), Some("Voice"));
+        // What the lines noted of the device is the new device's name: by it
+        // they find the cable again under its new ids.
+        let known = config.sinks[0].known.clone().unwrap();
+        assert_eq!((known.name.as_str(), known.adapter.as_str()), ("Speakers (Voice)", "Voice"));
+        let known = config.sources[0].known.clone().unwrap();
+        assert_eq!((known.name.as_str(), known.adapter.as_str(), known.hardware.as_str()), ("Microphone (Voice)", "Voice", ""));
+        config.switch_profile(second);
+        assert_eq!(config.sinks.iter().find(|s| s.id == 30).map(|s| s.name.as_str()), Some("Voice"));
+        config.switch_profile(config.profiles[0].id);
+        // The microphone and the speakers are as they were.
+        assert_eq!(name(&config, 2).as_deref(), Some("Mic"));
+        assert_eq!(name(&config, 4).as_deref(), Some("Desk"));
+        assert_eq!(config.sinks[1].known.as_ref().map(|k| k.adapter.as_str()), Some("Realtek"));
+        // Nothing to do for a blank name or the same one.
+        assert!(!config.rename_cable(1, " ", &windows_says));
+        assert!(!config.rename_cable(1, "Voice", &windows_says));
+    }
+
+    #[test]
+    fn a_cable_given_the_name_of_another_gets_a_number_after_it() {
+        let mut config = on_a_cable();
+        let first = config.cables[0].name.clone();
+        config.cables.push(Cable { id: 2, name: "Second".into(), ..config.cables[0].clone() });
+        config.cables.push(Cable { id: 3, name: format!("{first} 2"), ..config.cables[0].clone() });
+        let away = |_: &str| Owner::Unknown;
+        assert!(config.rename_cable(2, &first, &away));
+        assert_eq!(config.cables.iter().map(|cable| cable.name.clone()).collect::<Vec<_>>(), [first.clone(), format!("{first} 3"), format!("{first} 2")]);
+        // The first one's lines are still the first one's.
+        assert_eq!((config.cable_of_line(1, &away), config.cable_of_line(3, &away)), (Some(1), Some(1)));
+        assert_eq!(config.sinks[0].known.as_ref().map(|known| known.adapter.clone()), Some(first.clone()));
+        // The same name typed once more changes nothing.
+        assert!(!config.rename_cable(2, &first, &away));
+        // Its own name in other letters is not another cable's.
+        assert!(config.rename_cable(1, &first.to_uppercase(), &away));
+        assert_eq!(config.cables[0].name, first.to_uppercase());
+    }
+
+    #[test]
+    fn two_cables_of_one_name_keep_it_until_one_is_renamed() {
+        // From a version that let two have the same name.
+        let mut config = on_a_cable();
+        let first = config.cables[0].name.clone();
+        config.cables.push(Cable { id: 2, ..config.cables[0].clone() });
+        let away = |_: &str| Owner::Unknown;
+        // The field with the name clicked into and left as it was.
+        assert!(!config.rename_cable(1, &first, &away) && !config.rename_cable(2, &format!(" {first} "), &away));
+        assert!(config.cables.iter().all(|cable| cable.name == first));
+        assert!(config.rename_cable(2, "Second", &away));
+        // And taken again, it has a number, as any other.
+        assert!(config.rename_cable(2, &first, &away));
+        assert_eq!(config.cables[1].name, format!("{first} 2"));
+    }
+
+    #[test]
+    fn a_new_cable_has_a_name_no_other_was_given() {
+        let mut config = on_a_cable();
+        let any = config.cables[0].clone();
+        let cable = |id, name: &str| Cable { id, name: name.into(), ..any.clone() };
+        config.cables = vec![cable(1, "Voice")];
+        assert_eq!(config.new_cable_name(2), "LineMix Cable 2");
+        config.cables = vec![cable(1, "LineMix Cable 2"), cable(3, "linemix cable 4")];
+        assert_eq!((config.new_cable_name(2), config.new_cable_name(5)), ("LineMix Cable 3".to_owned(), "LineMix Cable 5".to_owned()));
+    }
+
+    #[test]
+    fn a_line_of_any_other_device_is_no_cable_and_renames_none() {
+        let mut config = on_a_cable();
+        assert_eq!(config.cable_of_line(2, &windows_says), None);
+        assert_eq!(config.cable_of_line(4, &windows_says), None);
+        // Another maker's cable here that happens to be called as ours is
+        // still not ours: what Windows says of its endpoint decides.
+        config.sinks[1].known = Some(Awaited { name: "Speakers (Stream)".into(), adapter: "Stream".into(), hardware: String::new(), twins: false });
+        assert_eq!(config.cable_of_line(4, &windows_says), None);
+        assert!(config.rename_cable(1, "Voice", &windows_says));
+        assert_eq!(config.sinks[1].name, "Desk");
+        assert_eq!(config.sinks[1].known.as_ref().map(|k| k.adapter.as_str()), Some("Stream"));
+    }
+
+    #[test]
+    fn a_line_of_a_cable_switched_off_is_known_by_the_name_its_device_had() {
+        let mut config = on_a_cable();
+        let away = |_: &str| Owner::Unknown;
+        assert_eq!(config.cable_of_line(3, &away), Some(1));
+        assert_eq!(config.cable_of_line(4, &away), None);
+        assert!(config.rename_cable(1, "Voice", &away));
+        assert_eq!((config.sinks[0].name.as_str(), config.sinks[1].name.as_str()), ("Voice", "Desk"));
+        // Renamed again, it is still known by the name noted the first time.
+        assert_eq!(config.cable_of_line(3, &away), Some(1));
+    }
+
+    #[test]
+    fn a_name_typed_for_a_cables_line_before_they_had_one_name_is_kept() {
+        let load = |names: [&str; 3]| {
+            let mut config = on_a_cable();
+            config.sources[0].name = names[0].into();
+            config.sources[0].known.as_mut().unwrap().adapter = "2- Stream".into();
+            config.sinks[0].name = names[1].into();
+            config.sinks[1].name = names[2].into();
+            let cables = config.cables.clone();
+            let mut loaded: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+            loaded.repair();
+            assert_eq!(loaded.cables, cables);
+            loaded
+        };
+        // The user's own words stay, whatever the cable is called in
+        // Windows; a device's line keeps its name as ever.
+        let mut loaded = load(["Guests", "My stream", "My speakers"]);
+        assert_eq!([&loaded.sources[0].name, &loaded.sinks[0].name, &loaded.sinks[1].name], ["Guests", "My stream", "My speakers"]);
+        // Until one of them is renamed: then it is one name.
+        assert!(loaded.rename_cable(1, "Show", &windows_says));
+        assert_eq!([&loaded.sources[0].name, &loaded.sinks[0].name, &loaded.sinks[1].name], ["Show", "Show", "My speakers"]);
+        // A name the program or Windows gave follows the cable's: the one a
+        // cable is born with, and the device's, a number of Windows' own
+        // before it.
+        let loaded = load(["2- Stream", "LineMix Cable 3", "LineMix Cable 4"]);
+        assert_eq!([&loaded.sources[0].name, &loaded.sinks[0].name, &loaded.sinks[1].name], ["Stream", "Stream", "LineMix Cable 4"]);
+        // Words after it are the user's.
+        assert_eq!(load(["Stream", "LineMix Cable for guests", ""]).sinks[0].name, "LineMix Cable for guests");
     }
 }

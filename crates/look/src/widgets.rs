@@ -349,6 +349,11 @@ pub fn value_field(ui: &mut Ui, rect: Rect, id: egui::Id, shown: &str, edit_text
             ui.data_mut(|data| data.insert_temp(id, edit));
             ui.ctx().request_repaint();
         }
+        // Being typed into, the box takes one of the ids the toolkit gives
+        // out by counting (`place`, below). It has to be counted closed too,
+        // or everything after it has another id once it closes, and the
+        // click that closes it is lost, or goes to a neighbour.
+        ui.skip_ahead_auto_ids(1);
         return None;
     };
 
@@ -372,7 +377,9 @@ pub fn value_field(ui: &mut Ui, rect: Rect, id: egui::Id, shown: &str, edit_text
         .margin(egui::Margin::symmetric(8, 2))
         .char_limit(24)
         .desired_width(rect.width());
-    let response = ui.put(rect, field).on_hover_cursor(CursorIcon::Text);
+    // Not `put`: that would move what is below by a few points for as long
+    // as the number is typed.
+    let response = ui.place(rect, field).on_hover_cursor(CursorIcon::Text);
 
     let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
     if response.has_focus() {
@@ -935,7 +942,7 @@ pub fn key_cap(ui: &Ui, center_left: Pos2, label: &str, color: Color32) -> Rect 
 
 #[cfg(test)]
 mod tests {
-    use super::{SliderEdit, parse_number, precise_slider};
+    use super::{SliderEdit, parse_number, precise_slider, value_field};
     use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
 
     /// One frame of a slider over `0..=10` in whole steps, the way a row in
@@ -957,6 +964,48 @@ mod tests {
         });
         // Nothing is painted here, so nobody takes the textures.
         output.textures_delta.clear();
+    }
+
+    /// The click that ends the typing of a number is also a click on what
+    /// is under the mouse, and on nothing else.
+    #[test]
+    fn a_click_right_after_typing_is_not_lost() {
+        const NAMES: [&str; 3] = ["first", "second", "third"];
+        for (left_on, pressed_on) in [(egui::SurrenderFocusOn::Presses, 0), (egui::SurrenderFocusOn::Presses, 1), (egui::SurrenderFocusOn::Clicks, 1)] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|options| options.input_options.surrender_focus_on = left_on);
+            let (mut on, mut typed, mut places) = ([false; 3], Vec::new(), [pos2(0.0, 0.0); 3]);
+            let frame = |events: Vec<Event>, on: &mut [bool; 3], typed: &mut Vec<String>, places: &mut [egui::Pos2; 3]| {
+                let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let (row, _) = ui.allocate_exact_size(vec2(200.0, 28.0), egui::Sense::hover());
+                    // Lower than its row, as in the effect windows.
+                    let field = row.shrink2(vec2(0.0, 3.0));
+                    typed.extend(value_field(ui, field, egui::Id::unique("test number"), "1.0", "1.0", egui::Color32::WHITE));
+                    // A row each, as in the effect windows: rows get their
+                    // ids by counting, and what is in them from the row's.
+                    for ((name, on), place) in NAMES.iter().zip(on.iter_mut()).zip(places.iter_mut()) {
+                        ui.horizontal(|ui| *place = super::toggle_chip(ui, name, on).rect.center());
+                    }
+                });
+                output.textures_delta.clear();
+            };
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let number = pos2(100.0, 14.0);
+            frame(vec![], &mut on, &mut typed, &mut places);
+            let before = places;
+            for events in [vec![Event::PointerMoved(number)], vec![button(number, true)], vec![button(number, false)], vec![], vec![Event::Text("7".into())]] {
+                frame(events, &mut on, &mut typed, &mut places);
+            }
+            assert!(typed.is_empty() && on == [false; 3]);
+            assert_eq!(places, before, "what is below the box moved while it was typed into");
+            let at = places[pressed_on];
+            for events in [vec![Event::PointerMoved(at)], vec![button(at, true)], vec![], vec![], vec![button(at, false)], vec![]] {
+                frame(events, &mut on, &mut typed, &mut places);
+            }
+            assert_eq!(typed, ["7"], "{left_on:?}");
+            assert_eq!(on, std::array::from_fn(|chip| chip == pressed_on), "{left_on:?}");
+        }
     }
 
     #[test]

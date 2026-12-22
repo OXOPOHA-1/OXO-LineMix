@@ -855,7 +855,7 @@ pub struct LimiterSpec {
     /// adds this much latency; 0 reacts instantly and adds none.
     pub lookahead_ms: f32,
     /// Hold the true peaks under the ceiling (the wave between samples, as a
-    /// player or a codec makes it), not only the samples: a quarter of a
+    /// player or a codec makes it), not only the samples: two thirds of a
     /// millisecond more delay.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub true_peak: bool,
@@ -887,9 +887,18 @@ impl LimiterSpec {
 }
 
 /// The limiter works on a window of `window` frames: the gain a peak needs is
-/// held for the whole window (a running minimum) and then averaged over the
-/// same window, which turns each step down into a ramp that is complete by
-/// the time the delayed peak comes out. The audio is delayed by `window - 1`.
+/// held (a running minimum) and then averaged over the window, which turns
+/// each step down into a ramp that is complete by the time the delayed peak
+/// comes out. The audio is delayed by `window - 1`.
+///
+/// The gain is held for the window and at least [`HOLD_SECONDS`]: half a
+/// period of 50 Hz. Held only as long as a 1 ms look-ahead, it rose between
+/// the crests of a bass note and came down again at the next, every period:
+/// the gain itself followed the wave and made harmonics of it (an 83 Hz tone
+/// pushed 10 dB came out with them at -41 dB). Held across the gap, it stays
+/// where the crests need it, and the note comes out clean. The hold needs no
+/// look-ahead, so it adds no delay.
+const HOLD_SECONDS: f32 = 0.010;
 /// A new look-ahead crossfades from the old delay to the new over this long, s.
 const LOOKAHEAD_FADE_SECONDS: f32 = 0.005;
 /// How often the limiter's running sum is added up afresh, frames.
@@ -901,6 +910,10 @@ pub(crate) struct LimiterUnit {
     drive: f32,
     release: f32,
     window: usize,
+    /// How long the running minimum holds a peak's gain, frames: the window
+    /// or [`HOLD_SECONDS`], the longer.
+    hold: usize,
+    hold_frames: usize,
     counter: u64,
     /// Delayed audio, a ring as long as the longest window: a new window
     /// reads it at another delay, crossfading from the old one over
@@ -929,6 +942,7 @@ pub(crate) struct LimiterUnit {
 impl LimiterUnit {
     pub(crate) fn new(sample_rate: u32) -> Self {
         let max_window = frames_for(MAX_LOOKAHEAD_MS, sample_rate as f32) + 1;
+        let hold_frames = frames_for(HOLD_SECONDS * 1000.0, sample_rate as f32);
         let mut unit = Self {
             sample_rate: sample_rate as f32,
             spec: LimiterSpec::default(),
@@ -936,12 +950,16 @@ impl LimiterUnit {
             drive: 1.0,
             release: 0.0,
             window: 1,
+            hold: hold_frames.max(1),
+            hold_frames,
             counter: 0,
             audio: vec![0.0; max_window * CHANNELS],
             old_window: 1,
             fading: 0,
             fade_frames: ((LOOKAHEAD_FADE_SECONDS * sample_rate as f32) as u32).max(1),
-            minima: vec![(0, 1.0); max_window + 1],
+            // As many candidates as the longest hold has frames, and the one
+            // coming in.
+            minima: vec![(0, 1.0); max_window.max(hold_frames) + 1],
             minima_head: 0,
             minima_len: 0,
             held: 1.0,
@@ -961,7 +979,7 @@ impl LimiterUnit {
         self.ceiling = db_to_gain(spec.ceiling_db);
         self.drive = db_to_gain(spec.gain_db);
         self.release = smoothing(spec.release_ms, self.sample_rate);
-        // Switched, the delay changes by a quarter of a millisecond: what is
+        // Switched, the delay changes by under a millisecond: what is
         // on its way starts afresh.
         if spec.true_peak != self.peaks_true {
             self.peaks_true = spec.true_peak;
@@ -976,6 +994,7 @@ impl LimiterUnit {
             self.window = window;
             self.fading = if self.counter > 0 { self.fade_frames } else { 0 };
         }
+        self.hold = window.max(self.hold_frames);
     }
 }
 
@@ -990,11 +1009,12 @@ impl Processor for LimiterUnit {
 
     fn run(&mut self, stereo: &mut [f32]) {
         let window = self.window;
+        let hold = self.hold as u64;
         let capacity = self.minima.len();
         let mut lowest = self.lowest_gain;
         for frame in stereo.chunks_exact_mut(CHANNELS) {
             let (left, right, peak) = if self.peaks_true {
-                let ([left, right], peak) = self.true_peak.push(frame[0] * self.drive, frame[1] * self.drive);
+                let ([left, right], peak) = self.true_peak.push(frame[0] * self.drive, frame[1] * self.drive, self.ceiling);
                 (left, right, peak)
             } else {
                 let (left, right) = (frame[0] * self.drive, frame[1] * self.drive);
@@ -1002,7 +1022,7 @@ impl Processor for LimiterUnit {
             };
             let needed = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
 
-            // Running minimum of `needed` over the last `window` frames.
+            // Running minimum of `needed` over the last `hold` frames.
             while self.minima_len > 0 {
                 let back = (self.minima_head + self.minima_len - 1) % capacity;
                 if self.minima[back].1 >= needed {
@@ -1014,7 +1034,7 @@ impl Processor for LimiterUnit {
             let back = (self.minima_head + self.minima_len) % capacity;
             self.minima[back] = (self.counter, needed);
             self.minima_len += 1;
-            while self.minima[self.minima_head].0 + window as u64 <= self.counter {
+            while self.minima[self.minima_head].0 + hold <= self.counter {
                 self.minima_head = (self.minima_head + 1) % capacity;
                 self.minima_len -= 1;
             }
@@ -1104,7 +1124,7 @@ mod tests {
             let mut meter = crate::fx::true_peak::TruePeak::new();
             let mut most = 0.0f32;
             for (n, frame) in audio.chunks_exact(2).enumerate() {
-                let (_, peak) = meter.push(frame[0], frame[1]);
+                let (_, peak) = meter.push(frame[0], frame[1], 0.0);
                 if n > rate as usize / 2 {
                     most = most.max(peak);
                 }
@@ -1113,7 +1133,82 @@ mod tests {
         };
         let (samples_only, true_peaks) = (highest_between(false), highest_between(true));
         assert!(samples_only > -1.0, "held by its samples, the wave reaches {samples_only:.2} dB");
-        assert!(true_peaks < -2.9, "held by its true peaks, the wave reaches {true_peaks:.2} dB");
+        assert!(true_peaks < -2.99, "held by its true peaks, the wave reaches {true_peaks:.2} dB");
+    }
+
+    /// Noise that wanders from far under a -1 dB ceiling to well over it
+    /// and back, with sudden spikes: `frames` frames, both channels.
+    fn wandering_noise(frames: usize, mut seed: u32) -> Vec<f32> {
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        (0..frames)
+            .flat_map(|n| {
+                // A level that goes from -40 dB to +8 dB and back every
+                // 48 000 frames, a spike three times as loud now and then.
+                let place = (n % 48_000) as f32 / 48_000.0;
+                let level_db = -40.0 + 48.0 * (1.0 - (2.0 * place - 1.0).abs());
+                let (left, right) = (next(), next());
+                let size = db_to_gain(level_db) * if left.is_multiple_of(211) { 3.0 } else { 1.0 };
+                [left, right].map(|value| (value as f32 / u32::MAX as f32 * 2.0 - 1.0) * size)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn skipping_the_points_between_under_the_ceiling_changes_not_a_bit() {
+        for rate in [44_100u32, 48_000, 192_000] {
+            for (lookahead_ms, gain_db) in [(1.0f32, 0.0f32), (0.0, 6.0), (5.0, -6.0)] {
+                let spec = LimiterSpec { ceiling_db: -1.0, gain_db, release_ms: 40.0, lookahead_ms, true_peak: true };
+                let mut short = LimiterUnit::new(rate);
+                let mut long = LimiterUnit::new(rate);
+                short.apply(&Effect::Limiter(spec));
+                long.apply(&Effect::Limiter(spec));
+                long.true_peak.never_skip();
+                let mut a = wandering_noise(3 * rate as usize, 0x5eed_1234);
+                let mut b = a.clone();
+                for (x, y) in a.chunks_mut(512 * CHANNELS).zip(b.chunks_mut(512 * CHANNELS)) {
+                    short.run(x);
+                    long.run(y);
+                }
+                let first = a.iter().zip(&b).position(|(x, y)| x.to_bits() != y.to_bits());
+                assert_eq!(first, None, "{rate} Hz, look-ahead {lookahead_ms} ms, gain {gain_db} dB: differs from sample {first:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gain_is_down_before_each_peak_comes_out_without_the_last_resort_clamp() {
+        // The right channel a thousandth of the left: it is never near the
+        // ceiling, so what comes out of it is its input times the gain, and
+        // the gain can be read from it. The left times that gain must be
+        // under the ceiling by itself, at every rate and look-ahead, with the
+        // gain held longer than the look-ahead.
+        for rate in [44_100u32, 48_000, 96_000, 192_000] {
+            for lookahead_ms in [0.0f32, 1.0, 5.0, 20.0] {
+                let mut unit = LimiterUnit::new(rate);
+                unit.apply(&Effect::Limiter(LimiterSpec { ceiling_db: -3.0, gain_db: 0.0, release_ms: 20.0, lookahead_ms, true_peak: false }));
+                let ceiling = db_to_gain(-3.0);
+                let delay = unit.latency();
+                let input: Vec<f32> = wandering_noise(2 * rate as usize, 0x0dd_ba11).chunks_exact(2).flat_map(|f| [f[0], f[0] * 0.001]).collect();
+                let mut audio = input.clone();
+                for block in audio.chunks_mut(441 * CHANNELS) {
+                    unit.run(block);
+                }
+                let mut worst = 0.0f32;
+                for n in delay..input.len() / 2 {
+                    let (left, right) = (input[(n - delay) * 2], input[(n - delay) * 2 + 1]);
+                    if right.abs() > 1e-6 {
+                        worst = worst.max((left * audio[n * 2 + 1] / right).abs() / ceiling);
+                    }
+                }
+                assert!(worst <= 1.0 + 1e-4, "{rate} Hz, look-ahead {lookahead_ms} ms: {worst} of the ceiling");
+                assert!(worst > 0.95, "{rate} Hz, look-ahead {lookahead_ms} ms: turned down too much, {worst}");
+            }
+        }
     }
 
     fn sine(rate: u32, freq: f64, amplitude: f32, frames: usize, phase: &mut f64) -> Vec<f32> {

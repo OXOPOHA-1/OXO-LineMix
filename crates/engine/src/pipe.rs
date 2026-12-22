@@ -65,12 +65,17 @@ impl Health {
     /// What happened (`why`) goes to the log, at most once a second from
     /// one place, so that a crackle heard can be matched to its cause.
     pub fn glitch(&self, why: &str) {
+        self.glitch_told(|| why);
+    }
+
+    /// The same with the words put together only if they are written.
+    pub fn glitch_told<W: std::fmt::Display>(&self, why: impl FnOnce() -> W) {
         if self.started.load(Ordering::Relaxed) {
             let count = self.glitches.fetch_add(1, Ordering::Relaxed) + 1;
             let now = log_clock_ms();
             let last = self.logged_at.load(Ordering::Relaxed);
             if now >= last + 1000 && self.logged_at.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                log::warn!("glitch ({count} here so far): {why}");
+                log::warn!("glitch ({count} here so far): {}", why());
             }
         }
     }

@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{Shutdown, TcpStream};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -238,6 +239,8 @@ struct IsoUrb {
     packets: Vec<IsoPacket>,
     /// Playback: audio from the host. Capture: audio collected for the host.
     data: Vec<u8>,
+    /// Playback: the cable's effect has yet to work on the audio.
+    raw: bool,
 }
 
 impl IsoUrb {
@@ -270,6 +273,20 @@ pub type InsertFactory = Arc<dyn Fn(u32) -> Box<dyn Insert> + Send + Sync>;
 /// stops (`false`) recording from the cable. Must return quickly.
 pub type RecordingWatch = Arc<dyn Fn(bool) + Send + Sync>;
 
+/// Told, from a cable's own thread, whenever Windows starts (`true`) or
+/// stops (`false`) playing into a cable, by the cable's number. Must
+/// return quickly.
+pub type PlaybackHook = Arc<dyn Fn(u32, bool) + Send + Sync>;
+
+static PLAYBACK_HOOK: std::sync::OnceLock<PlaybackHook> = std::sync::OnceLock::new();
+
+/// Have `hook` told whenever Windows starts or stops playing into any cable
+/// (for the log: who plays into a cable is asked of Windows then). Only the
+/// first hook given is kept.
+pub fn on_playback(hook: PlaybackHook) {
+    let _ = PLAYBACK_HOOK.set(hook);
+}
+
 /// Something that is given what Windows plays into a cable the moment it
 /// arrives, ahead of the cable's recording side (which gets it when it is
 /// due, a transfer later, and hands it on through Windows): for a listener
@@ -283,35 +300,55 @@ pub trait Tap: Send + Sync {
     fn stopped(&self);
 }
 
-/// One playback packet entering the cable: whole sample frames only,
-/// whatever the host sent, and through the insert if it is active. Marks
-/// the packet transferred, or failed if it points outside the transfer.
-fn admit<'a>(
-    spec: &CableSpec,
-    packet: &mut IsoPacket,
-    data: &'a [u8],
-    insert: &mut Option<Box<dyn Insert>>,
-    samples: &mut Vec<f32>,
-    wire: &'a mut Vec<u8>,
-) -> Option<&'a [u8]> {
-    let frame_bytes = spec.frame_bytes();
-    let (from, to) = (packet.offset as usize, packet.offset as usize + packet.length as usize);
-    let Some(audio) = data.get(from..to) else {
+/// Where in its transfer the audio of a playback packet lies: whole sample
+/// frames only, whatever the host sent. None if the packet points outside
+/// the transfer.
+fn audio_of(spec: &CableSpec, packet: &IsoPacket, transfer: usize) -> Option<Range<usize>> {
+    let (from, length) = (packet.offset as usize, packet.length as usize);
+    (from + length <= transfer).then(|| from..from + length - length % spec.frame_bytes())
+}
+
+/// One playback packet entering the cable. Marks it transferred and gives
+/// its audio, or marks it failed if it points outside the transfer.
+fn admit<'a>(spec: &CableSpec, packet: &mut IsoPacket, data: &'a [u8]) -> Option<&'a [u8]> {
+    let Some(audio) = audio_of(spec, packet, data.len()) else {
         packet.status = -EPIPE;
         return None;
     };
-    let audio = &audio[..audio.len() - audio.len() % frame_bytes];
     packet.actual_length = packet.length;
     packet.status = 0;
-    match insert.as_mut().filter(|insert| insert.is_active()) {
-        Some(insert) => {
-            let sample_bytes = spec.quality.sample_bytes();
-            decode(audio, sample_bytes, samples);
-            insert.process(samples);
-            encode(samples, sample_bytes, wire);
-            Some(wire)
+    Some(&data[audio])
+}
+
+/// The processing applied to the audio on its way through a cable, if any,
+/// and the working memory for it.
+struct Work {
+    insert: Option<Box<dyn Insert>>,
+    samples: Vec<f32>,
+    wire: Vec<u8>,
+}
+
+impl Work {
+    fn new(insert: Option<Box<dyn Insert>>) -> Self {
+        Self { insert, samples: Vec::with_capacity(4096), wire: Vec::with_capacity(16384) }
+    }
+
+    /// Process the audio of a playback transfer where it stands, packet by
+    /// packet. While the insert is idle it stays as it is, bit for bit.
+    fn run(&mut self, spec: &CableSpec, packets: &[IsoPacket], data: &mut [u8]) {
+        let Some(insert) = &mut self.insert else { return };
+        let sample_bytes = spec.quality.sample_bytes();
+        for packet in packets {
+            if insert.is_active()
+                && let Some(audio) = audio_of(spec, packet, data.len())
+            {
+                let audio = &mut data[audio];
+                decode(audio, sample_bytes, &mut self.samples);
+                insert.process(&mut self.samples);
+                encode(&self.samples, sample_bytes, &mut self.wire);
+                audio.copy_from_slice(&self.wire);
+            }
         }
-        None => Some(audio),
     }
 }
 
@@ -435,11 +472,6 @@ struct State {
     ring: VecDeque<u8>,
     /// The same in prompt mode.
     early: Early,
-    /// Processing applied to the audio on its way through, if any, and the
-    /// working memory for it.
-    insert: Option<Box<dyn Insert>>,
-    samples: Vec<f32>,
-    wire: Vec<u8>,
     configuration: u8,
     playback_alt: u8,
     capture_alt: u8,
@@ -455,9 +487,15 @@ pub(crate) struct Session {
     spec: CableSpec,
     clock: FrameClock,
     state: Mutex<State>,
+    /// Used by one thread only: the clock's, or in prompt mode the one that
+    /// takes in the transfers.
+    work: Mutex<Work>,
     writer: Mutex<TcpStream>,
     waiter: Waiter,
     stop: AtomicBool,
+    /// LineMix itself asked the driver to unplug the cable (see
+    /// `CableHost::expect_unplug`): the connection closing is no failure.
+    unplug_asked: AtomicBool,
     /// Gaps in prompt mode: spans the recording side had to fill with
     /// silence because playback audio came too late.
     gaps: AtomicU32,
@@ -486,16 +524,15 @@ impl Session {
                 capture: Endpoint::default(),
                 ring: VecDeque::new(),
                 early: Early::new(packets_per_ms as i64),
-                insert,
-                samples: Vec::with_capacity(4096),
-                wire: Vec::with_capacity(16384),
                 configuration: 0,
                 playback_alt: 0,
                 capture_alt: 0,
             }),
+            work: Mutex::new(Work::new(insert)),
             writer: Mutex::new(stream.try_clone()?),
             waiter: Waiter::new().map_err(std::io::Error::other)?,
             stop: AtomicBool::new(false),
+            unplug_asked: AtomicBool::new(false),
             gaps: AtomicU32::new(0),
             watch: Mutex::new(watch),
             tap,
@@ -529,6 +566,12 @@ impl Session {
     /// How many gaps prompt mode has had so far (see [`Early`]).
     pub(crate) fn gaps(&self) -> u32 {
         self.gaps.load(Ordering::Relaxed)
+    }
+
+    /// LineMix is about to have the driver unplug the cable: the connection
+    /// closing then is expected.
+    pub(crate) fn expect_unplug(&self) {
+        self.unplug_asked.store(true, Ordering::Release);
     }
 
     /// Unplug: closing the connection makes the host remove the device.
@@ -565,7 +608,9 @@ impl Session {
                     // Why the cable went, for the log: the driver let go of
                     // it (Windows took the device away, or found it too slow
                     // to answer), or the connection broke.
-                    if !self.stop.load(Ordering::Acquire) {
+                    if self.unplug_asked.load(Ordering::Acquire) {
+                        log::info!("cable {}: unplugged, as asked", self.spec.id);
+                    } else if !self.stop.load(Ordering::Acquire) {
                         log::warn!("cable {}: the driver closed the connection: {error}", self.spec.id);
                     }
                     break;
@@ -584,14 +629,12 @@ impl Session {
 
     /// Hand the audio of a playback transfer to the tap.
     fn tap(&self, tap: &dyn Tap, packets: &[IsoPacket], data: &[u8]) {
-        let frame_bytes = self.spec.frame_bytes();
         let sample_bytes = self.spec.quality.sample_bytes();
         let mut samples = self.tapped.lock();
         samples.clear();
         for packet in packets {
-            let (from, to) = (packet.offset as usize, packet.offset as usize + packet.length as usize);
-            let Some(audio) = data.get(from..to) else { continue };
-            decode_more(&audio[..audio.len() - audio.len() % frame_bytes], sample_bytes, &mut samples);
+            let Some(audio) = audio_of(&self.spec, packet, data.len()) else { continue };
+            decode_more(&data[audio], sample_bytes, &mut samples);
         }
         if !samples.is_empty() {
             tap.sound(&samples);
@@ -631,10 +674,11 @@ impl Session {
             return;
         }
 
-        let mut state = self.state.lock();
         // "As soon as possible": right after what is already queued, or at
-        // the start of the next frame if the endpoint was idle.
+        // the start of the next frame if the endpoint was idle. Counted from
+        // when the transfer came, not from when the state is free.
         let earliest = self.clock.next_frame_start();
+        let mut state = self.state.lock();
         let queue = if is_playback { &mut state.playback } else { &mut state.capture };
         let late = earliest - queue.next_free;
         let first_slot = if is_playback && self.spec.prompt && late > 0 && late <= submit.packets.len() as i64 {
@@ -648,22 +692,24 @@ impl Session {
             queue.next_free.max(earliest)
         };
         queue.next_free = first_slot + submit.packets.len() as i64;
-        let data = if is_playback { submit.data } else { Vec::with_capacity(submit.buffer_length) };
+        let mut data = if is_playback { submit.data } else { Vec::with_capacity(submit.buffer_length) };
         let mut packets = submit.packets;
         if is_playback && let Some(tap) = &self.tap {
             self.tap(&**tap, &packets, &data);
         }
         if is_playback && self.spec.prompt {
             // Prompt mode: the audio is ready for the recording side now.
-            let State { early, insert, samples, wire, .. } = &mut *state;
+            // (Which needs it next, and waits while an effect works on it.)
+            self.work.lock().run(&self.spec, &packets, &mut data);
             for (index, packet) in packets.iter_mut().enumerate() {
-                if let Some(audio) = admit(&self.spec, packet, &data, insert, samples, wire) {
-                    early.put(first_slot + index as i64, audio.iter().copied());
+                if let Some(audio) = admit(&self.spec, packet, &data) {
+                    state.early.put(first_slot + index as i64, audio.iter().copied());
                 }
             }
         }
         let queue = if is_playback { &mut state.playback } else { &mut state.capture };
-        queue.queue.push_back(IsoUrb { seqnum: submit.seqnum, devid: submit.devid, first_slot, done: 0, packets, data });
+        let raw = is_playback && !self.spec.prompt;
+        queue.queue.push_back(IsoUrb { seqnum: submit.seqnum, devid: submit.devid, first_slot, done: 0, packets, data, raw });
         drop(state);
         self.waiter.wake();
     }
@@ -755,6 +801,9 @@ impl Session {
                     (IF_PLAYBACK, 0 | 1) => {
                         if state.playback_alt != value as u8 {
                             log::info!("cable {}: Windows {} playing into it", self.spec.id, if value == 1 { "started" } else { "stopped" });
+                            if let Some(hook) = PLAYBACK_HOOK.get() {
+                                hook(self.spec.id, value == 1);
+                            }
                         }
                         state.playback_alt = value as u8;
                         if value == 0 {
@@ -788,6 +837,25 @@ impl Session {
         }
     }
 
+    /// Put the cable's effect to work on the oldest playback transfer it has
+    /// not had yet: as soon as the transfer is here, well ahead of its time,
+    /// so that nobody waits for the effect. And with the state free: an
+    /// effect may take milliseconds (a neural network does), and what comes
+    /// in meanwhile has to be taken in, or it would be late.
+    fn work_ahead(&self) {
+        let mut state = self.state.lock();
+        let Some(urb) = state.playback.queue.iter_mut().find(|urb| urb.raw) else { return };
+        let seqnum = urb.seqnum;
+        let (packets, mut data) = (std::mem::take(&mut urb.packets), std::mem::take(&mut urb.data));
+        drop(state);
+        self.work.lock().run(&self.spec, &packets, &mut data);
+        // Back where it was, unless the host has withdrawn it meanwhile.
+        let mut state = self.state.lock();
+        if let Some(urb) = state.playback.queue.iter_mut().find(|urb| urb.raw && urb.seqnum == seqnum) {
+            (urb.packets, urb.data, urb.raw) = (packets, data, false);
+        }
+    }
+
     /// The frame clock: transfers each packet in its slot and completes
     /// transfers when their last slot has passed.
     fn pace(&self) {
@@ -804,8 +872,11 @@ impl Session {
         let mut replies: Vec<Vec<u8>> = Vec::new();
 
         while !self.stop.load(Ordering::Acquire) {
+            self.work_ahead();
             let mut state = self.state.lock();
-            let current = self.clock.now();
+            // Up to now, or up to what the effect has yet to work on.
+            let raw = state.playback.queue.iter().find(|urb| urb.raw).map(|urb| urb.first_slot);
+            let current = raw.map_or(self.clock.now(), |slot| slot.min(self.clock.now()));
 
             // Transfer every packet whose frame is over, oldest frame first;
             // within a frame playback goes before capture, so audio can pass
@@ -819,14 +890,14 @@ impl Session {
                     (None, Some(_)) => false,
                     (None, None) => break,
                 };
-                let State { playback, capture, ring, early, insert, samples, wire, .. } = &mut *state;
+                let State { playback, capture, ring, early, .. } = &mut *state;
                 if take_playback {
                     let recording = !capture.queue.is_empty();
                     let urb = playback.queue.front_mut().expect("checked above");
                     // In prompt mode the audio went on its way on arrival.
                     if !self.spec.prompt {
                         let packet = &mut urb.packets[urb.done];
-                        if let Some(audio) = admit(&self.spec, packet, &urb.data, insert, samples, wire) {
+                        if let Some(audio) = admit(&self.spec, packet, &urb.data) {
                             ring.extend(audio);
                         }
                         let keep = if recording { max_keep } else { idle_keep };
@@ -913,7 +984,9 @@ impl Session {
             for reply in replies.drain(..) {
                 self.send(&reply);
             }
-            self.waiter.wait(deadline);
+            if raw.is_none() {
+                self.waiter.wait(deadline);
+            }
         }
     }
 }

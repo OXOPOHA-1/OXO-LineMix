@@ -7,15 +7,15 @@ use crossbeam_channel::Receiver;
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Ui, pos2, vec2};
 use linemix_engine::fx::{
     CROSSFEED_CUTOFF_RANGE_HZ, CROSSFEED_DELAY_RANGE_MS, CURVE_FROM_HZ, CURVE_TO_HZ, CurvePoint, MAX_CHANNEL_DELAY_MS, MAX_CURVE_POINTS,
-    MAX_AIR_DB, MAX_BODY_DB, MAX_DELAY_MS, MAX_LOW_CUT_HZ, MAX_EFFECTS, MAX_FEEDBACK, MAX_STRIP_GAIN_DB, MAX_TONE_DB, MAX_SEMITONES, MAX_TUNE, MAX_TUNE_SPEED_MS, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, MAX_SPLIT_BANDS, MAX_TAPS, MAX_WINDOW_MS, MIN_SPLIT_BANDS, MIN_WINDOW_MS, Oversampling,
-    PRINT_STEP_HZ, Readings,
+    MAX_AIR_DB, MAX_BODY_DB, MAX_DELAY_MS, MAX_LOW_CUT_HZ, MAX_EFFECTS, MAX_FEEDBACK, MAX_STRIP_GAIN_DB, MAX_TONE_DB, MAX_SEMITONES, MAX_TUNE, MAX_TUNE_SPEED_MS, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, MAX_SPLIT_BANDS, MAX_TAPS, MAX_WINDOW_MS, MIN_SPLIT_BANDS, MIN_WINDOW_MS, MONO_BASS_HZ, MONO_BASS_RANGE_HZ, Oversampling,
+    Loudness, MeterSpec, PRINT_STEP_HZ, Readings,
     SPECTRUM_BANDS, SpectralMode, SpectralSection, SpectralSize, Take, Tap, ImpulseStatus, WIDEN_RANGE_MS, impulse_outline, impulse_status, script_info, spectrum_band_hz,
 };
 use linemix_engine::{
-    ChainSpec, CompressorSpec, ConvolveSpec, DeclickSpec, DelaySpec, DenoiseSpec, PitchSpec, VoiceCharacter, VoiceSpec, EchoSpec, Effect, EqSpec, GateSpec, Id, LevellerSpec,
+    ChainSpec, CompressorSpec, ConvolveSpec, DeclickSpec, DelaySpec, DenoiseSpec, PitchSpec, VoiceCharacter, VoiceSpec, VoiceWay, EchoSpec, Effect, EqSpec, GateSpec, Id, LevellerSpec,
     ModulationMode, ModulationPreset, ModulationSpec, NoteSource,
     SynthWave, VocoderCarrier, VoiceSynthMode, VoiceSynthPreset, VoiceSynthSpec, WobbleFollow,
-    AmpCabinet, AmpChannel, AmpCircuit, AmpPreset, AmpSpec, FitMode, LimiterSpec, ListenStatus, ReverbPreset, ReverbSpec, StripPreset, StripSpec, MultibandSpec, PluginSpec, PluginStatus, ScriptSpec, Slot, SpectralSpec, SplitBand, StereoSpec, plugin,
+    AmpCabinet, AmpChannel, AmpCircuit, AmpPreset, AmpSpec, FitMode, LimiterSpec, ListenStatus, ReverbPreset, ReverbSpec, StripPreset, StripSpec, MultibandSpec, TapeSpec, PluginSpec, PluginStatus, ScriptSpec, Slot, SpectralSpec, SplitBand, StereoSpec, plugin,
 };
 
 use super::{App, Window};
@@ -24,7 +24,10 @@ use crate::i18n::Strings;
 use crate::import::{self, FileKind, Note};
 use crate::theme::{self, icon};
 use crate::widgets::{self, ButtonKind};
+mod voice;
+mod voice_icons;
 mod voice_synth;
+use voice::voice_panel;
 use voice_synth::voice_synth_panel;
 
 /// A file dialog that has been opened for the chain of `owner`.
@@ -993,7 +996,7 @@ pub(super) fn param(ui: &mut Ui, accent: Color32, label: &str, value: &mut f32, 
 
     // The arrow keys, for the row the pointer is over; not while a number is
     // being typed, and never the wheel, which scrolls the window.
-    if ui.rect_contains_pointer(row) && !ui.ctx().egui_wants_keyboard_input() {
+    if ui.is_enabled() && ui.rect_contains_pointer(row) && !ui.ctx().egui_wants_keyboard_input() {
         for (key, direction) in [(egui::Key::ArrowLeft, -1.0), (egui::Key::ArrowRight, 1.0)] {
             let fine = if ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, key)) {
                 Some(true)
@@ -1056,12 +1059,14 @@ pub(super) fn effect_name(effect: &Effect, strings: &Strings) -> &'static str {
         Effect::Echo(_) => strings.fx_echo,
         Effect::Delay(_) => strings.fx_delay,
         Effect::Limiter(_) => strings.fx_limiter,
+        Effect::Meter(_) => strings.fx_meter,
         Effect::Denoise(_) => strings.fx_denoise,
         Effect::Declick(_) => strings.fx_declick,
         Effect::Pitch(_) => strings.fx_pitch,
         Effect::Voice(_) => strings.fx_voice,
         Effect::VoiceSynth(_) => strings.fx_voice_synth,
         Effect::Strip(_) => strings.fx_strip,
+        Effect::Tape(_) => strings.fx_tape,
         Effect::Amp(_) => strings.fx_amp,
         Effect::Modulation(_) => strings.fx_modulation,
         Effect::Reverb(_) => strings.fx_reverb,
@@ -1176,6 +1181,10 @@ fn effect_summary(effect: &Effect, strings: &Strings) -> String {
             [left, right] => format!("{} {}  ·  {} {}", strings.channel_left_short, milliseconds(left, strings), strings.channel_right_short, milliseconds(right, strings)),
         },
         Effect::Limiter(spec) => format!("{:.1} {db}", spec.ceiling_db),
+        Effect::Meter(_) => strings.about_meter.to_owned(),
+        // The network has nothing to set, and what the other way is set to
+        // is not what is heard.
+        Effect::Voice(spec) if spec.way == VoiceWay::Network => strings.voice_ways[1].to_owned(),
         Effect::Voice(spec) => {
             let spec = spec.sanitised();
             let pitch = format!("{:+.1} {}", spec.pitch, strings.semitones_short).replace('-', "\u{2212}");
@@ -1203,6 +1212,11 @@ fn effect_summary(effect: &Effect, strings: &Strings) -> String {
             Some(preset) => strip_preset_name(preset, strings).to_owned(),
             None => format!("{}  ·  {}", strings.fx_strip, strings.strip_own),
         },
+        Effect::Tape(spec) => {
+            let spec = spec.sanitised();
+            let drive = format!("{} {:.0}%", strings.p_tape_drive, spec.drive * 100.0);
+            if spec.mix < 0.995 { format!("{drive}  ·  {} {:.0}%", strings.p_tape_mix, spec.mix * 100.0) } else { drive }
+        }
         Effect::Amp(spec) => spec.preset().map_or(strings.strip_own, |p| strings.amp_presets[p as usize]).to_owned(),
         Effect::Modulation(spec) => spec.preset().map_or(strings.modulation_modes[spec.mode as usize], |p| strings.modulation_presets[p as usize]).to_owned(),
         Effect::VoiceSynth(spec) => {
@@ -1241,6 +1255,9 @@ fn effect_summary(effect: &Effect, strings: &Strings) -> String {
                 parts.push(strings.width_mono.to_owned());
             } else if spec.width != 1.0 {
                 parts.push(format!("{:.0}%", spec.width * 100.0));
+            }
+            if spec.mono_below_hz > 0.0 {
+                parts.push(strings.p_mono_bass.to_lowercase());
             }
             if spec.gain_db != 0.0 {
                 parts.push(format!("{:+.1} {db}", spec.gain_db));
@@ -1388,7 +1405,7 @@ struct Addable {
 
 /// Everything that can be added to a chain, grouped and in the order shown.
 /// Entries of a group stay together, and groups follow the order of [`Group`].
-const ADDABLE: [Addable; 23] = [
+const ADDABLE: [Addable; 25] = [
     Addable {
         group: Group::Sounds,
         glyph: glyph::MUSIC,
@@ -1458,7 +1475,7 @@ const ADDABLE: [Addable; 23] = [
         name: |s| s.fx_voice,
         about: |s| s.about_voice,
         hint: |s| s.hint_voice,
-        aliases: "voice changer pitch shift semitone higher lower deep emperor gnome chipmunk character woman man robot alien radio walkie anonymous prank изменение голоса высота питч тон ниже выше император гном бурундук персонаж женщина мужчина робот инопланетянин пришелец рация аноним пранк",
+        aliases: "voice changer pitch shift semitone higher lower deep emperor gnome chipmunk monster character woman man child giant ghost robot alien radio walkie anonymous prank изменение голоса высота питч тон ниже выше император монстр гном бурундук персонаж женщина мужчина ребёнок ребенок великан призрак робот инопланетянин пришелец рация аноним пранк neural network ai нейросеть нейромережа нейро ии",
         make: Make::Now(|| Effect::Voice(VoiceSpec::default())),
     },
     Addable {
@@ -1478,6 +1495,15 @@ const ADDABLE: [Addable; 23] = [
         hint: |s| s.hint_strip,
         aliases: "channel strip канальный стрип канальная линейка vocal chain вокал studio mic microphone condenser tube valve warm broadcast radio presenter vintage air body presence fifine студийный микрофон конденсатор лампа ламповый тёплый теплый радио эфир ефір ведущий винтаж воздух тело присутствие плотность дорогой",
         make: Make::Now(|| Effect::Strip(StripSpec::default())),
+    },
+    Addable {
+        group: Group::Tone,
+        glyph: glyph::MUSIC,
+        name: |s| s.fx_tape,
+        about: |s| s.about_tape,
+        hint: |s| s.hint_tape,
+        aliases: "tape magnetic reel cassette recorder saturation warm analog analogue hysteresis лента магнитная магнитофон кассета бобина насыщение тёплый аналог аналоговый стрічка магнітна касета теплий",
+        make: Make::Now(|| Effect::Tape(TapeSpec::default())),
     },
     Addable {
         group: Group::Dynamics,
@@ -1514,6 +1540,17 @@ const ADDABLE: [Addable; 23] = [
         hint: |s| s.hint_limiter,
         aliases: "limiter limit ceiling clipping лимитер ограничитель потолок перегруз клиппинг",
         make: Make::Now(|| Effect::Limiter(LimiterSpec::default())),
+    },
+    // Loudness is measured where loudness is worked on, and usually after
+    // the limiter: last in its group.
+    Addable {
+        group: Group::Dynamics,
+        glyph: glyph::GAUGE,
+        name: |s| s.fx_meter,
+        about: |s| s.about_meter,
+        hint: |s| s.hint_meter,
+        aliases: "meter loudness lufs lu lra true peak dbtp ebu r128 measure analyzer analyser измеритель громкость измерение замер пик анализатор вимірювач гучність вимір",
+        make: Make::Now(|| Effect::Meter(MeterSpec::default())),
     },
     Addable {
         group: Group::Space,
@@ -1888,7 +1925,7 @@ impl App {
         };
         let color = if on { theme::col().control } else { theme::col().text_dim };
         if widgets::menu_row(ui, icon::HEADPHONES, strings.listen, note, color).on_hover_text(strings.listen_hint).clicked() {
-            core.set_listen(if on { None } else { Some(id) });
+            core.set_listen(if on { None } else { Some(id) }, "a line's menu");
         }
     }
 
@@ -1903,7 +1940,7 @@ impl App {
         let on = core.listening_to() == Some(id);
         let (label, kind) = if on { (strings.listen_stop, ButtonKind::Primary) } else { (strings.listen, ButtonKind::Normal) };
         if widgets::button(ui, label, kind).on_hover_text(strings.listen_hint).clicked() {
-            core.set_listen(if on { None } else { Some(id) });
+            core.set_listen(if on { None } else { Some(id) }, "the button in an effect window");
         }
         if on {
             let problem = match core.engine.listen_status() {
@@ -1918,10 +1955,25 @@ impl App {
         }
     }
 
-    /// The closing row of a chain's window: listening in, and done.
+    /// The closing row of a chain's window: listening in, comparing, and done.
     fn fx_footer(&mut self, ui: &mut Ui, core: &mut Core, id: Id, strings: &Strings) {
         ui.horizontal(|ui| {
             self.listen_button(ui, core, id, strings);
+            // The chain heard without its effects at the same loudness: a
+            // tool of this window only, never saved; it ends by itself once
+            // the window is closed (or not drawn for a second).
+            let comparing = core.comparing(id);
+            let kind = if comparing { ButtonKind::Primary } else { ButtonKind::Normal };
+            if widgets::button(ui, strings.fx_compare, kind).on_hover_text(strings.fx_compare_hint).clicked() {
+                core.set_comparing(id, !comparing);
+            }
+            // While it compares and can be seen, the window is drawn often
+            // enough to hold the comparison even with no meter moving. With
+            // the main window minimised or in the tray this window is hidden
+            // along with it, stops being drawn, and the comparison ends.
+            if core.comparing(id) && self.main_window_seen() {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::button(ui, strings.done, ButtonKind::Primary).clicked() {
                     self.pane.close = true;
@@ -2109,26 +2161,11 @@ impl App {
     /// measured for its window, smoothed for display like the reduction:
     /// a peak shows at once and falls back over a quarter of a second.
     pub(super) fn read_readings(&mut self, ui: &Ui, core: &Core, id: Id, index: usize) -> Readings {
-        let raw = core.read_readings(id, index);
         let dt = ui.input(|i| i.stable_dt).min(0.1);
-        // Levels (linear) fall like every meter; band reductions (dB) ease
-        // back over a quarter of a second.
-        let follow = |shown: &mut f32, raw: f32| *shown = widgets::meter_follow(*shown, raw, dt);
-        let fall = (-dt / 0.25).exp();
-        let shown = &mut self.pane.readings;
-        follow(&mut shown.input, raw.input);
-        follow(&mut shown.output, raw.output);
-        follow(&mut shown.detector, raw.detector);
-        for (shown, raw) in shown.bands.iter_mut().zip(raw.bands) {
-            *shown = raw.max(*shown * fall);
-        }
-        // Pitches are not levels: shown as they are (the note strip holds
-        // them over a short gap itself).
-        shown.heard_hz = raw.heard_hz;
-        shown.played_hz = raw.played_hz;
+        self.pane.follow_readings(&core.read_readings(id, index), dt);
         // Meters move by themselves: the window is drawn again while sound plays.
         self.pane.meters = true;
-        *shown
+        self.pane.readings
     }
 
     /// What `effect:<id>:<slot>:<words>` in `LINEMIX_SHOW` (its part
@@ -2165,15 +2202,7 @@ impl App {
             pane.load = pane.load_raw.clone();
         }
         core.read_reduction(id, &mut pane.raw);
-        let dt = ui.input(|i| i.stable_dt).min(0.1);
-        let fall = (-dt / 0.25).exp();
-        pane.reduction.resize(pane.raw.len(), 0.0);
-        for (shown, raw) in pane.reduction.iter_mut().zip(&pane.raw) {
-            *shown = raw.max(*shown * fall);
-            if *shown < 0.05 {
-                *shown = 0.0;
-            }
-        }
+        pane.follow_reduction(ui.input(|i| i.stable_dt).min(0.1));
     }
 
     /// The chain of a cable, source or output: what is on it, in order.
@@ -2208,6 +2237,9 @@ impl App {
             // The title, and what the chain costs in delay, are in the title bar.
             app.read_reduction(ui, core, id);
             app.pane.meters = true;
+            // Open, the window may be asked to compare at any moment: the
+            // chain measures what that needs while it is.
+            core.watch_compare(id);
             egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
 
@@ -2606,12 +2638,13 @@ impl App {
     /// Two versions of one effect's settings to switch between and hear
     /// the difference: A is what it had, B starts as a copy of it. The one
     /// not in use is kept (for as long as the program runs) and swapped in
-    /// on a click. Not for plugins and soundboards, whose state is theirs.
+    /// on a click. Not for plugins and soundboards, whose state is theirs,
+    /// nor for a meter, which has nothing to set.
     fn ab_row(&mut self, ui: &mut Ui, core: &mut Core, id: Id, slot_id: u64, strings: &Strings) {
         let Some(current) = core.fx(id).and_then(|chain| chain.slots.iter().find(|slot| slot.id == slot_id)).map(|slot| slot.effect.clone()) else {
             return;
         };
-        if matches!(current, Effect::Plugin(_) | Effect::Soundboard(_)) {
+        if matches!(current, Effect::Plugin(_) | Effect::Soundboard(_) | Effect::Meter(_)) {
             return;
         }
         let key = (id, slot_id);
@@ -2723,7 +2756,7 @@ impl App {
             // Levels in and out, and each band's reduction, for the effects
             // that show them.
             let levels = match slot.effect {
-                Effect::Compressor(_) | Effect::Multiband(_) | Effect::Gate(_) | Effect::VoiceSynth(_) if slot.enabled => app.read_readings(ui, core, id, index),
+                Effect::Compressor(_) | Effect::Multiband(_) | Effect::Gate(_) | Effect::VoiceSynth(_) | Effect::Meter(_) if slot.enabled => app.read_readings(ui, core, id, index),
                 _ => Readings::default(),
             };
             // The spectral curve draws what passes through it, and so do the
@@ -2740,8 +2773,8 @@ impl App {
                     Effect::Denoise(_) => strings.hint_denoise,
                     Effect::Declick(_) => strings.hint_declick,
                     Effect::Pitch(_) => strings.hint_pitch,
-                    Effect::Voice(_) => strings.hint_voice,
                     Effect::Strip(_) => strings.hint_strip,
+                    Effect::Tape(_) => strings.hint_tape,
                     Effect::Amp(_) => strings.hint_amp,
                     Effect::Modulation(_) => strings.hint_modulation,
                     Effect::VoiceSynth(_) => strings.hint_voice_synth,
@@ -2754,14 +2787,17 @@ impl App {
                     Effect::Echo(_) => strings.hint_echo,
                     Effect::Delay(_) => strings.hint_delay,
                     Effect::Limiter(_) => strings.hint_limiter,
+                    Effect::Meter(_) => strings.hint_meter,
                     Effect::Stereo(_) => strings.hint_stereo,
                     Effect::Spectral(_) => strings.hint_spectral,
                     Effect::Convolve(_) => strings.hint_convolve,
                     Effect::Script(_) => strings.hint_script,
-                    Effect::Eq(_) | Effect::Plugin(_) | Effect::Soundboard(_) => "",
+                    Effect::Eq(_) | Effect::Plugin(_) | Effect::Soundboard(_) | Effect::Voice(_) => "",
                 };
                 // The explanation is a hint: whoever switched hints off knows it.
-                if core.config.settings.hints {
+                // (A voice's stands under its tabs: each has its own.)
+                let hints = core.config.settings.hints;
+                if hints && !matches!(slot.effect, Effect::Voice(_)) {
                     ui.label(egui::RichText::new(hint).font(theme::text(11.5)).color(theme::col().text_dim));
                 }
                 ui.add_space(4.0);
@@ -2771,8 +2807,8 @@ impl App {
                 // nothing down by themselves: they have nothing to show here.
                 let reduction = if slot.enabled { app.pane.reduction.get(index).copied().unwrap_or(0.0) } else { 0.0 };
                 let silent_meter = match &slot.effect {
-                    Effect::VoiceSynth(_) => true,
-                    Effect::Amp(_) | Effect::Echo(_) | Effect::Reverb(_) | Effect::Modulation(_) | Effect::Delay(_) | Effect::Stereo(_) | Effect::Convolve(_) | Effect::Script(_) | Effect::Pitch(_) | Effect::Voice(_) => true,
+                    Effect::VoiceSynth(_) | Effect::Meter(_) => true,
+                    Effect::Amp(_) | Effect::Echo(_) | Effect::Reverb(_) | Effect::Modulation(_) | Effect::Delay(_) | Effect::Stereo(_) | Effect::Convolve(_) | Effect::Script(_) | Effect::Pitch(_) | Effect::Voice(_) | Effect::Tape(_) => true,
                     Effect::Spectral(spec) => !spec.gate.on && !spec.compressor.on && !spec.subtract.on,
                     _ => false,
                 };
@@ -2933,6 +2969,23 @@ impl App {
                                 widgets::toggle_chip(ui, strings.p_widen_smooth, &mut spec.widen_smooth).on_hover_text(strings.p_widen_smooth_hint);
                             });
                         }
+                        // Bass in mono, and, while something is widened,
+                        // holding the widening back for mono.
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            let mut bass = spec.mono_below_hz > 0.0;
+                            if widgets::toggle_chip(ui, strings.p_mono_bass, &mut bass).on_hover_text(strings.p_mono_bass_hint).changed() {
+                                spec.mono_below_hz = if bass { MONO_BASS_HZ } else { 0.0 };
+                            }
+                            if spec.width > 1.0 || spec.widen > 0.0 {
+                                widgets::toggle_chip(ui, strings.p_mono_safe, &mut spec.mono_safe).on_hover_text(strings.p_mono_safe_hint);
+                            }
+                        });
+                        if spec.mono_below_hz > 0.0 {
+                            let text = hertz(spec.mono_below_hz, strings);
+                            param(ui, accent, strings.p_mono_below, &mut spec.mono_below_hz, MONO_BASS_HZ, MONO_BASS_RANGE_HZ, Scale::Log, &text);
+                        }
                         let delay = |value: f32| if value <= 0.0 { strings.off.to_owned() } else { format!("{value:.1} {}", strings.ms) };
                         let text = delay(spec.delay_left_ms);
                         param(ui, accent, strings.p_delay_left, &mut spec.delay_left_ms, d.delay_left_ms, (0.0, MAX_CHANNEL_DELAY_MS), Scale::Linear(0.1), &text);
@@ -2999,6 +3052,22 @@ impl App {
                         }
                     }
                     Effect::Strip(spec) => strip_panel(ui, app, accent, strings, spec, spectrum.as_ref()),
+                    Effect::Meter(_) => {
+                        if meter_panel(ui, accent, strings, &levels.loudness.unwrap_or_default()) {
+                            core.start_over(id, slot_id);
+                            // Shown as started over at once, not when the
+                            // line next measures.
+                            app.pane.readings.loudness = Some(Loudness::default());
+                        }
+                    }
+                    Effect::Tape(spec) => {
+                        let d = TapeSpec::default();
+                        *spec = spec.sanitised();
+                        let text = format!("{:.0}%", spec.drive * 100.0);
+                        param(ui, accent, strings.p_tape_drive, &mut spec.drive, d.drive, (0.0, 1.0), Scale::Percent(0.01), &text);
+                        let text = format!("{:.0}%", spec.mix * 100.0);
+                        param(ui, accent, strings.p_tape_mix, &mut spec.mix, d.mix, (0.0, 1.0), Scale::Percent(0.01), &text);
+                    }
                     Effect::Amp(spec) => {
                         live_plot(ui, accent, None, spectrum.as_ref());
                         amp_panel(ui, app, accent, strings, spec)
@@ -3043,113 +3112,7 @@ impl App {
                         let text = level(spec.dry_db);
                         param(ui, accent, strings.p_dry, &mut spec.dry_db, d.dry_db, ReverbSpec::LEVEL_RANGE, Scale::Linear(0.5), &text);
                     }
-                    Effect::Voice(spec) => {
-                        let d = VoiceSpec::default();
-                        *spec = spec.sanitised();
-                        // A character, or plain pitch below: one or the other.
-                        widgets::section(ui, strings.voice_characters);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add_space(8.0);
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for character in VoiceCharacter::ALL {
-                                let mut chosen = spec.character == character;
-                                if widgets::toggle_chip(ui, character_name(character, strings), &mut chosen).clicked() {
-                                    // A second click takes the character off.
-                                    spec.character = if chosen { character } else { VoiceCharacter::NoCharacter };
-                                    spec.pitch = 0.0;
-                                }
-                            }
-                        });
-                        ui.add_space(4.0);
-                        let amount = format!("{:.0}%", spec.amount * 100.0);
-                        param(ui, accent, strings.p_voice_amount, &mut spec.amount, d.amount, (0.0, 1.0), Scale::Percent(0.01), &amount);
-                        if spec.character != VoiceCharacter::NoCharacter {
-                            let shift = format!("{:+.1}", spec.shift).replace('-', "\u{2212}");
-                            // One's own voice is set from these alone.
-                            let shift_label = if spec.character == VoiceCharacter::Own { strings.p_pitch } else { strings.p_voice_shift };
-                            param(ui, accent, shift_label, &mut spec.shift, d.shift, (-MAX_VOICE_SHIFT, MAX_VOICE_SHIFT), Scale::Linear(0.1), &shift);
-                            let formant = format!("{:+.0}%", spec.formant * 100.0).replace('-', "\u{2212}");
-                            param(ui, accent, strings.p_voice_formant, &mut spec.formant, d.formant, (-MAX_VOICE_FORMANT, MAX_VOICE_FORMANT), Scale::Percent(0.01), &formant);
-                            ui.add(egui::Label::new(egui::RichText::new(strings.p_voice_formant_hint).font(theme::text(11.5)).color(theme::col().text_faint)).wrap());
-                        }
-
-                        // Plain pitch: the whole voice higher or lower.
-                        ui.add_space(6.0);
-                        widgets::section(ui, strings.voice_pitch);
-                        let pitch = format!("{:+.1}", spec.pitch).replace('-', "\u{2212}");
-                        // The character's own pitch above may bear the same
-                        // name: a scope of its own keeps the two apart.
-                        ui.push_id("plain_pitch", |ui| {
-                            param(ui, accent, strings.p_pitch, &mut spec.pitch, d.pitch, (-MAX_SEMITONES, MAX_SEMITONES), Scale::Linear(0.1), &pitch);
-                        });
-                        ui.add_space(2.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add_space(8.0);
-                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                            for (label, semitones) in [
-                                (strings.pitch_emperor, -5.0f32),
-                                (strings.pitch_giant, -9.0),
-                                (strings.pitch_gnome, 6.0),
-                                (strings.pitch_chipmunk, 12.0),
-                            ] {
-                                let mut chosen = spec.character == VoiceCharacter::NoCharacter && (spec.pitch - semitones).abs() < 0.05;
-                                let text = if semitones == 0.0 { label.to_owned() } else { format!("{label} {semitones:+.0}").replace('-', "\u{2212}") };
-                                if widgets::toggle_chip(ui, &text, &mut chosen).clicked() {
-                                    spec.pitch = semitones;
-                                    spec.character = VoiceCharacter::NoCharacter;
-                                    spec.shift = 0.0;
-                                    spec.formant = 0.0;
-                                }
-                            }
-                        });
-
-                        // Autotune: the voice pulled to the notes of a key.
-                        ui.add_space(6.0);
-                        widgets::section(ui, strings.voice_tune);
-                        let tune = if spec.tune <= 0.0 { strings.off.to_owned() } else { format!("{:.0}%", spec.tune * 100.0) };
-                        // "Strength" may be the character's "Amount" in
-                        // another language: a slider is known by its name,
-                        // and the two would move as one.
-                        ui.push_id("autotune", |ui| {
-                            param(ui, accent, strings.p_tune, &mut spec.tune, d.tune, (0.0, MAX_TUNE), Scale::Percent(0.01), &tune);
-                        });
-                        if spec.tune > 0.0 {
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_space(8.0);
-                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                let mut every = spec.tune_key < 0;
-                                if widgets::toggle_chip(ui, strings.tune_all_notes, &mut every).clicked() {
-                                    spec.tune_key = -1;
-                                }
-                                for (key, name) in strings.tune_notes.iter().enumerate() {
-                                    let mut chosen = spec.tune_key == key as i32;
-                                    if widgets::toggle_chip(ui, name, &mut chosen).clicked() {
-                                        spec.tune_key = key as i32;
-                                    }
-                                }
-                            });
-                            if spec.tune_key >= 0 {
-                                ui.add_space(2.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(8.0);
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                                    for (minor, label) in [(false, strings.tune_major), (true, strings.tune_minor)] {
-                                        let mut chosen = spec.tune_minor == minor;
-                                        if widgets::toggle_chip(ui, label, &mut chosen).clicked() {
-                                            spec.tune_minor = minor;
-                                        }
-                                    }
-                                });
-                            }
-                            ui.add_space(4.0);
-                            let speed = if spec.tune_speed_ms <= 0.0 { strings.tune_instant.to_owned() } else { ms(spec.tune_speed_ms) };
-                            ui.push_id("autotune", |ui| {
-                                param(ui, accent, strings.p_tune_speed, &mut spec.tune_speed_ms, d.tune_speed_ms, (0.0, MAX_TUNE_SPEED_MS), Scale::Linear(1.0), &speed);
-                            });
-                            ui.add(egui::Label::new(egui::RichText::new(strings.tune_hint).font(theme::text(11.5)).color(theme::col().text_faint)).wrap());
-                        }
-                    }
+                    Effect::Voice(spec) => voice_panel(ui, accent, strings, spec, on.then(|| app.pane.load.get(index).copied().flatten()).flatten(), hints),
                     Effect::Pitch(spec) => {
                         let d = PitchSpec::default();
                         *spec = spec.sanitised();
@@ -3666,17 +3629,18 @@ impl App {
                     let text = format!("{}  {latency:.1} {}", strings.fx_adds_latency, strings.ms);
                     ui.label(egui::RichText::new(text).font(theme::text(11.5)).color(theme::col().text_faint));
                 }
+                // Put in before the last row, whose A and B swap what is in:
+                // after it, this would be written over the version chosen.
+                if slot != original
+                    && let Some(target) = core.fx_mut(id).and_then(|chain| chain.slots.iter_mut().find(|slot| slot.id == slot_id))
+                {
+                    *target = slot;
+                    core.commit();
+                }
                 ui.add_space(6.0);
                 app.effect_footer(ui, core, id, slot_id, strings);
             });
         });
-
-        if slot != original
-            && let Some(target) = core.fx_mut(id).and_then(|chain| chain.slots.iter_mut().find(|slot| slot.id == slot_id))
-        {
-            *target = slot;
-            core.commit();
-        }
     }
 }
 
@@ -4094,6 +4058,55 @@ fn percent(load: f32) -> String {
     } else {
         format!("{value:.0}%")
     }
+}
+
+/// A loudness meter's window: the last three seconds in large figures, what
+/// was measured since the start and the highest peak beside them, the
+/// loudness right now as a bar like the other effects' meters, and a button
+/// to start over. Says whether that button was pressed.
+fn meter_panel(ui: &mut Ui, accent: Color32, strings: &Strings, read: &Loudness) -> bool {
+    let c = theme::col();
+    let figure = |value: f32| if value.is_finite() { format!("{value:.1}").replace('-', "\u{2212}") } else { "—".to_owned() };
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
+    let painter = ui.painter();
+    let big = painter.text(pos2(area.left(), area.top() + 24.0), Align2::LEFT_CENTER, figure(read.short_term), theme::strong(30.0), c.text);
+    painter.text(pos2(big.right() + 6.0, big.bottom() - 6.0), Align2::LEFT_BOTTOM, "LUFS", theme::text(12.0), c.text_dim);
+    painter.text(pos2(area.left(), area.bottom() - 8.0), Align2::LEFT_CENTER, strings.meter_short_term, theme::text(11.5), c.text_dim);
+    // A peak over -1 dBTP is what platforms ask to stay under; the range is
+    // only rough for its first minute.
+    let peak_ink = if read.true_peak > -1.0 { c.warning } else { c.text };
+    let range_ink = if read.seconds < 60.0 { c.text_dim } else { c.text };
+    let beside = [
+        (strings.meter_integrated, format!("{} LUFS", figure(read.integrated)), strings.meter_integrated_hint, c.text),
+        (strings.meter_true_peak, format!("{} dBTP", figure(read.true_peak)), "", peak_ink),
+        (strings.meter_range, format!("{} LU", figure(read.range)), strings.meter_range_hint, range_ink),
+    ];
+    let left = area.left() + area.width() * 0.5;
+    for (row, (label, value, hint, ink)) in beside.into_iter().enumerate() {
+        let line = Rect::from_min_size(pos2(left, area.top() + 2.0 + row as f32 * 21.0), vec2(area.right() - left, 20.0));
+        painter.text(line.left_center(), Align2::LEFT_CENTER, label, theme::text(12.0), c.text_dim);
+        painter.text(line.right_center(), Align2::RIGHT_CENTER, value, theme::strong(13.0), ink);
+        if !hint.is_empty() {
+            ui.interact(line, ui.scope_id().with(("meter", row)), Sense::hover()).on_hover_text(hint);
+        }
+    }
+    ui.add_space(4.0);
+    // The loudness right now, laid out like the effects' reduction meters.
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let (_, columns, value_box) = row_columns(bar);
+    let painter = ui.painter();
+    painter.text(bar.left_center(), Align2::LEFT_CENTER, strings.meter_momentary, theme::text(12.0), c.text_dim);
+    let track = Rect::from_min_max(pos2(columns.left(), bar.center().y - 3.0), pos2(columns.right(), bar.center().y + 3.0));
+    painter.rect_filled(track, CornerRadius::same(3), c.track);
+    // From -60 LUFS, about as quiet as a voice gets, to full scale.
+    const FLOOR_LUFS: f32 = -60.0;
+    let filled = track.width() * ((read.momentary - FLOOR_LUFS) / -FLOOR_LUFS).clamp(0.0, 1.0);
+    if filled > 0.5 {
+        painter.rect_filled(Rect::from_min_size(track.min, vec2(filled, track.height())), CornerRadius::same(3), accent);
+    }
+    painter.text(pos2(value_box.right() - 8.0, bar.center().y), Align2::RIGHT_CENTER, format!("{} LUFS", figure(read.momentary)), theme::text(12.0), c.text_dim);
+    ui.add_space(6.0);
+    widgets::button(ui, strings.meter_start_over, ButtonKind::Normal).clicked()
 }
 
 /// The channel strip: the fit to the microphone and the colour, the four

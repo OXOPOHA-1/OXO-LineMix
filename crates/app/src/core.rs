@@ -12,8 +12,8 @@ use linemix_engine::{
 
 use crate::cables::Cables;
 use crate::config::{
-    Attached, Attachment, Block, Cable, Config, Moving, FxPreset, Hotkey, HotkeyMode, Link, MAX_CABLES, MAX_PRESETS, Sink,
-    Source,
+    Attached, Attachment, Block, Cable, Config, Moving, FxPreset, Hotkey, HotkeyMode, Link, MAX_CABLES, MAX_PRESETS, Owner,
+    Sink, Source,
 };
 use crate::hotkeys::Hotkeys;
 use crate::keys::Combo;
@@ -46,9 +46,25 @@ pub struct Core {
     /// What was being listened to in each profile that is not live, to pick
     /// up again on switching back. Not saved either.
     listens: HashMap<Id, Id>,
+    /// What the log last said of listening in (what, and on which device),
+    /// how it last said it went, and what changed it next (for the log).
+    listen_said: Option<(ListenTarget, Option<String>)>,
+    listen_status_said: linemix_engine::ListenStatus,
+    listen_why: &'static str,
+    /// What the log last said of the programs taken as sources.
+    programs_said: String,
     /// The devices Windows has now, for lines that fall back to the
     /// default one while their own is away; `None` until first told.
     present: Option<Present>,
+    /// Every endpoint seen this run to be one of the cables', with the
+    /// cable's number: kept when the endpoint goes, since a cable renamed is
+    /// a new device to Windows, and its lines are moved on to it by that.
+    cable_endpoints: HashMap<String, u32>,
+    /// The devices last told of (`set_devices`), to look at again.
+    devices_seen: Vec<linemix_engine::DeviceInfo>,
+    /// Since when some endpoint has been on a cable Windows cannot name yet,
+    /// and when that was last looked at; `None` while all are known.
+    cables_unsettled: Option<(Instant, Instant)>,
     /// Sources and outputs playing on Windows' default device for now, with
     /// that device's endpoint.
     pub on_fallback: HashMap<Id, String>,
@@ -115,48 +131,237 @@ impl Saver {
     }
 }
 
+/// How many files of the last minutes are being written just now.
+static WRITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts for one of them for as long as it is kept.
+struct Writing;
+
+impl Writing {
+    fn begin() -> Self {
+        WRITING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Wait for the last minutes that were asked for to be in their file, `most`
+/// at the longest: quit right after the key was pressed, the program would
+/// leave half a recording behind.
+pub fn finish_files(most: Duration) {
+    let give_up = Instant::now() + most;
+    while WRITING.load(std::sync::atomic::Ordering::Acquire) > 0 && Instant::now() < give_up {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// What a pair of hotkey sounds was made from.
 type CueKey = (linemix_engine::CueStyle, Option<String>, Option<String>);
 
 /// The devices there are, by direction, and the default one of each.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Present {
-    /// The render endpoints of LineMix's own cables, with the cable's number.
+    /// The endpoints of LineMix's own cables, both ways, with the cable's
+    /// number.
     cables: HashMap<String, u32>,
     capture: std::collections::HashSet<String>,
     render: std::collections::HashSet<String>,
     default_capture: Option<String>,
     default_render: Option<String>,
+    /// Some endpoint is on a cable's USB device whose serial Windows could
+    /// not give yet: which cable it is will be known a moment later.
+    unsettled: bool,
+}
+
+/// What an endpoint is, as far as telling LineMix's cables apart goes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lookup {
+    /// An endpoint of the cable with this USB serial number.
+    Cable(String),
+    /// On a cable's USB device, whose serial Windows cannot give yet (just
+    /// plugged in).
+    NotYet,
+    /// Anything else.
+    Other,
+}
+
+/// What Windows says of `device` now: whose cable's it is, by the USB
+/// serial number in the instance id of the device it is on (each cable has
+/// its own, see `CableSpec::serial`), found from the hardware the endpoint
+/// names, or else by a walk up from the endpoint itself.
+pub fn lookup_cable(device: &linemix_engine::DeviceInfo) -> Lookup {
+    use linemix_cable::defaults::{cable_serial_of, cable_serial_of_hardware, is_cable_hardware};
+    let ours = is_cable_hardware(&device.hardware);
+    // An endpoint naming other hardware is not on a cable: no walk through
+    // the device tree for it.
+    let serial = cable_serial_of_hardware(&device.hardware).or_else(|| (ours || device.hardware.is_empty()).then(|| cable_serial_of(&device.id)).flatten());
+    match serial {
+        Some(serial) => Lookup::Cable(serial),
+        None if ours => Lookup::NotYet,
+        None => Lookup::Other,
+    }
 }
 
 impl Present {
     /// From the list Windows gave. A default that is one of LineMix's own
     /// cables is no fallback: sound would go round in a circle.
     /// `cables` are the cables' numbers and USB serial numbers;
-    /// `serial_of` gives the serial of the cable an endpoint belongs to.
-    pub fn of(devices: &[linemix_engine::DeviceInfo], cables: &[(u32, String)], serial_of: impl Fn(&str) -> Option<String>) -> Self {
+    /// `lookup` tells whose an endpoint is (see `lookup_cable`).
+    pub fn of(devices: &[linemix_engine::DeviceInfo], cables: &[(u32, String)], lookup: impl Fn(&linemix_engine::DeviceInfo) -> Lookup) -> Self {
         use linemix_engine::Flow;
-        let cable_of = |device: &linemix_engine::DeviceInfo| {
-            let serial = serial_of(&device.id)?;
-            cables.iter().find(|(_, own)| own.eq_ignore_ascii_case(&serial)).map(|(id, _)| *id)
-        };
+        let mut owned: HashMap<&str, u32> = HashMap::new();
+        // On a cable whose serial is not known yet: no fallback either.
+        let mut not_yet: std::collections::HashSet<&str> = std::collections::HashSet::new();
         // Looking a device up takes a walk through Windows' device tree:
         // none is needed without cables.
-        let owned: HashMap<&str, u32> = if cables.is_empty() {
-            HashMap::new()
-        } else {
-            devices.iter().filter_map(|d| cable_of(d).map(|id| (d.id.as_str(), id))).collect()
-        };
-        let is_cable = |device: &linemix_engine::DeviceInfo| owned.contains_key(device.id.as_str());
+        if !cables.is_empty() {
+            for device in devices {
+                match lookup(device) {
+                    Lookup::Cable(serial) => {
+                        if let Some((id, _)) = cables.iter().find(|(_, own)| own.eq_ignore_ascii_case(&serial)) {
+                            owned.insert(device.id.as_str(), *id);
+                        }
+                    }
+                    Lookup::NotYet => {
+                        not_yet.insert(device.id.as_str());
+                    }
+                    Lookup::Other => {}
+                }
+            }
+        }
+        let is_cable = |device: &linemix_engine::DeviceInfo| owned.contains_key(device.id.as_str()) || not_yet.contains(device.id.as_str());
         let default = |flow: Flow| devices.iter().find(|d| d.flow == flow && d.is_default && !is_cable(d)).map(|d| d.id.clone());
         Self {
-            cables: devices.iter().filter(|d| d.flow == Flow::Render).filter_map(|d| owned.get(d.id.as_str()).map(|id| (d.id.clone(), *id))).collect(),
+            cables: owned.iter().map(|(endpoint, id)| ((*endpoint).to_owned(), *id)).collect(),
             capture: devices.iter().filter(|d| d.flow == Flow::Capture).map(|d| d.id.clone()).collect(),
             render: devices.iter().filter(|d| d.flow == Flow::Render).map(|d| d.id.clone()).collect(),
             default_capture: default(Flow::Capture),
             default_render: default(Flow::Render),
+            unsettled: !not_yet.is_empty(),
         }
     }
+}
+
+/// See `Core::nowhere_to_hear`; `hearing` is what `Core::hearing_device`
+/// says. Not while the devices have not been told yet.
+fn nowhere_to_hear(hearing: Option<Option<String>>, present: Option<&Present>) -> bool {
+    match (hearing, present) {
+        (None, _) => true,
+        (Some(Some(device)), Some(present)) => !present.render.contains(&device),
+        _ => false,
+    }
+}
+
+/// Whose endpoint `endpoint` is: a cable's, by `cable_endpoints` (every
+/// endpoint seen to be one); another device's, if it is among those
+/// `present`; otherwise not known now.
+fn owner_of(endpoint: &str, cable_endpoints: &HashMap<String, u32>, present: Option<&Present>) -> Owner {
+    if let Some(cable) = cable_endpoints.get(endpoint) {
+        return Owner::Cable(*cable);
+    }
+    match present {
+        Some(present) if present.capture.contains(endpoint) || present.render.contains(endpoint) => Owner::Other,
+        _ => Owner::Unknown,
+    }
+}
+
+/// Move every source and output, in every profile, whose endpoint is gone
+/// and was one of a cable's (`cable_endpoints`) on to the endpoint that
+/// cable has now in the same direction. A renamed cable is a new device to
+/// Windows, with new endpoints; its lines go with it. What waits for a
+/// device from a file, and an endpoint another line of the same kind is on
+/// already, is left alone. Returns whether anything moved.
+pub fn follow_cables(config: &mut Config, present: &Present, cable_endpoints: &HashMap<String, u32>) -> bool {
+    let here = |endpoint: &str| present.capture.contains(endpoint) || present.render.contains(endpoint);
+    // The endpoint cable `cable` has now on the render side or the capture side.
+    let now_of = |cable: u32, render: bool| {
+        let side = if render { &present.render } else { &present.capture };
+        let mut of = present.cables.iter().filter(|(endpoint, id)| **id == cable && side.contains(*endpoint));
+        match (of.next(), of.next()) {
+            (Some((endpoint, _)), None) => Some(endpoint.clone()),
+            _ => None,
+        }
+    };
+    // Where a line on `endpoint` goes, `render` telling the side.
+    let moved_to = |endpoint: &str, render: bool| {
+        if here(endpoint) {
+            return None;
+        }
+        cable_endpoints.get(endpoint).and_then(|cable| now_of(*cable, render))
+    };
+    let mut changed = false;
+    config.each_setup_mut(|setup| {
+        for index in 0..setup.sources.len() {
+            let source = &setup.sources[index];
+            let (endpoint, render) = match &source.kind {
+                SourceKind::Device { endpoint } => (endpoint, false),
+                SourceKind::Loopback { endpoint } => (endpoint, true),
+                SourceKind::App { .. } | SourceKind::Silence | SourceKind::Inlet { .. } => continue,
+            };
+            if source.awaiting.is_some() {
+                continue;
+            }
+            let Some(new) = moved_to(endpoint, render) else { continue };
+            let kind = if render { SourceKind::Loopback { endpoint: new } } else { SourceKind::Device { endpoint: new } };
+            if setup.sources.iter().any(|s| s.kind == kind) {
+                continue;
+            }
+            log::info!("source {:?}: its cable is a new device now ({} -> {:?})", source.name, endpoint, kind);
+            setup.sources[index].kind = kind;
+            changed = true;
+        }
+        for index in 0..setup.sinks.len() {
+            let sink = &setup.sinks[index];
+            let SinkKind::Device { endpoint } = &sink.kind;
+            if sink.awaiting.is_some() {
+                continue;
+            }
+            let Some(new) = moved_to(endpoint, true) else { continue };
+            let kind = SinkKind::Device { endpoint: new };
+            if setup.sinks.iter().any(|s| s.kind == kind) {
+                continue;
+            }
+            log::info!("output {:?}: its cable is a new device now ({} -> {:?})", sink.name, endpoint, kind);
+            setup.sinks[index].kind = kind;
+            changed = true;
+        }
+    });
+    changed
+}
+
+/// How often the endpoints of a cable just plugged in are looked at while
+/// Windows cannot say yet which cable they are, and for how long at most.
+const CABLE_CHECK_EVERY: Duration = Duration::from_millis(500);
+const CABLE_CHECK_FOR: Duration = Duration::from_secs(20);
+
+/// How long from `now` until the cables' endpoints are to be looked at
+/// again, by when they were first and last found `unsettled`; `None` when
+/// nothing waits or it has waited `CABLE_CHECK_FOR`.
+fn check_in(unsettled: Option<(Instant, Instant)>, now: Instant) -> Option<Duration> {
+    let (since, checked) = unsettled?;
+    (now.saturating_duration_since(since) < CABLE_CHECK_FOR).then(|| CABLE_CHECK_EVERY.saturating_sub(now.saturating_duration_since(checked)))
+}
+
+/// Take in the devices Windows has now (`lookup` telling whose each is):
+/// every endpoint found to be a cable's is noted in `cable_endpoints`, and
+/// the lines on one gone are moved on to that cable's endpoints now (see
+/// `follow_cables`). Returns what is present, and whether a line moved.
+fn note_devices(
+    config: &mut Config,
+    cable_endpoints: &mut HashMap<String, u32>,
+    devices: &[linemix_engine::DeviceInfo],
+    lookup: impl Fn(&linemix_engine::DeviceInfo) -> Lookup,
+) -> (Present, bool) {
+    let cables: Vec<(u32, String)> = config.cables.iter().map(|cable| (cable.id, crate::cables::serial_of(cable))).collect();
+    let present = Present::of(devices, &cables, lookup);
+    cable_endpoints.extend(present.cables.iter().map(|(endpoint, id)| (endpoint.clone(), *id)));
+    let followed = follow_cables(config, &present, cable_endpoints);
+    (present, followed)
 }
 
 /// How long changes settle before they are written to disk.
@@ -199,7 +404,14 @@ impl Core {
             rewind_of: None,
             listen: None,
             listens: HashMap::new(),
+            listen_said: None,
+            listen_status_said: Default::default(),
+            listen_why: "",
+            programs_said: String::new(),
             present: None,
+            cable_endpoints: HashMap::new(),
+            devices_seen: Vec::new(),
+            cables_unsettled: None,
             on_fallback: HashMap::new(),
             own_cables: Vec::new(),
             own: HashMap::new(),
@@ -359,12 +571,17 @@ impl Core {
 
     /// Call after changing `config.cables`: plugs and unplugs as needed.
     pub fn commit_cables(&mut self) {
+        // A cable taken away takes its endpoints with it: a new one given
+        // its number later is another cable, which its lines do not follow.
+        let cables = &self.config.cables;
+        self.cable_endpoints.retain(|_, id| cables.iter().any(|cable| cable.id == *id));
         self.sync_cables();
         self.unsaved_since.get_or_insert_with(Instant::now);
     }
 
-    /// Remember which default-device roles the user has given to cables.
-    /// Call when Windows reports a change in its audio devices.
+    /// Remember which default-device roles the user has given to cables,
+    /// as the cables' worker has decided them (see `linemix_cable::roles`:
+    /// a role Windows gave a cable by itself is not one).
     pub fn note_cable_roles(&mut self) {
         let mut changed = false;
         for cable in &mut self.config.cables {
@@ -391,7 +608,7 @@ impl Core {
         let id = (1..).find(|id| !self.config.cables.iter().any(|c| c.id == *id))?;
         self.config.cables.push(Cable {
             id,
-            name: format!("LineMix Cable {id}"),
+            name: self.config.new_cable_name(id),
             quality: Default::default(),
             enabled: false,
             default_roles: 0,
@@ -431,6 +648,7 @@ impl Core {
         }
         if self.resting {
             // Quit, the cables kept: no line runs.
+            self.say_listen(None);
             self.engine.apply(&GraphSpec { latency_ms: self.config.settings.latency_ms, ..GraphSpec::default() });
             self.rewind = None;
             self.rewind_of = None;
@@ -438,6 +656,13 @@ impl Core {
             return;
         }
         let mut graph = graph_spec(&self.config, &self.keys, self.listen);
+        if let Some(listen) = &mut graph.listen {
+            // Never into a cable by itself (see `hearing_device`); nowhere
+            // is said as an empty endpoint, which the engine opens none for.
+            listen.endpoint = self.hearing_device().unwrap_or_else(|| Some(String::new()));
+        }
+        self.say_listen(graph.listen.as_ref());
+        self.say_programs(&graph);
         self.on_fallback = self.present.as_ref().map(|present| use_fallbacks(&self.config, &mut graph, present)).unwrap_or_default();
         crate::own_output::apply(&mut graph, &self.own, &self.heard_on, &crate::own_output::unheard(&self.config));
         if !self.config.settings.keep_cables_awake
@@ -499,6 +724,7 @@ impl Core {
     /// used to do this as it drew, by its own clock, and in the tray it
     /// draws nothing and that clock stands still.
     pub fn look_around(&mut self) {
+        self.check_cables_if_due();
         self.listen_for_keys();
         self.size_rewind();
         // A source added or taken away since: its own output with it.
@@ -522,7 +748,9 @@ impl Core {
         let folder = rewind_folder();
         let path = folder.join(format!("LineMix {}.wav", local_stamp()));
         let file = path.clone();
+        let writing = Writing::begin();
         let _ = std::thread::Builder::new().name("linemix-rewind".into()).spawn(move || {
+            let _writing = writing;
             // Taken out of the ring here, not by whoever pressed the key:
             // that one holds everything else up meanwhile (keys, windows),
             // and ten minutes at 192 kHz take a third of a second.
@@ -550,14 +778,61 @@ impl Core {
     }
 
     /// Tell what devices Windows has now (at start and on every change):
-    /// lines that fall back to the default device follow.
+    /// lines that fall back to the default device follow, and so do the
+    /// lines of a cable renamed, once its new endpoints are known as its.
     pub fn set_devices(&mut self, devices: &[linemix_engine::DeviceInfo]) {
-        let cables: Vec<(u32, String)> = self.config.cables.iter().map(|cable| (cable.id, crate::cables::serial_of(cable))).collect();
-        let present = Present::of(devices, &cables, linemix_cable::defaults::cable_serial_of);
-        if self.present.as_ref() != Some(&present) {
+        let (present, followed) = note_devices(&mut self.config, &mut self.cable_endpoints, devices, lookup_cable);
+        // A cable just plugged in is listed a moment before Windows can say
+        // which it is, and nothing tells when it can: looked at again soon.
+        let now = Instant::now();
+        self.cables_unsettled = present.unsettled.then(|| (self.cables_unsettled.map_or(now, |(since, _)| since), now));
+        if devices != self.devices_seen.as_slice() {
+            self.devices_seen = devices.to_vec();
+        }
+        if followed {
+            self.unsaved_since.get_or_insert_with(Instant::now);
+        }
+        if followed || self.present.as_ref() != Some(&present) {
             self.present = Some(present);
             self.push_to_engine();
         }
+    }
+
+    /// How long until the cables' endpoints are to be looked at again, while
+    /// some endpoint is on a cable Windows cannot name yet; `None` when
+    /// nothing waits (or it waited too long: a device that only looks like a
+    /// cable is then left alone until the devices change again).
+    pub fn cable_check_in(&self) -> Option<Duration> {
+        check_in(self.cables_unsettled, Instant::now())
+    }
+
+    /// Look at the devices last told of again if `cable_check_in` says it
+    /// is time.
+    pub fn check_cables_if_due(&mut self) {
+        if self.cable_check_in() == Some(Duration::ZERO) {
+            let devices = std::mem::take(&mut self.devices_seen);
+            self.set_devices(&devices);
+        }
+    }
+
+    /// The LineMix cable that source or output `id` is, if it is one: then
+    /// its name is the cable's, and renaming it renames the cable.
+    pub fn cable_of_line(&self, id: Id) -> Option<u32> {
+        self.config.cable_of_line(id, &|endpoint| owner_of(endpoint, &self.cable_endpoints, self.present.as_ref()))
+    }
+
+    /// Call cable `id` `name`, in Windows too (it is plugged in again under
+    /// it), and every source and output of it here with it; see
+    /// `Config::rename_cable`. Returns false, changing nothing, for a blank
+    /// name or the name it has.
+    pub fn rename_cable(&mut self, id: u32, name: &str) -> bool {
+        let (cable_endpoints, present) = (&self.cable_endpoints, self.present.as_ref());
+        if !self.config.rename_cable(id, name, &|endpoint| owner_of(endpoint, cable_endpoints, present)) {
+            return false;
+        }
+        self.sync_cables();
+        self.commit();
+        true
     }
 
     /// Whether the devices have not been told yet.
@@ -575,6 +850,7 @@ impl Core {
     pub fn rest(&mut self) {
         self.resting = true;
         self.listen = None;
+        self.listen_why = "quitting with the cables kept";
         self.recording = None;
         self.sync_cables();
         self.look_at_own_outputs();
@@ -615,7 +891,12 @@ impl Core {
 
     /// Save if changes have settled for a moment (or immediately with `force`).
     pub fn save_if_due(&mut self, force: bool) {
-        let due = self.unsaved_since.is_some_and(|since| force || Instant::now() >= since + SAVE_DELAY);
+        let due = match self.unsaved_since {
+            Some(since) => force || Instant::now() >= since + SAVE_DELAY,
+            // What the saver was given may not be on the disk: it is slow, or
+            // it refused a moment ago.
+            None => force && !crate::config::all_written(),
+        };
         if !due {
             return;
         }
@@ -779,6 +1060,7 @@ impl Core {
         self.config = config;
         self.recording = None;
         self.listen = None;
+        self.listen_why = "a settings file opened";
         self.listens.clear();
         self.commit();
         self.commit_cables();
@@ -898,6 +1180,7 @@ impl Core {
             };
             if !exists {
                 self.listen = None;
+                self.listen_why = "what it listened to was taken away";
             }
         }
         self.commit();
@@ -962,6 +1245,111 @@ impl Core {
         }
     }
 
+    /// Where listening in and the key sounds are heard: the device chosen
+    /// in the settings; else Windows' default playback device, unless that
+    /// is one of LineMix's cables: played there, they would go into the
+    /// cable and come out of its microphone, into a call that records from
+    /// it. `None`: nowhere; `Some(None)`: Windows' default, the devices not
+    /// told yet.
+    fn hearing_device(&self) -> Option<Option<String>> {
+        if let Some(chosen) = &self.config.settings.listen_device {
+            return Some(Some(chosen.clone()));
+        }
+        match &self.present {
+            None => Some(None),
+            Some(present) => present.default_render.clone().map(Some),
+        }
+    }
+
+    /// Whether what goes to the listening device (listening in, the key
+    /// sounds) has nowhere to be heard: the one chosen is not here, or none
+    /// is and Windows' default is one of LineMix's cables.
+    pub fn nowhere_to_hear(&self) -> bool {
+        nowhere_to_hear(self.hearing_device(), self.present.as_ref())
+    }
+
+    /// What Windows calls endpoint `id`, for the log.
+    fn device_name(&self, id: &str) -> String {
+        match self.devices_seen.iter().find(|device| device.id == id) {
+            Some(device) => format!("\u{ab}{}\u{bb} ({id})", device.name),
+            None => format!("{id} (not here)"),
+        }
+    }
+
+    /// Say in the log what is listened to now, on which device, and what
+    /// changed it, if that is news.
+    fn say_listen(&mut self, listen: Option<&ListenSpec>) {
+        let now = listen.map(|listen| (listen.target, listen.endpoint.clone()));
+        if now == self.listen_said {
+            return;
+        }
+        let by = match std::mem::take(&mut self.listen_why) {
+            "" => String::new(),
+            why => format!(" (by {why})"),
+        };
+        match &now {
+            Some((target, endpoint)) => {
+                let (id, kind) = match *target {
+                    ListenTarget::Source(id) => (id, "source"),
+                    ListenTarget::Branch(id) => (id, "block"),
+                    ListenTarget::Link(id) => (id, "line"),
+                    ListenTarget::Sink(id) => (id, "output"),
+                };
+                let device = match endpoint.as_deref() {
+                    Some("") => "nowhere: Windows' default playback device is one of LineMix's cables, or there is none".to_owned(),
+                    Some(endpoint) if self.config.settings.listen_device.is_some() => format!("{}, chosen in the settings", self.device_name(endpoint)),
+                    Some(endpoint) => format!("{}, Windows' default playback device", self.device_name(endpoint)),
+                    None => "Windows' default playback device, not known yet which".to_owned(),
+                };
+                log::info!("listening in on {kind} {:?}, played on {device}{by}", self.name_of(id));
+            }
+            None => log::info!("listening in stopped{by}"),
+        }
+        self.listen_said = now;
+    }
+
+    /// Say in the log which programs are taken as sources and into which
+    /// outputs their sound goes now (muted lines left out), when that
+    /// changes: a program's sound in a cable a call records from is heard
+    /// back by everyone in the call.
+    fn say_programs(&mut self, graph: &GraphSpec) {
+        let mut said = Vec::new();
+        for source in &self.config.sources {
+            let SourceKind::App { exe_path } = &source.kind else { continue };
+            let muted = graph.sources.iter().any(|spec| spec.id == source.id && spec.muted);
+            let into: Vec<String> = graph
+                .links
+                .iter()
+                .filter(|link| link.source == source.id && !link.muted && !muted)
+                .filter_map(|link| self.config.sinks.iter().find(|sink| sink.id == link.sink))
+                .map(|sink| format!("{:?}", sink.name))
+                .collect();
+            let into = if into.is_empty() { "nothing (muted or not connected)".to_owned() } else { into.join(", ") };
+            said.push(format!("{:?} ({}) into {into}", source.name, linemix_engine::apps::exe_name(exe_path)));
+        }
+        let said = said.join("; ");
+        if said != self.programs_said {
+            if said.is_empty() {
+                log::info!("no program is taken as a source any more");
+            } else {
+                log::info!("programs taken as sources: {said}");
+            }
+            self.programs_said = said;
+        }
+    }
+
+    /// Say in the log how listening in goes, when that changes (the line
+    /// stopped, the device lost, refused for feedback). Cheap; call often.
+    pub fn note_listen_status(&mut self) {
+        let status = if self.listen.is_some() && !self.resting { self.engine.listen_status() } else { linemix_engine::ListenStatus::Off };
+        if status != self.listen_status_said {
+            if self.listen.is_some() {
+                log::info!("listening in: {status:?}");
+            }
+            self.listen_status_said = status;
+        }
+    }
+
     /// How to listen in on a cable, source or output.
     pub fn listen_target(&self, id: Id) -> Option<ListenTarget> {
         let config = &self.config;
@@ -986,8 +1374,10 @@ impl Core {
     }
 
     /// Start or stop listening in. Only one line is listened to at a time.
-    pub fn set_listen(&mut self, id: Option<Id>) {
+    /// `by` says what did it, for the log ("the pill in the main window").
+    pub fn set_listen(&mut self, id: Option<Id>, by: &'static str) {
         self.listen = id.and_then(|id| self.listen_target(id));
+        self.listen_why = by;
         // Not a change to the saved configuration.
         self.push_to_engine();
     }
@@ -1193,6 +1583,21 @@ impl Core {
             // What no window comes for is not kept for ever.
             let over = self.findings_kept.len().saturating_sub(Self::MOST_FINDINGS_KEPT);
             self.findings_kept.drain(..over);
+        }
+    }
+
+    /// Call source, output or block `id` `name`. (A cable's line is called
+    /// so here only; see `rename_cable`.)
+    pub fn name_line(&mut self, id: Id, name: &str) {
+        let config = &mut self.config;
+        let place = (config.sources.iter_mut().find(|s| s.id == id).map(|s| &mut s.name))
+            .or_else(|| config.sinks.iter_mut().find(|s| s.id == id).map(|s| &mut s.name))
+            .or_else(|| config.blocks.iter_mut().find(|b| b.id == id).map(|b| &mut b.name));
+        if let Some(place) = place
+            && place != name
+        {
+            name.clone_into(place);
+            self.commit();
         }
     }
 
@@ -1435,7 +1840,7 @@ impl Core {
         let Some((_, pair)) = &self.cue_sounds else { return };
         let sound = pair[usize::from(on)].clone();
         let gain = self.config.settings.cue_gain;
-        let endpoint = self.config.settings.listen_device.clone();
+        let Some(endpoint) = self.hearing_device() else { return };
         self.cues.play(endpoint.as_deref(), &sound, gain);
     }
 
@@ -1446,6 +1851,46 @@ impl Core {
             self.cables.chain((owner - CABLE_FX) as u32).pad(slot, pad, action);
         } else {
             self.engine.with_chain(owner, |chain| chain.pad(slot, pad, action));
+        }
+    }
+
+    /// Start what the effect in slot `slot` of the chain of `owner` measures
+    /// over (a loudness meter's Reset).
+    pub fn start_over(&self, owner: Id, slot: u64) {
+        if (CABLE_FX..SILENCE).contains(&owner) {
+            self.cables.chain((owner - CABLE_FX) as u32).start_over(slot);
+        } else {
+            self.engine.with_chain(owner, |chain| chain.start_over(slot));
+        }
+    }
+
+    /// Whether the chain of `owner` plays its input at its output's loudness
+    /// instead of its output. Kept by the running chain only, never in the
+    /// configuration, and only while the chain's window is open: a tool of
+    /// that window, not a setting.
+    pub fn comparing(&self, owner: Id) -> bool {
+        if (CABLE_FX..SILENCE).contains(&owner) {
+            self.cables.chain((owner - CABLE_FX) as u32).is_comparing()
+        } else {
+            self.engine.with_chain(owner, |chain| chain.is_comparing()).unwrap_or(false)
+        }
+    }
+
+    /// The window of the chain of `owner` is open: measure what a comparison
+    /// needs, for half a second more. Call it while drawing.
+    pub fn watch_compare(&self, owner: Id) {
+        if (CABLE_FX..SILENCE).contains(&owner) {
+            self.cables.chain((owner - CABLE_FX) as u32).watch_compare();
+        } else {
+            self.engine.with_chain(owner, |chain| chain.watch_compare());
+        }
+    }
+
+    pub fn set_comparing(&self, owner: Id, on: bool) {
+        if (CABLE_FX..SILENCE).contains(&owner) {
+            self.cables.chain((owner - CABLE_FX) as u32).set_comparing(on);
+        } else {
+            self.engine.with_chain(owner, |chain| chain.set_comparing(on));
         }
     }
 
@@ -1510,6 +1955,7 @@ impl Core {
         // Listening goes on where it was left in this profile, if that is
         // still there.
         self.listen = self.listens.remove(&id).and_then(|listened| self.listen_target(listened));
+        self.listen_why = "a profile switched to (listening is left on in each profile as it was)";
         self.commit();
         true
     }
@@ -1757,6 +2203,11 @@ mod tests {
     use linemix_engine::fx::GateSpec;
     use linemix_engine::{Effect, Slot};
 
+    /// Cable "LMX0000000000AB"'s endpoint if `is`, else another device's.
+    fn cable_or_other(is: bool) -> Lookup {
+        if is { Lookup::Cable("LMX0000000000AB".into()) } else { Lookup::Other }
+    }
+
     fn device(id: &str, flow: linemix_engine::Flow, adapter: &str, default: bool) -> linemix_engine::DeviceInfo {
         linemix_engine::DeviceInfo {
             hardware: String::new(),
@@ -1768,6 +2219,26 @@ mod tests {
             form: linemix_engine::FormFactor::Speakers,
             is_default: default,
         }
+    }
+
+    #[test]
+    fn the_way_out_waits_for_the_last_minutes_to_be_in_their_file() {
+        let started = Instant::now();
+        finish_files(Duration::from_secs(60));
+        assert!(started.elapsed() < Duration::from_secs(30), "nothing is being written");
+        let writing = Writing::begin();
+        // No longer than it is told to,
+        finish_files(Duration::from_millis(50));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // and no longer than the writing takes, whatever becomes of it.
+        let thread = std::thread::spawn(move || {
+            let _writing = writing;
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        finish_files(Duration::from_secs(60));
+        assert_eq!(WRITING.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        thread.join().unwrap();
     }
 
     #[test]
@@ -1787,7 +2258,7 @@ mod tests {
             device("speakers", Flow::Render, "Realtek", true),
         ];
         let mut graph = graph_spec(&config, &Hotkeys::default(), None);
-        let used = use_fallbacks(&config, &mut graph, &Present::of(&devices, &[], |_| None));
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&devices, &[], |_| Lookup::Other));
         assert_eq!(used.get(&1).map(String::as_str), Some("backup-mic"));
         // Outputs do not fall back; one that does not fall back stays where it is, waiting.
         assert!(!used.contains_key(&3) && !used.contains_key(&2));
@@ -1796,23 +2267,178 @@ mod tests {
         // The backup away too: Windows' default microphone.
         let without_backup = [device("built-in-mic", Flow::Capture, "Realtek", true)];
         let mut graph = graph_spec(&config, &Hotkeys::default(), None);
-        let used = use_fallbacks(&config, &mut graph, &Present::of(&without_backup, &[], |_| None));
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&without_backup, &[], |_| Lookup::Other));
         assert_eq!(used.get(&1).map(String::as_str), Some("built-in-mic"));
         // Back again: its own device.
         let back = [device("usb-mic", Flow::Capture, "USB", false), device("backup-mic", Flow::Capture, "USB", false)];
         let mut graph = graph_spec(&config, &Hotkeys::default(), None);
-        let used = use_fallbacks(&config, &mut graph, &Present::of(&back, &[], |_| None));
+        let used = use_fallbacks(&config, &mut graph, &Present::of(&back, &[], |_| Lookup::Other));
         assert!(!used.contains_key(&1));
         // A LineMix cable as Windows' default is never a fallback, whatever
         // Windows calls it: it is known by its USB serial number.
         let cable_default = [device("cable-mic", Flow::Capture, "2- Stream", true), device("cable-out", Flow::Render, "Realtek", true)];
-        let serial_of = |id: &str| id.starts_with("cable-").then(|| "LMX0000000000AB".to_owned());
+        let serial_of = |d: &linemix_engine::DeviceInfo| cable_or_other(d.id.starts_with("cable-"));
         let present = Present::of(&cable_default, &[(7, "LMX0000000000AB".into())], serial_of);
         let mut graph = graph_spec(&config, &Hotkeys::default(), None);
         let used = use_fallbacks(&config, &mut graph, &present);
         assert!(!used.contains_key(&1));
-        // Its output is known as the cable's, by number.
+        // Its output is known as the cable's, by number, and so is its input.
         assert_eq!(present.cables.get("cable-out"), Some(&7));
+        assert_eq!(present.cables.get("cable-mic"), Some(&7));
+    }
+
+    #[test]
+    fn the_lines_of_a_renamed_cable_go_with_it_to_its_new_device() {
+        use linemix_engine::Flow;
+        let text = r#"{
+            "sources": [{"id": 1, "kind": {"type": "device", "endpoint": "old-mic"}, "name": "Stream"},
+                        {"id": 2, "kind": {"type": "device", "endpoint": "gone-mic"}, "name": "Mic"}],
+            "sinks": [{"id": 3, "kind": {"type": "device", "endpoint": "old-out"}, "name": "Stream"},
+                      {"id": 4, "kind": {"type": "device", "endpoint": "speakers"}, "name": "Speakers"}],
+            "links": [{"id": 5, "source": 2, "sink": 3}, {"id": 6, "source": 1, "sink": 4}],
+            "cables": [{"id": 1, "name": "Voice", "enabled": true}]
+        }"#;
+        let mut config: Config = serde_json::from_str(text).unwrap();
+        config.repair();
+        // Seen as cable 1's before it was renamed; Windows has it under new ids now.
+        let were: HashMap<String, u32> = [("old-mic".to_owned(), 1), ("old-out".to_owned(), 1)].into();
+        let devices = [
+            device("new-mic", Flow::Capture, "Voice", false),
+            device("new-out", Flow::Render, "Voice", false),
+            device("speakers", Flow::Render, "Realtek", true),
+        ];
+        let serial_of = |d: &linemix_engine::DeviceInfo| cable_or_other(d.id.starts_with("new-"));
+        let present = Present::of(&devices, &[(1, "LMX0000000000AB".into())], serial_of);
+        assert!(follow_cables(&mut config, &present, &were));
+        let endpoint_of_sink = |config: &Config, id: Id| config.sinks.iter().find(|s| s.id == id).map(|s| s.kind.clone());
+        let endpoint_of_source = |config: &Config, id: Id| config.sources.iter().find(|s| s.id == id).map(|s| s.kind.clone());
+        assert_eq!(endpoint_of_sink(&config, 3), Some(SinkKind::Device { endpoint: "new-out".into() }));
+        assert_eq!(endpoint_of_source(&config, 1), Some(SourceKind::Device { endpoint: "new-mic".into() }));
+        // A device that is gone and was never a cable's waits as it did; the speakers stay.
+        assert_eq!(endpoint_of_source(&config, 2), Some(SourceKind::Device { endpoint: "gone-mic".into() }));
+        assert_eq!(endpoint_of_sink(&config, 4), Some(SinkKind::Device { endpoint: "speakers".into() }));
+        // Nothing more to follow.
+        assert!(!follow_cables(&mut config, &present, &were));
+    }
+
+    /// What Windows says of the test devices: endpoints "<x>-out" and
+    /// "<x>-mic" are on the cable named in `serials` for `x`; with `known`
+    /// false Windows cannot say which cable yet (just plugged in).
+    fn windows_says<'a>(serials: &'a [(&'a str, String)], known: bool) -> impl Fn(&linemix_engine::DeviceInfo) -> Lookup + 'a {
+        move |device| match serials.iter().find(|(prefix, _)| device.id.starts_with(&format!("{prefix}-"))) {
+            Some((_, serial)) if known => Lookup::Cable(serial.clone()),
+            Some(_) => Lookup::NotYet,
+            None => Lookup::Other,
+        }
+    }
+
+    #[test]
+    fn a_cable_just_plugged_in_is_known_as_soon_as_windows_can_say_and_its_lines_follow_a_rename() {
+        use linemix_engine::Flow;
+        let text = r#"{
+            "sources": [{"id": 1, "kind": {"type": "device", "endpoint": "a-mic"}, "name": "Test"},
+                        {"id": 2, "kind": {"type": "device", "endpoint": "mic"}, "name": "Mic"}],
+            "sinks": [{"id": 3, "kind": {"type": "device", "endpoint": "a-out"}, "name": "Test"},
+                      {"id": 4, "kind": {"type": "device", "endpoint": "speakers"}, "name": "Speakers"},
+                      {"id": 5, "kind": {"type": "device", "endpoint": "twin-out"}, "name": "Twin"}],
+            "links": [{"id": 6, "source": 2, "sink": 3}, {"id": 7, "source": 1, "sink": 4}],
+            "cables": [{"id": 9, "name": "Test", "enabled": true}]
+        }"#;
+        let mut config: Config = serde_json::from_str(text).unwrap();
+        config.repair();
+        let serial = |name: &str| crate::cables::serial_of(&Cable { id: 9, name: name.into(), ..config.cables[0].clone() });
+        let (old, new) = (serial("Test"), serial("Renamed"));
+        assert_ne!(old, new, "a renamed cable is another device to Windows");
+        let mut seen = HashMap::new();
+        let others = [device("mic", Flow::Capture, "Realtek", true), device("speakers", Flow::Render, "Realtek", true)];
+        let with = |extra: &[linemix_engine::DeviceInfo]| others.iter().cloned().chain(extra.iter().cloned()).collect::<Vec<_>>();
+        let cable = |prefix: &str, adapter: &str| [device(&format!("{prefix}-out"), Flow::Render, adapter, false), device(&format!("{prefix}-mic"), Flow::Capture, adapter, false)];
+        let sink = |config: &Config, id: Id| config.sinks.iter().find(|s| s.id == id).map(|s| s.kind.clone()).unwrap();
+        let source = |config: &Config, id: Id| config.sources.iter().find(|s| s.id == id).map(|s| s.kind.clone()).unwrap();
+
+        // At start the cable is not plugged in yet.
+        let (present, _) = note_devices(&mut config, &mut seen, &with(&[]), windows_says(&[], true));
+        assert!(!present.unsettled);
+        // Its endpoints come before Windows can say whose they are: unsettled,
+        // and neither a cable's nor a fallback default, nor yet a cable's line.
+        let mut plugged = with(&cable("a", "Test"));
+        plugged[2].is_default = true;
+        let serials = [("a", old.clone())];
+        let (present, followed) = note_devices(&mut config, &mut seen, &plugged, windows_says(&serials, false));
+        assert!(present.unsettled && !followed && present.cables.is_empty());
+        assert_ne!(present.default_render.as_deref(), Some("a-out"));
+        // With no device chosen to listen on, there is then none to be heard
+        // on; one chosen is, for as long as it is there.
+        let hearing = |chosen: Option<&str>| chosen.map(|chosen| Some(chosen.to_owned())).or_else(|| present.default_render.clone().map(Some));
+        assert_eq!(present.default_render.is_none(), nowhere_to_hear(hearing(None), Some(&present)));
+        assert!(!nowhere_to_hear(hearing(Some("speakers")), Some(&present)));
+        assert!(nowhere_to_hear(hearing(Some("headset, switched off")), Some(&present)));
+        // Not said before the devices have been told.
+        assert!(!nowhere_to_hear(Some(None), None) && !nowhere_to_hear(hearing(Some("headset, switched off")), None));
+        assert_eq!(config.cable_of_line(3, &|e| owner_of(e, &seen, Some(&present))), None);
+        // Looked at again a moment later: known, and its lines are its.
+        let (present, followed) = note_devices(&mut config, &mut seen, &plugged, windows_says(&serials, true));
+        assert!(!present.unsettled && !followed);
+        assert_eq!(present.cables.get("a-out"), Some(&9));
+        assert_eq!(present.cables.get("a-mic"), Some(&9));
+        assert_eq!(config.cable_of_line(3, &|e| owner_of(e, &seen, Some(&present))), Some(9));
+        assert_eq!(config.cable_of_line(1, &|e| owner_of(e, &seen, Some(&present))), Some(9));
+        assert_eq!(config.cable_of_line(4, &|e| owner_of(e, &seen, Some(&present))), None);
+
+        // Renamed from its output's card: the cable and both its lines.
+        assert!(config.rename_cable(9, "Renamed", &|e| owner_of(e, &seen, Some(&present))));
+        assert_eq!((config.sinks[0].name.as_str(), config.sources[0].name.as_str()), ("Renamed", "Renamed"));
+        assert_eq!(config.sinks[1].name, "Speakers");
+        // Plugged in again under the new name: first gone, then new endpoints
+        // Windows cannot place yet; a foreign device that happens to share the
+        // name is there too. Nothing moves before the new ones are known.
+        let serials = [("b", new.clone()), ("twin", "FOREIGN".to_owned())];
+        let (_, followed) = note_devices(&mut config, &mut seen, &with(&[]), windows_says(&serials, true));
+        assert!(!followed);
+        let replugged = with(&[cable("b", "Renamed"), cable("twin", "Renamed")].concat());
+        let (present, followed) = note_devices(&mut config, &mut seen, &replugged, windows_says(&serials[..1], false));
+        assert!(present.unsettled && !followed);
+        assert_eq!(sink(&config, 3), SinkKind::Device { endpoint: "a-out".into() });
+        // Known: both lines go to the new endpoints, the foreign twin is not taken.
+        let (present, followed) = note_devices(&mut config, &mut seen, &replugged, windows_says(&serials, true));
+        assert!(followed && !present.unsettled);
+        assert_eq!(sink(&config, 3), SinkKind::Device { endpoint: "b-out".into() });
+        assert_eq!(source(&config, 1), SourceKind::Device { endpoint: "b-mic".into() });
+        assert_eq!(sink(&config, 5), SinkKind::Device { endpoint: "twin-out".into() });
+        assert_eq!(present.cables.get("twin-out"), None);
+        assert_eq!(config.cable_of_line(3, &|e| owner_of(e, &seen, Some(&present))), Some(9));
+        assert_eq!(config.cable_of_line(5, &|e| owner_of(e, &seen, Some(&present))), None);
+        // Nothing more to follow; a fresh start (nothing seen yet) finds it all in place.
+        assert!(!note_devices(&mut config, &mut seen, &replugged, windows_says(&serials, true)).1);
+        let mut fresh = HashMap::new();
+        let (present, followed) = note_devices(&mut config, &mut fresh, &replugged, windows_says(&serials, true));
+        assert!(!followed);
+        assert_eq!(config.cable_of_line(3, &|e| owner_of(e, &fresh, Some(&present))), Some(9));
+    }
+
+    #[test]
+    fn a_cable_windows_cannot_name_yet_is_looked_at_again_soon_and_not_forever() {
+        let start = Instant::now();
+        assert_eq!(check_in(None, start), None);
+        // Just looked at: again in half a second; that time come, at once.
+        assert_eq!(check_in(Some((start, start)), start), Some(CABLE_CHECK_EVERY));
+        assert_eq!(check_in(Some((start, start)), start + CABLE_CHECK_EVERY), Some(Duration::ZERO));
+        assert_eq!(check_in(Some((start, start + Duration::from_secs(3))), start + Duration::from_millis(3200)), Some(Duration::from_millis(300)));
+        // Something that only looks like a cable is given up on.
+        assert_eq!(check_in(Some((start, start + CABLE_CHECK_FOR)), start + CABLE_CHECK_FOR), None);
+    }
+
+    #[test]
+    fn whose_an_endpoint_is_tells_a_cable_from_a_device_and_from_one_not_here() {
+        use linemix_engine::Flow;
+        let devices = [device("cable-out", Flow::Render, "Voice", false), device("speakers", Flow::Render, "Realtek", true)];
+        let present = Present::of(&devices, &[(1, "LMX0000000000AB".into())], |d: &linemix_engine::DeviceInfo| cable_or_other(d.id.starts_with("cable-")));
+        let were: HashMap<String, u32> = [("cable-out".to_owned(), 1), ("renamed-away".to_owned(), 1)].into();
+        assert_eq!(owner_of("cable-out", &were, Some(&present)), Owner::Cable(1));
+        assert_eq!(owner_of("renamed-away", &were, Some(&present)), Owner::Cable(1));
+        assert_eq!(owner_of("speakers", &were, Some(&present)), Owner::Other);
+        assert_eq!(owner_of("unplugged", &were, Some(&present)), Owner::Unknown);
+        assert_eq!(owner_of("speakers", &were, None), Owner::Unknown);
     }
 
     /// A microphone, an output, three blocks on the microphone all into the

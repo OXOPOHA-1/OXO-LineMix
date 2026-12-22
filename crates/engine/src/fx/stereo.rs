@@ -33,6 +33,21 @@ pub const WIDEN_RANGE_MS: (f32, f32) = (1.0, 30.0);
 /// comb of evenly spaced notches.
 const SMOOTH_SHARES: [f32; 4] = [0.113, 0.229, 0.367, 0.509];
 const SMOOTH_GAIN: f32 = 0.6;
+/// Bass in mono: the frequency it starts at when switched on, and the range
+/// it can be set in. Below about 40 Hz there is little to place anyway;
+/// above 300 Hz a voice's own body would start to narrow.
+pub const MONO_BASS_HZ: f32 = 120.0;
+pub const MONO_BASS_RANGE_HZ: (f32, f32) = (40.0, 300.0);
+/// How long switching bass in mono or mono-safe width on or off takes, ms:
+/// short, but long enough not to click.
+const SWITCH_MS: f32 = 20.0;
+/// How quickly the bass frequency follows its knob, ms.
+const BASS_GLIDE_MS: f32 = 30.0;
+/// Mono-safe width: how long it listens to judge the balance of middle and
+/// sides, how fast it holds the widening back, and how slowly it lets go.
+const SAFE_LISTEN_MS: f32 = 50.0;
+const SAFE_DOWN_MS: f32 = 20.0;
+const SAFE_BACK_MS: f32 = 300.0;
 
 /// Which of the incoming channels to use.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +97,16 @@ pub struct StereoSpec {
     /// Hold the copy back through a chain of all-pass filters instead of a
     /// plain delay: each side's sound then has no regular comb of notches.
     pub widen_smooth: bool,
+    /// Bass in mono, Hz (0: off, otherwise 40 to 300): below this the two
+    /// sides are made the same, so the bass sits in the middle and nothing
+    /// of it is lost when the sound is played in mono. Higher up the sound
+    /// keeps its width and its timing.
+    pub mono_below_hz: f32,
+    /// While the sound is widened (width past 100% or the widener on), hold
+    /// the widening back whenever the sides would come to outweigh the
+    /// middle: the sound then never thins out in mono. It never makes the
+    /// sound narrower than it came in.
+    pub mono_safe: bool,
 }
 
 impl Default for StereoSpec {
@@ -102,6 +127,8 @@ impl Default for StereoSpec {
             widen: 0.0,
             widen_ms: WIDEN_MS,
             widen_smooth: false,
+            mono_below_hz: 0.0,
+            mono_safe: false,
         }
     }
 }
@@ -120,15 +147,256 @@ impl StereoSpec {
             crossfeed_hz: finite(self.crossfeed_hz, CROSSFEED_CUTOFF_HZ).clamp(CROSSFEED_CUTOFF_RANGE_HZ.0, CROSSFEED_CUTOFF_RANGE_HZ.1),
             widen: finite(self.widen, 0.0).clamp(0.0, 1.0),
             widen_ms: finite(self.widen_ms, WIDEN_MS).clamp(WIDEN_RANGE_MS.0, WIDEN_RANGE_MS.1),
+            mono_below_hz: match finite(self.mono_below_hz, 0.0) {
+                hz if hz > 0.0 => hz.clamp(MONO_BASS_RANGE_HZ.0, MONO_BASS_RANGE_HZ.1),
+                _ => 0.0,
+            },
             ..self
         }
     }
 
     /// Whether the setting changes anything at all. The crossfeed's and the
-    /// widener's own times do nothing while those are off.
+    /// widener's own times do nothing while those are off, and mono-safe
+    /// width does nothing while nothing is widened.
     pub fn is_neutral(&self) -> bool {
         let d = Self::default();
-        Self { crossfeed_delay_ms: d.crossfeed_delay_ms, crossfeed_hz: d.crossfeed_hz, widen_ms: d.widen_ms, widen_smooth: d.widen_smooth, ..*self } == d
+        Self { crossfeed_delay_ms: d.crossfeed_delay_ms, crossfeed_hz: d.crossfeed_hz, widen_ms: d.widen_ms, widen_smooth: d.widen_smooth, mono_safe: d.mono_safe, ..*self } == d
+    }
+
+    /// Whether the sides come out wider than they went in.
+    fn widens(&self) -> bool {
+        self.width > 1.0 || self.widen > 0.0
+    }
+}
+
+/// The share of the way a smoothed value moves each frame to settle in
+/// about `ms`.
+fn step_for(ms: f32, rate: f32) -> f32 {
+    1.0 - (-1.0 / (ms * 0.001 * rate)).exp()
+}
+
+/// One second-order filter section, worked in double precision: bass
+/// filters at a high sample rate need it to stay exact.
+#[derive(Clone, Copy, Default)]
+struct Section {
+    b: [f64; 3],
+    a: [f64; 2],
+    state: [f64; 2],
+}
+
+impl Section {
+    /// The section as a high-pass (`all_pass` false) or an all-pass at
+    /// `hz`, both of the Butterworth shape. Two such high-passes in a row
+    /// fall at 24 dB per octave, and the one all-pass turns the phase
+    /// exactly as they do: what passes through either stays in step.
+    fn tune(&mut self, all_pass: bool, hz: f64, rate: f64) {
+        let w = std::f64::consts::TAU * hz / rate;
+        let (sin, cos) = w.sin_cos();
+        let alpha = sin * std::f64::consts::FRAC_1_SQRT_2;
+        let norm = 1.0 / (1.0 + alpha);
+        self.b = if all_pass {
+            [(1.0 - alpha) * norm, -2.0 * cos * norm, 1.0]
+        } else {
+            let edge = (1.0 + cos) * 0.5 * norm;
+            [edge, -2.0 * edge, edge]
+        };
+        self.a = [-2.0 * cos * norm, (1.0 - alpha) * norm];
+    }
+
+    #[inline]
+    fn run(&mut self, input: f64) -> f64 {
+        let output = self.b[0] * input + self.state[0];
+        self.state[0] = self.b[1] * input - self.a[0] * output + self.state[1];
+        self.state[1] = self.b[2] * input - self.a[1] * output;
+        output
+    }
+
+    fn clear(&mut self) {
+        self.state = [0.0; 2];
+    }
+
+    /// Drop values too small to hear, which would slow the processor down.
+    fn flush(&mut self) {
+        for value in &mut self.state {
+            if value.abs() < 1e-30 {
+                *value = 0.0;
+            }
+        }
+    }
+}
+
+/// Bass in mono: the difference between the sides loses its bass, and the
+/// middle is turned in phase to match, so above the frequency the two still
+/// add up to the same left and right.
+struct MonoBass {
+    rate: f64,
+    /// Switched on, and how far it has faded in (0 to 1).
+    on: bool,
+    amount: f32,
+    fade: f32,
+    /// The frequency now, gliding to the one set.
+    hz: f64,
+    target_hz: f64,
+    glide: f64,
+    side: [Section; 2],
+    middle: Section,
+}
+
+impl MonoBass {
+    fn new(rate: f32) -> Self {
+        Self {
+            rate: f64::from(rate),
+            on: false,
+            amount: 0.0,
+            fade: 1.0 / (SWITCH_MS * 0.001 * rate),
+            hz: f64::from(MONO_BASS_HZ),
+            target_hz: f64::from(MONO_BASS_HZ),
+            glide: f64::from(step_for(BASS_GLIDE_MS, rate)),
+            side: [Section::default(); 2],
+            middle: Section::default(),
+        }
+    }
+
+    fn set(&mut self, hz: f32) {
+        if hz <= 0.0 {
+            // Fades out at the frequency it had.
+            self.on = false;
+            return;
+        }
+        self.target_hz = f64::from(hz);
+        if !self.on && self.amount == 0.0 {
+            // Coming in from off: straight at its frequency, from silence.
+            self.hz = self.target_hz;
+            self.retune();
+            self.clear();
+        }
+        self.on = true;
+    }
+
+    fn retune(&mut self) {
+        for section in &mut self.side {
+            section.tune(false, self.hz, self.rate);
+        }
+        self.middle.tune(true, self.hz, self.rate);
+    }
+
+    fn is_running(&self) -> bool {
+        self.on || self.amount > 0.0
+    }
+
+    /// The middle and the difference of one frame, with the bass made mono.
+    #[inline]
+    fn run(&mut self, middle: f32, side: f32) -> (f32, f32) {
+        if self.hz != self.target_hz {
+            // Glides on a scale of octaves, as the ear hears a sweep.
+            self.hz *= (self.target_hz / self.hz).powf(self.glide);
+            if (self.hz / self.target_hz - 1.0).abs() < 1e-5 {
+                self.hz = self.target_hz;
+            }
+            self.retune();
+        }
+        self.amount = if self.on { (self.amount + self.fade).min(1.0) } else { (self.amount - self.fade).max(0.0) };
+        let thin = self.side.iter_mut().fold(f64::from(side), |sound, section| section.run(sound)) as f32;
+        let turned = self.middle.run(f64::from(middle)) as f32;
+        (middle + (turned - middle) * self.amount, side + (thin - side) * self.amount)
+    }
+
+    fn clear(&mut self) {
+        for section in self.side.iter_mut().chain([&mut self.middle]) {
+            section.clear();
+        }
+    }
+
+    fn flush(&mut self) {
+        for section in self.side.iter_mut().chain([&mut self.middle]) {
+            section.flush();
+        }
+    }
+}
+
+/// Mono-safe width: a gentle limiter on the widening alone. It listens to
+/// the middle, to the sides as they would be unwidened, and to what the
+/// widening adds; when the sides would come to outweigh both the middle and
+/// what came in, it turns the added part down just enough, quickly, and
+/// gives it back slowly.
+struct Safe {
+    on: bool,
+    amount: f32,
+    fade: f32,
+    listen: f32,
+    down: f32,
+    back: f32,
+    /// Running averages: the middle's power, the unwidened sides' power,
+    /// the added part's power, and how much the two parts of the sides
+    /// move together.
+    middle: f32,
+    plain: f32,
+    added: f32,
+    together: f32,
+    /// How much of the added part is let through, 0 to 1.
+    gain: f32,
+}
+
+impl Safe {
+    fn new(rate: f32) -> Self {
+        Self {
+            on: false,
+            amount: 0.0,
+            fade: 1.0 / (SWITCH_MS * 0.001 * rate),
+            listen: step_for(SAFE_LISTEN_MS, rate),
+            down: step_for(SAFE_DOWN_MS, rate),
+            back: step_for(SAFE_BACK_MS, rate),
+            middle: 0.0,
+            plain: 0.0,
+            added: 0.0,
+            together: 0.0,
+            gain: 1.0,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.on || self.amount > 0.0
+    }
+
+    /// The sides of one frame, from the unwidened sides and the widened.
+    #[inline]
+    fn run(&mut self, middle: f32, plain: f32, wide: f32) -> f32 {
+        let added = wide - plain;
+        let listen = self.listen;
+        self.middle += listen * (middle * middle - self.middle);
+        self.plain += listen * (plain * plain - self.plain);
+        self.added += listen * (added * added - self.added);
+        self.together += listen * (plain * added - self.together);
+        // The sides with a share g of the added part carry
+        // plain + 2 g together + g² added; the largest g that keeps that
+        // within what is allowed is the larger root of the quadratic.
+        let allowed = self.middle.max(self.plain);
+        let whole = self.plain + 2.0 * self.together + self.added;
+        let want = if whole <= allowed || self.added <= 1e-12 {
+            1.0
+        } else {
+            let room = (self.together * self.together + self.added * (allowed - self.plain)).max(0.0);
+            ((room.sqrt() - self.together) / self.added).clamp(0.0, 1.0)
+        };
+        self.gain += if want < self.gain { self.down } else { self.back } * (want - self.gain);
+        self.amount = if self.on { (self.amount + self.fade).min(1.0) } else { (self.amount - self.fade).max(0.0) };
+        plain + added * (1.0 + self.amount * (self.gain - 1.0))
+    }
+
+    fn clear(&mut self) {
+        self.middle = 0.0;
+        self.plain = 0.0;
+        self.added = 0.0;
+        self.together = 0.0;
+        self.gain = 1.0;
+    }
+
+    fn flush(&mut self) {
+        for value in [&mut self.middle, &mut self.plain, &mut self.added, &mut self.together] {
+            if value.abs() < 1e-30 {
+                *value = 0.0;
+            }
+        }
     }
 }
 
@@ -203,13 +471,21 @@ pub(crate) struct StereoUnit {
     pick: [[f32; CHANNELS]; CHANNELS],
     /// Width, balance and level in one: out = mix × picked.
     mix: [[f32; CHANNELS]; CHANNELS],
+    /// How much leaks across: now, gliding to the share set, by so much a
+    /// frame.
     feed: f32,
-    feed_scale: f32,
+    feed_target: f32,
+    feed_step: f32,
     /// The widener: the plain delay, or the chain of all-passes.
     widen: f32,
     smooth: bool,
     widen_delay: Hold,
     widen_chain: [AllPass; SMOOTH_SHARES.len()],
+    /// Width and balance as they would be with no widening: for mono-safe
+    /// width, what came in.
+    plain: [[f32; CHANNELS]; CHANNELS],
+    safe: Safe,
+    bass: MonoBass,
 }
 
 impl StereoUnit {
@@ -233,11 +509,15 @@ impl StereoUnit {
             pick: [[1.0, 0.0], [0.0, 1.0]],
             mix: [[1.0, 0.0], [0.0, 1.0]],
             feed: 0.0,
-            feed_scale: 1.0,
+            feed_target: 0.0,
+            feed_step: 0.5 / (SWITCH_MS * 0.001 * rate),
             widen: 0.0,
             smooth: false,
             widen_delay: Hold::new(widest),
             widen_chain: SMOOTH_SHARES.map(|share| AllPass { hold: Hold::new((widest as f32 * share) as usize + 1) }),
+            plain: [[1.0, 0.0], [0.0, 1.0]],
+            safe: Safe::new(rate),
+            bass: MonoBass::new(rate),
         };
         unit.configure(&StereoSpec::default());
         unit
@@ -266,18 +546,32 @@ impl StereoUnit {
         let gain = 10f32.powf(spec.gain_db / 20.0);
         let left = gain * (1.0 - spec.balance).min(1.0);
         let right = gain * (1.0 + spec.balance).min(1.0);
-        let same = (1.0 + spec.width) * 0.5;
-        let other = (1.0 - spec.width) * 0.5;
-        self.mix = [[left * same, left * other], [right * other, right * same]];
-        self.feed = spec.crossfeed * 0.5;
-        // What leaks across is added, so the whole is turned down to match.
-        self.feed_scale = 1.0 / (1.0 + self.feed);
+        let mix = |width: f32| {
+            let same = (1.0 + width) * 0.5;
+            let other = (1.0 - width) * 0.5;
+            [[left * same, left * other], [right * other, right * same]]
+        };
+        self.mix = mix(spec.width);
+        self.plain = mix(spec.width.min(1.0));
+        let safe = spec.mono_safe && spec.widens();
+        if !spec.widens() {
+            // Nothing is widened: nothing to hold back, and the sound
+            // passes exactly as without it.
+            self.safe.amount = 0.0;
+        }
+        if safe && !self.safe.is_running() {
+            self.safe.clear();
+        }
+        self.safe.on = safe;
+        self.bass.set(spec.mono_below_hz);
+        self.feed_target = spec.crossfeed * 0.5;
         let across = ((spec.crossfeed_delay_ms * 0.001 * self.sample_rate).round() as usize).max(1);
         for line in &mut self.across {
             line.set(across);
         }
         self.across_keep = (-std::f32::consts::TAU * spec.crossfeed_hz / self.sample_rate).exp();
         if self.feed == 0.0 {
+            // Coming in from off: the path across starts from silence.
             self.across_state = [0.0; CHANNELS];
             for line in &mut self.across {
                 line.clear();
@@ -309,18 +603,22 @@ impl Processor for StereoUnit {
     }
 
     fn run(&mut self, stereo: &mut [f32]) {
-        if self.neutral {
+        // Crossfeed or bass in mono still on its way out keeps the effect
+        // running.
+        if self.neutral && self.feed == 0.0 && !self.bass.is_running() {
             return;
         }
         let pick = self.pick;
         let mix = self.mix;
+        let plain = self.plain;
         for frame in stereo.chunks_exact_mut(CHANNELS) {
             let input = [frame[0], frame[1]];
-            let mut left = self.delay[0].run(pick[0][0] * input[0] + pick[0][1] * input[1]);
-            let mut right = self.delay[1].run(pick[1][0] * input[0] + pick[1][1] * input[1]);
-            let mixed = [mix[0][0] * left + mix[0][1] * right, mix[1][0] * left + mix[1][1] * right];
-            left = mixed[0];
-            right = mixed[1];
+            let picked = [
+                self.delay[0].run(pick[0][0] * input[0] + pick[0][1] * input[1]),
+                self.delay[1].run(pick[1][0] * input[0] + pick[1][1] * input[1]),
+            ];
+            let mut left = mix[0][0] * picked[0] + mix[0][1] * picked[1];
+            let mut right = mix[1][0] * picked[0] + mix[1][1] * picked[1];
             if self.widen > 0.0 {
                 // The middle, held back, added to one side and taken from
                 // the other: the sum of the sides does not change.
@@ -333,14 +631,35 @@ impl Processor for StereoUnit {
                 left += late * self.widen;
                 right -= late * self.widen;
             }
-            if self.feed > 0.0 {
+            if self.safe.is_running() {
+                // The sides as they would be unwidened, and as widened: only
+                // what the widening added is held back.
+                let unwidened = 0.5 * ((plain[0][0] - plain[1][0]) * picked[0] + (plain[0][1] - plain[1][1]) * picked[1]);
+                let middle = (left + right) * 0.5;
+                let side = self.safe.run(middle, unwidened, (left - right) * 0.5);
+                left = middle + side;
+                right = middle - side;
+            }
+            if self.bass.is_running() {
+                let (middle, side) = self.bass.run((left + right) * 0.5, (left - right) * 0.5);
+                left = middle + side;
+                right = middle - side;
+            }
+            if self.feed > 0.0 || self.feed_target > 0.0 {
+                self.feed = if self.feed < self.feed_target {
+                    (self.feed + self.feed_step).min(self.feed_target)
+                } else {
+                    (self.feed - self.feed_step).max(self.feed_target)
+                };
                 // Each ear also hears the other side, later and duller.
                 let late = [self.across[0].run(left), self.across[1].run(right)];
                 self.across_state[0] = late[0] + (self.across_state[0] - late[0]) * self.across_keep;
                 self.across_state[1] = late[1] + (self.across_state[1] - late[1]) * self.across_keep;
                 let (to_right, to_left) = (self.across_state[0], self.across_state[1]);
-                left = (left + to_left * self.feed) * self.feed_scale;
-                right = (right + to_right * self.feed) * self.feed_scale;
+                // What leaks across is added, so the whole is turned down to match.
+                let scale = 1.0 / (1.0 + self.feed);
+                left = (left + to_left * self.feed) * scale;
+                right = (right + to_right * self.feed) * scale;
             }
             frame[0] = left;
             frame[1] = right;
@@ -350,6 +669,8 @@ impl Processor for StereoUnit {
                 *value = 0.0;
             }
         }
+        self.safe.flush();
+        self.bass.flush();
     }
 
     fn clear(&mut self) {
@@ -360,6 +681,8 @@ impl Processor for StereoUnit {
             filter.hold.clear();
         }
         self.across_state = [0.0; CHANNELS];
+        self.safe.clear();
+        self.bass.clear();
     }
 }
 
@@ -466,7 +789,7 @@ mod tests {
 
         let nan = f32::NAN;
         let mut unit = StereoUnit::new(rate);
-        let wild = StereoSpec { width: nan, balance: 9.0, gain_db: nan, delay_left_ms: 1e9, crossfeed: nan, crossfeed_delay_ms: 1e9, crossfeed_hz: nan, widen: nan, widen_ms: -4.0, ..Default::default() };
+        let wild = StereoSpec { width: nan, balance: 9.0, gain_db: nan, delay_left_ms: 1e9, crossfeed: nan, crossfeed_delay_ms: 1e9, crossfeed_hz: nan, widen: nan, widen_ms: -4.0, mono_below_hz: nan, ..Default::default() };
         unit.apply(&Effect::Stereo(wild));
         let mut audio = ramps(4800);
         unit.run(&mut audio);
@@ -537,5 +860,139 @@ mod tests {
                 assert!(correlation < 0.2, "{rate} smooth {smooth}: still {correlation:.2} alike");
             }
         }
+    }
+
+    /// A stereo pair built from a middle and a difference.
+    fn from_middle_and_side(middle: impl Fn(usize) -> f32, side: impl Fn(usize) -> f32, frames: usize) -> Vec<f32> {
+        (0..frames).flat_map(|n| [middle(n) + side(n), middle(n) - side(n)]).collect()
+    }
+
+    /// Level of the middle and of the difference over the frames from `from`, dB.
+    fn middle_and_side_db(audio: &[f32], from: usize) -> (f64, f64) {
+        let frames = &audio[from * CHANNELS..];
+        let count = (frames.len() / CHANNELS) as f64;
+        let power = |pick: fn(&[f32]) -> f64| frames.chunks_exact(CHANNELS).map(|frame| pick(frame).powi(2)).sum::<f64>() / count;
+        let middle = power(|frame| 0.5 * (frame[0] as f64 + frame[1] as f64));
+        let side = power(|frame| 0.5 * (frame[0] as f64 - frame[1] as f64));
+        (10.0 * middle.log10(), 10.0 * side.log10())
+    }
+
+    /// Correlation of left and right over the frames from `from`: 1 alike,
+    /// 0 unrelated, below 0 leaning out of phase.
+    fn correlation(audio: &[f32], from: usize) -> f64 {
+        let (mut both, mut left, mut right) = (0.0f64, 0.0f64, 0.0f64);
+        for frame in audio[from * CHANNELS..].chunks_exact(CHANNELS) {
+            both += frame[0] as f64 * frame[1] as f64;
+            left += (frame[0] as f64).powi(2);
+            right += (frame[1] as f64).powi(2);
+        }
+        both / (left * right).sqrt()
+    }
+
+    #[test]
+    fn bass_in_mono_takes_the_bass_out_of_the_difference_and_nothing_else() {
+        let rate = 48000usize;
+        for hz in [30.0f64, 1000.0] {
+            let sine = |phase: f64| move |n: usize| (std::f64::consts::TAU * hz * n as f64 / rate as f64 + phase).sin() as f32 * 0.3;
+            let original = from_middle_and_side(sine(0.0), sine(1.0), rate * 2);
+            let mut audio = original.clone();
+            unit(StereoSpec { mono_below_hz: 120.0, ..Default::default() }).run(&mut audio);
+            // A whole second, a whole number of periods of either tone.
+            let (middle_in, side_in) = middle_and_side_db(&original, rate);
+            let (middle_out, side_out) = middle_and_side_db(&audio, rate);
+            let (middle, side) = (middle_out - middle_in, side_out - side_in);
+            println!("{hz} Hz: middle {middle:+.4} dB, difference {side:+.4} dB");
+            assert!(middle.abs() < 0.01, "{hz} Hz: the middle moved by {middle:.4} dB");
+            if hz < 100.0 {
+                assert!(side < -40.0, "{hz} Hz: the difference only fell by {side:.1} dB");
+            } else {
+                assert!(side.abs() < 0.1, "{hz} Hz: the difference moved by {side:.3} dB");
+            }
+        }
+        // Above the bass the sides keep their timing: middle and difference
+        // are turned in phase alike, so left and right are only turned too.
+        let tone = |n: usize| (std::f64::consts::TAU * 2000.0 * n as f64 / rate as f64).sin() as f32 * 0.3;
+        let mut audio: Vec<f32> = (0..rate / 2).flat_map(|n| [tone(n), 0.0]).collect();
+        unit(StereoSpec { mono_below_hz: 120.0, ..Default::default() }).run(&mut audio);
+        let right = audio[rate / 4 * CHANNELS..].chunks_exact(CHANNELS).fold(0.0f32, |most, frame| most.max(frame[1].abs()));
+        assert!(right < 0.3 * 0.002, "a left-only tone leaks {right} into the right");
+    }
+
+    #[test]
+    fn with_the_new_switches_off_or_idle_nothing_changes() {
+        let original = ramps(480);
+        // Mono-safe width with nothing widened is at rest.
+        let idle = StereoSpec { mono_safe: true, ..Default::default() };
+        assert!(idle.is_neutral());
+        let mut audio = original.clone();
+        unit(idle).run(&mut audio);
+        assert_eq!(audio, original);
+        assert!(!StereoSpec { mono_below_hz: 80.0, ..Default::default() }.is_neutral());
+        // Bass in mono switched on and off again: once it has faded out, the
+        // sound passes bit for bit once more.
+        let mut unit = unit(StereoSpec { mono_below_hz: 120.0, ..Default::default() });
+        let mut audio = ramps(4800);
+        unit.run(&mut audio);
+        unit.apply(&Effect::Stereo(StereoSpec::default()));
+        let mut audio = ramps(4800);
+        unit.run(&mut audio);
+        let mut audio = original.clone();
+        unit.run(&mut audio);
+        assert_eq!(audio, original);
+        // Old settings read with both off.
+        let old: StereoSpec = serde_json::from_str(r#"{"width":1.5}"#).unwrap();
+        assert_eq!((old.mono_below_hz, old.mono_safe), (0.0, false));
+        // Below the range is the lowest frequency; not a number is off.
+        assert_eq!(StereoSpec { mono_below_hz: 1.0, ..Default::default() }.sanitised().mono_below_hz, MONO_BASS_RANGE_HZ.0);
+        assert_eq!(StereoSpec { mono_below_hz: f32::NAN, ..Default::default() }.sanitised().mono_below_hz, 0.0);
+    }
+
+    #[test]
+    fn mono_safe_width_holds_the_widening_back_where_mono_would_suffer() {
+        let rate = 48000usize;
+        let noise = |seed: u32| {
+            let mut state = seed;
+            (0..rate * 2)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as f32 / u32::MAX as f32 - 0.5
+                })
+                .collect::<Vec<f32>>()
+        };
+        let (middle, side) = (noise(7), noise(99));
+        // The sides carry a little less than the middle: still in phase,
+        // just, until widened twice over.
+        let leaning = from_middle_and_side(|n| middle[n] * 0.5, |n| side[n] * 0.5 * 0.7f32.sqrt(), rate * 2);
+        let run = |spec: StereoSpec, input: &[f32]| {
+            let mut audio = input.to_vec();
+            unit(spec).run(&mut audio);
+            audio
+        };
+        let wide = StereoSpec { width: 2.0, ..Default::default() };
+        let came_in = correlation(&leaning, rate);
+        let unguarded = correlation(&run(wide, &leaning), rate);
+        let guarded = correlation(&run(StereoSpec { mono_safe: true, ..wide }, &leaning), rate);
+        println!("correlation: in {came_in:.3}, widened {unguarded:.3}, widened mono-safe {guarded:.3}");
+        assert!(came_in > 0.0 && unguarded < -0.3, "in {came_in}, widened {unguarded}");
+        assert!(guarded > -0.03, "mono-safe still {guarded:.3}");
+        // The same with the widener in place of the width.
+        let widener = StereoSpec { widen: 1.0, ..Default::default() };
+        let unguarded = correlation(&run(widener, &leaning), rate);
+        let guarded = correlation(&run(StereoSpec { mono_safe: true, ..widener }, &leaning), rate);
+        println!("widener: widened {unguarded:.3}, widened mono-safe {guarded:.3}");
+        assert!(unguarded < -0.1 && guarded > -0.03, "widener {unguarded}, mono-safe {guarded}");
+
+        // Sound already leaning out of phase is never made narrower than it came.
+        let outward = from_middle_and_side(|n| middle[n] * 0.5, |n| side[n] * 0.5 * 1.5f32.sqrt(), rate * 2);
+        let (_, side_in) = middle_and_side_db(&outward, rate);
+        let (_, side_out) = middle_and_side_db(&run(StereoSpec { mono_safe: true, ..wide }, &outward), rate);
+        println!("already out of phase: difference {:+.2} dB", side_out - side_in);
+        assert!(side_out - side_in > -0.1, "narrowed by {:.2} dB", side_in - side_out);
+
+        // Nothing widened: exactly as without it.
+        let narrow = StereoSpec { width: 1.0, balance: 0.3, ..Default::default() };
+        assert_eq!(run(StereoSpec { mono_safe: true, ..narrow }, &leaning), run(narrow, &leaning));
     }
 }

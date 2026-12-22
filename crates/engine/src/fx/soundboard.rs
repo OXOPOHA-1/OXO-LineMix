@@ -152,6 +152,9 @@ pub enum PadAction {
     Stop,
     /// Stop every sound on the pad.
     StopAll,
+    /// Start what it measures over (a loudness meter's Reset); a pad has
+    /// nothing of the kind.
+    StartOver,
 }
 
 /// A sound being heard, for the pad's window.
@@ -698,6 +701,7 @@ impl Processor for SoundboardUnit {
         match action {
             PadAction::StopAll => self.stop(None),
             PadAction::Stop => self.stop(Some(pad)),
+            PadAction::StartOver => {}
             PadAction::Release => {
                 if mode == PadMode::Hold {
                     self.stop(Some(pad));

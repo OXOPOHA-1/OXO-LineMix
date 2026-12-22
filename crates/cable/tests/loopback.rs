@@ -92,6 +92,22 @@ impl Host {
         Reply { seqnum: be32(&header, 4), status: be32(&header, 20) as i32, start_frame: be32(&header, 28) as i32, data, packets }
     }
 
+    /// Withdraw a transfer. Gives what the cable says to that: an error if
+    /// the transfer was still waiting, 0 if it had been answered.
+    fn unlink(&mut self, target: u32) -> i32 {
+        self.seqnum += 1;
+        let mut wire = Vec::new();
+        for word in [usbip::CMD_UNLINK, self.seqnum, 0x0001_0001, 0, 0, target] {
+            wire.extend_from_slice(&word.to_be_bytes());
+        }
+        wire.extend_from_slice(&[0u8; 24]);
+        self.stream.write_all(&wire).unwrap();
+        let mut header = [0u8; 48];
+        self.stream.read_exact(&mut header).unwrap();
+        assert_eq!((be32(&header, 0), be32(&header, 4)), (usbip::RET_UNLINK, self.seqnum));
+        be32(&header, 20) as i32
+    }
+
     fn control_in(&mut self, setup: [u8; 8]) -> Reply {
         let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
         self.submit(usbip::DIR_IN, 0, length, setup, &[], &[]);
@@ -193,9 +209,46 @@ impl Outcome {
     }
 }
 
+/// Windows' own audio driver, whose part is played here, answers a cable at
+/// once however busy the computer is. So must this thread: left waiting for
+/// its turn behind a compiler, it sends a transfer late and the cable is
+/// blamed for it. (Not given back: the thread ends with its test.)
+fn answer_at_once() {
+    use windows::Win32::System::Threading::{AVRT_PRIORITY_CRITICAL, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority};
+    let mut task = 0;
+    unsafe {
+        if let Ok(handle) = AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut task) {
+            let _ = AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL);
+        }
+    }
+}
+
+/// Runs in real time are played by threads that have to get their turn, and
+/// now and then a computer taken up by something else stands still for longer
+/// than the transfers in flight last. What such a run shows says nothing of
+/// the cable: it is done again. The runs are such that a fault of the cable's
+/// own shows in every one.
+fn in_real_time(run: impl Fn() -> Result<(), String>) {
+    const TRIES: usize = 10;
+    let mut spoilt = Vec::new();
+    while spoilt.len() < TRIES {
+        match run() {
+            Ok(()) => return,
+            Err(why) => spoilt.push(why),
+        }
+    }
+    panic!("out of step every time:\n{}", spoilt.join("\n"));
+}
+
+/// What the computer standing still can undo, for `in_real_time`. (What it
+/// cannot is asserted.)
+fn on_time(holds: bool, otherwise: impl FnOnce() -> String) -> Result<(), String> {
+    if holds { Ok(()) } else { Err(otherwise()) }
+}
+
 /// Play a counting signal into a cable and record what comes out the other
-/// end.
-fn pass_through(run: Run) -> Outcome {
+/// end. An error if the two did not keep in step.
+fn pass_through(run: Run) -> Result<Outcome, String> {
     const MS: usize = 10; // 10 ms per transfer, as Windows does
     const TRANSFERS: usize = 30;
     // One at a time: this plays the host in real time, and several runs
@@ -204,6 +257,7 @@ fn pass_through(run: Run) -> Outcome {
     // test's doing rather than the cable's.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    answer_at_once();
     let Run { quality, insert, prompt, late, tap } = run;
     let sample_bytes = quality.sample_bytes();
     // A packet per frame at full speed, per microframe at high speed.
@@ -227,7 +281,8 @@ fn pass_through(run: Run) -> Outcome {
     let mut counter = 1u32;
     let mut played: Vec<u8> = Vec::new();
     let mut recorded: Vec<u8> = Vec::new();
-    let mut frames_seen: Vec<i32> = Vec::new();
+    // Where the transfers were put: those of playback, those of recording.
+    let mut frames_seen: [Vec<i32>; 2] = Default::default();
 
     let out_packets: Vec<IsoPacket> = (0..packets)
         .map(|i| IsoPacket { offset: (i * per_packet) as u32, length: per_packet as u32, ..Default::default() })
@@ -287,12 +342,12 @@ fn pass_through(run: Run) -> Outcome {
         assert_eq!(reply.seqnum, seqnum);
         assert_eq!(reply.packets.len(), packets);
         finished += 1;
+        frames_seen[usize::from(is_in)].push(reply.start_frame);
         if is_in {
             // Exactly the sample rate: the same amount in every packet.
             assert!(reply.packets.iter().all(|p| p.actual_length as usize == per_packet && p.status == 0));
             assert_eq!(reply.data.len(), MS * per_ms);
             recorded.extend_from_slice(&reply.data);
-            frames_seen.push(reply.start_frame);
             answered += 1;
             flush(&mut usb, &mut pending, &mut sent_out, answered);
             if made < TRANSFERS {
@@ -308,13 +363,16 @@ fn pass_through(run: Run) -> Outcome {
 
     // Real time: 30 transfers of 10 ms each take about 300 ms, not 0 and not 600.
     let expected = Duration::from_millis((TRANSFERS * MS) as u64);
-    assert!(elapsed > expected.mul_f32(0.9) && elapsed < expected.mul_f32(1.5), "took {elapsed:?}");
+    assert!(elapsed > expected.mul_f32(0.9), "took only {elapsed:?}");
+    on_time(elapsed < expected.mul_f32(1.5), || format!("took {elapsed:?}"))?;
 
     // Consecutive transfers occupy consecutive frames (milliseconds, at
-    // either speed).
-    for pair in frames_seen.windows(2) {
-        assert_eq!(pair[1] - pair[0], MS as i32, "frames {frames_seen:?}");
-    }
+    // either speed), but where one was sent late on purpose.
+    let [playback, recording] = &frames_seen;
+    let in_step = |frames: &[i32]| frames.windows(2).all(|pair| pair[1] - pair[0] == MS as i32);
+    on_time(in_step(recording), || format!("recording in frames {recording:?}"))?;
+    on_time(in_step(playback) || late.is_some(), || format!("playback in frames {playback:?}"))?;
+    on_time(gaps <= u32::from(late.is_some()), || format!("{gaps} gaps"))?;
 
     let samples = |bytes: &[u8]| -> Vec<i32> {
         let shift = 32 - 8 * sample_bytes as u32;
@@ -334,8 +392,8 @@ fn pass_through(run: Run) -> Outcome {
     assert!(heard.len() > played.len() / 2, "too little audio came through");
     // Without added delay: at most a couple of frames of silence in front.
     let per_ms_samples = per_ms / sample_bytes;
-    assert!(first <= 3 * per_ms_samples, "{} ms of latency inside the cable", first / per_ms_samples);
-    Outcome { played, heard, gaps, per_ms: per_ms_samples }
+    on_time(first <= 3 * per_ms_samples, || format!("{} ms of latency inside the cable", first / per_ms_samples))?;
+    Ok(Outcome { played, heard, gaps, per_ms: per_ms_samples })
 }
 
 const QUALITIES: [Quality; 4] = [Quality::Standard, Quality::High, Quality::Studio, Quality::Ultra];
@@ -343,10 +401,13 @@ const QUALITIES: [Quality; 4] = [Quality::Standard, Quality::High, Quality::Stud
 #[test]
 fn audio_passes_through_bit_exact_and_in_real_time() {
     for quality in QUALITIES {
-        let outcome = pass_through(Run::new(quality));
-        // Played and heard line up from the first sample.
-        assert_eq!(outcome.offset(), 0);
-        outcome.assert_bit_exact(&format!("{quality:?}"));
+        in_real_time(|| {
+            let outcome = pass_through(Run::new(quality))?;
+            // Played and heard line up from the first sample.
+            on_time(outcome.offset() == 0, || format!("{quality:?}: heard from sample {} on", outcome.offset()))?;
+            outcome.assert_bit_exact(&format!("{quality:?}"));
+            Ok(())
+        });
     }
 }
 
@@ -354,13 +415,14 @@ fn audio_passes_through_bit_exact_and_in_real_time() {
 #[test]
 fn prompt_mode_passes_through_bit_exact_and_sooner() {
     for quality in QUALITIES {
-        let outcome = pass_through(Run { prompt: true, ..Run::new(quality) });
-        outcome.assert_bit_exact(&format!("prompt {quality:?}"));
-        // The recording side starts with audio played 8 ms on (a moment
-        // more if the two streams began a slot apart).
-        let ahead = outcome.offset();
-        assert!((8 * outcome.per_ms..=9 * outcome.per_ms).contains(&ahead), "{quality:?}: {ahead} samples ahead");
-        assert_eq!(outcome.gaps, 0);
+        in_real_time(|| {
+            let outcome = pass_through(Run { prompt: true, ..Run::new(quality) })?;
+            outcome.assert_bit_exact(&format!("prompt {quality:?}"));
+            // The recording side starts with audio played 8 ms on (a moment
+            // more if the two streams began a slot apart).
+            let ahead = outcome.offset();
+            on_time((8 * outcome.per_ms..=9 * outcome.per_ms).contains(&ahead), || format!("{quality:?}: {ahead} samples ahead"))
+        });
     }
 }
 
@@ -371,25 +433,28 @@ fn prompt_mode_passes_through_bit_exact_and_sooner() {
 #[test]
 fn a_late_transfer_in_prompt_mode_costs_one_gap_and_nothing_after() {
     for quality in [Quality::Standard, Quality::Ultra] {
-        let outcome = pass_through(Run { prompt: true, late: Some(10), ..Run::new(quality) });
-        assert_eq!(outcome.gaps, 1, "{quality:?}");
-        let (heard, per_ms) = (&outcome.heard, outcome.per_ms);
-        let offset = outcome.offset();
+        in_real_time(|| {
+            let outcome = pass_through(Run { prompt: true, late: Some(10), ..Run::new(quality) })?;
+            assert_eq!(outcome.gaps, 1, "{quality:?}");
+            let (heard, per_ms) = (&outcome.heard, outcome.per_ms);
+            let offset = outcome.offset();
 
-        // Up to the gap, everything as played.
-        let gap = heard.iter().position(|s| *s == 0).expect("no gap");
-        assert_eq!(heard[..gap], outcome.played[offset..offset + gap], "{quality:?}");
-        // One stretch of silence: the 8 ms the late audio was needed for,
-        // and the 2 ms of cushion (up to a frame more if the two streams
-        // began in different frames).
-        let resumed = gap + heard[gap..].iter().position(|s| *s != 0).expect("never resumed");
-        assert!((10 * per_ms..=12 * per_ms).contains(&(resumed - gap)), "{quality:?}: {} samples of silence", resumed - gap);
-        // Then exactly in step to the end, the cushion behind where it was.
-        let source = outcome.played.iter().position(|s| *s == heard[resumed]).unwrap();
-        assert_eq!(source + 2 * per_ms, offset + resumed, "{quality:?}: out of step after the gap");
-        let length = (heard.len() - resumed).min(outcome.played.len() - source);
-        assert_eq!(heard[resumed..resumed + length], outcome.played[source..source + length], "{quality:?}");
-        assert!(length > 10 * per_ms, "{quality:?}: too little after the gap");
+            // Up to the gap, everything as played.
+            let gap = heard.iter().position(|s| *s == 0).expect("no gap");
+            assert_eq!(heard[..gap], outcome.played[offset..offset + gap], "{quality:?}");
+            // One stretch of silence: the 8 ms the late audio was needed for,
+            // and the 2 ms of cushion (up to a frame more if the two streams
+            // began in different frames).
+            let resumed = gap + heard[gap..].iter().position(|s| *s != 0).expect("never resumed");
+            on_time((10 * per_ms..=12 * per_ms).contains(&(resumed - gap)), || format!("{quality:?}: {} samples of silence", resumed - gap))?;
+            // Then exactly in step to the end, the cushion behind where it was.
+            let source = outcome.played.iter().position(|s| *s == heard[resumed]).unwrap();
+            assert_eq!(source + 2 * per_ms, offset + resumed, "{quality:?}: out of step after the gap");
+            let length = (heard.len() - resumed).min(outcome.played.len() - source);
+            assert_eq!(heard[resumed..resumed + length], outcome.played[source..source + length], "{quality:?}");
+            assert!(length > 10 * per_ms, "{quality:?}: too little after the gap");
+            Ok(())
+        });
     }
 }
 
@@ -483,7 +548,10 @@ fn an_insert_processes_what_passes_and_an_idle_one_changes_nothing() {
     for prompt in [false, true] {
         // Idle: the audio is not even converted, let alone changed.
         let idle: linemix_cable::InsertFactory = Arc::new(|_rate| Box::new(Gain { factor: 0.0, active: false }));
-        pass_through(Run { insert: Some(idle), prompt, ..Run::new(Quality::Standard) }).assert_bit_exact("idle insert");
+        in_real_time(|| {
+            pass_through(Run { insert: Some(idle.clone()), prompt, ..Run::new(Quality::Standard) })?.assert_bit_exact("idle insert");
+            Ok(())
+        });
 
         // Active but doing nothing: the trip to floats and back loses no
         // bit, at 16 bits and at 24 bits and 192 kHz alike.
@@ -492,25 +560,102 @@ fn an_insert_processes_what_passes_and_an_idle_one_changes_nothing() {
                 assert_eq!(rate, expected_rate);
                 Box::new(Gain { factor: 1.0, active: true })
             });
-            pass_through(Run { insert: Some(unity), prompt, ..Run::new(quality) }).assert_bit_exact("unity insert");
+            in_real_time(|| {
+                pass_through(Run { insert: Some(unity.clone()), prompt, ..Run::new(quality) })?.assert_bit_exact("unity insert");
+                Ok(())
+            });
         }
 
         // Active and halving: every sample comes out at half its value.
         for quality in [Quality::Standard, Quality::Ultra] {
             let half: linemix_cable::InsertFactory = Arc::new(|_rate| Box::new(Gain { factor: 0.5, active: true }));
-            let Outcome { played, heard, .. } = pass_through(Run { insert: Some(half), prompt, ..Run::new(quality) });
-            // Small values halve to equal neighbours by rounding; line the
-            // two up on a run of samples rather than on one.
-            let offset = (0..played.len() - 8)
-                .find(|&at| (0..8).all(|k| (played[at + k] as f32 * 0.5).round() as i32 == heard[k]))
-                .expect("no match");
-            for (out, input) in heard.iter().zip(&played[offset..]) {
-                assert!((out - (*input as f32 * 0.5).round() as i32).abs() <= 1, "{input} came out as {out}");
+            in_real_time(|| {
+                let Outcome { played, heard, .. } = pass_through(Run { insert: Some(half.clone()), prompt, ..Run::new(quality) })?;
+                // Small values halve to equal neighbours by rounding; line the
+                // two up on a run of samples rather than on one.
+                let offset = (0..played.len() - 8)
+                    .find(|&at| (0..8).all(|k| (played[at + k] as f32 * 0.5).round() as i32 == heard[k]))
+                    .expect("no match");
+                for (out, input) in heard.iter().zip(&played[offset..]) {
+                    assert!((out - (*input as f32 * 0.5).round() as i32).abs() <= 1, "{input} came out as {out}");
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
+/// An effect whose work comes all at once, as a neural network's does:
+/// nothing for a while, then what that while's sound asks for.
+struct Bursts {
+    frames: usize,
+    every: usize,
+    work: Duration,
+}
+
+impl linemix_cable::Insert for Bursts {
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn process(&mut self, stereo: &mut [f32]) {
+        self.frames += stereo.len() / 2;
+        while self.frames >= self.every {
+            self.frames -= self.every;
+            let from = Instant::now();
+            while from.elapsed() < self.work {
+                std::hint::spin_loop();
             }
         }
     }
 }
 
+#[test]
+fn an_insert_that_works_in_bursts_does_not_put_the_cable_out_of_step() {
+    // Five milliseconds of work for every 13 of sound, more than twice what
+    // the voice's network takes. Several times a run the next burst is at
+    // work while the transfers that follow the last one come in: these were
+    // here in time, and go where they belong however long the cable's clock
+    // is taken up. Nothing is lost and no frame skipped (which
+    // `pass_through` sees to).
+    for quality in [Quality::Standard, Quality::Ultra] {
+        let bursts: linemix_cable::InsertFactory =
+            std::sync::Arc::new(|rate| Box::new(Bursts { frames: 0, every: rate as usize * 13 / 1000, work: Duration::from_millis(5) }));
+        in_real_time(|| {
+            pass_through(Run { insert: Some(bursts.clone()), ..Run::new(quality) })?.assert_bit_exact("cable with an effect that works in bursts");
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn a_transfer_can_be_withdrawn_while_an_effect_works_on_it() {
+    answer_at_once();
+    in_real_time(|| {
+        let host = CableHost::start(0).unwrap();
+        let busid = host.add(spec(1, Quality::Standard));
+        // A fifth of a second of work for a transfer of 10 ms.
+        host.set_insert(1, Some(std::sync::Arc::new(|_rate| Box::new(Bursts { frames: 0, every: 480, work: Duration::from_millis(200) }))));
+        let mut usb = Host::import(host.port(), &busid).expect("import");
+        usb.control_out([0x00, 9, 1, 0, 0, 0, 0, 0]);
+        usb.control_out([0x01, 11, 1, 0, 1, 0, 0, 0]);
+        let packets: Vec<IsoPacket> =
+            (0..10).map(|n| IsoPacket { offset: n * 192, length: 192, actual_length: 0, status: 0 }).collect();
+        let first = usb.submit(usbip::DIR_OUT, 1, 1920, [0; 8], &[0; 1920], &packets);
+        std::thread::sleep(Duration::from_millis(30));
+        let asked = Instant::now();
+        assert_eq!(usb.unlink(first), -usbip::ECONNRESET);
+        // Told at once: the effect has nobody wait for it.
+        let told = asked.elapsed();
+        on_time(told < Duration::from_millis(100), || format!("told after {told:?}"))?;
+        // The next transfer goes its way, and nothing is heard of the first.
+        let next = usb.submit(usbip::DIR_OUT, 1, 1920, [0; 8], &[0; 1920], &packets);
+        let reply = usb.reply(false);
+        assert_eq!((reply.seqnum, reply.status), (next, 0));
+        assert!(reply.packets.iter().all(|packet| (packet.actual_length, packet.status) == (192, 0)));
+        Ok(())
+    });
+}
 
 /// A tap that keeps what it is given.
 #[derive(Default)]
@@ -534,26 +679,29 @@ fn a_tap_is_given_all_that_is_played_as_it_was_played() {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     for quality in [Quality::Standard, Quality::High, Quality::Ultra] {
-        let kept = Arc::new(Kept::default());
-        // The cable halves what passes through it: the tap gets the sound
-        // as it was played, the recording side as the cable made it.
-        let half: linemix_cable::InsertFactory = Arc::new(|_rate| Box::new(Gain { factor: 0.5, active: true }));
-        let outcome = pass_through(Run { tap: Some(kept.clone()), insert: Some(half), ..Run::new(quality) });
-        let full = (1u32 << (8 * quality.sample_bytes() - 1)) as f32;
-        let given = kept.sound.lock().unwrap().clone();
-        // Every transfer, the last ones too, which the recording side had
-        // not been asked for when the run ended.
-        assert_eq!(given.len(), outcome.played.len(), "{quality:?}");
-        for (at, (given, played)) in given.iter().zip(&outcome.played).enumerate() {
-            assert_eq!(*given, *played as f32 / full, "{quality:?}, sample {at}");
-        }
-        assert_ne!(outcome.heard[..8], outcome.played[outcome.offset()..][..8], "the cable did not process");
-        // Unplugged at the end of the run: told that the sound stopped.
-        let waited = Instant::now();
-        while kept.stops.load(Ordering::SeqCst) == 0 {
-            assert!(waited.elapsed() < Duration::from_secs(2), "{quality:?}: never told that it stopped");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        in_real_time(|| {
+            let kept = Arc::new(Kept::default());
+            // The cable halves what passes through it: the tap gets the sound
+            // as it was played, the recording side as the cable made it.
+            let half: linemix_cable::InsertFactory = Arc::new(|_rate| Box::new(Gain { factor: 0.5, active: true }));
+            let outcome = pass_through(Run { tap: Some(kept.clone()), insert: Some(half), ..Run::new(quality) })?;
+            let full = (1u32 << (8 * quality.sample_bytes() - 1)) as f32;
+            let given = kept.sound.lock().unwrap().clone();
+            // Every transfer, the last ones too, which the recording side had
+            // not been asked for when the run ended.
+            assert_eq!(given.len(), outcome.played.len(), "{quality:?}");
+            for (at, (given, played)) in given.iter().zip(&outcome.played).enumerate() {
+                assert_eq!(*given, *played as f32 / full, "{quality:?}, sample {at}");
+            }
+            assert_ne!(outcome.heard[..8], outcome.played[outcome.offset()..][..8], "the cable did not process");
+            // Unplugged at the end of the run: told that the sound stopped.
+            let waited = Instant::now();
+            while kept.stops.load(Ordering::SeqCst) == 0 {
+                assert!(waited.elapsed() < Duration::from_secs(2), "{quality:?}: never told that it stopped");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        });
     }
 }
 

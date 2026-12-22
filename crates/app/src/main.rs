@@ -14,6 +14,7 @@ mod import;
 mod intercept;
 mod own_output;
 mod keys;
+mod pace;
 mod platform;
 mod plugin_settings;
 mod share;
@@ -22,11 +23,11 @@ mod update;
 
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use linemix_engine::{Engine, EngineEvent};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, TerminateProcess};
 use windows::core::w;
 
 use crate::config::Config;
@@ -39,7 +40,6 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Open a web page in the default browser.
 /// Tell Windows how to start the program again after a failure: hidden,
 /// and, if it was quit with its cables kept (`resting`), as that again: the
 /// cables alone, not the whole program the user had closed.
@@ -50,6 +50,7 @@ pub(crate) fn register_restart(resting: bool) {
     }
 }
 
+/// Open a web page in the default browser.
 pub(crate) fn open_url(url: &str) -> bool {
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -170,18 +171,80 @@ fn init_logging() {
     }));
 }
 
-fn main() {
-    let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+/// The longest the program takes to be gone once it was quit. It is a
+/// moment as a rule, seconds on a busy computer.
+const GONE_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
-    // One instance only: two routers fighting over the same devices would
-    // double every sound. A second launch just brings the first to front.
-    let _instance = unsafe { CreateMutexW(None, false, w!("OXO.LineMix.Instance")) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        // A settings file named on the command line (one double-clicked in
-        // Explorer) is opened by the copy that is running.
+/// How much longer it stays for the last minutes to be in their file: ten of
+/// them at the highest rate are half a gigabyte.
+const FILES_WITHIN: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether this copy is the only one: two routers fighting over the same
+/// devices would double every sound. With another one there its window is
+/// called up instead, and the settings file named on the command line (one
+/// double-clicked in Explorer) is opened in it.
+///
+/// A copy that was just quit has no window left to call up: that one is
+/// waited for. Quit and started again at once, the program would not come up
+/// otherwise, and say nothing.
+fn only_copy() -> bool {
+    let give_up = std::time::Instant::now() + GONE_WITHIN + std::time::Duration::from_secs(5);
+    loop {
+        // Taken for as long as the program runs: nothing closes the handle.
+        let instance = unsafe { CreateMutexW(None, false, w!("OXO.LineMix.Instance")) };
+        if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            return true;
+        }
         let file = std::env::args_os().skip(1).map(std::path::PathBuf::from).find(|path| path.is_file());
         let file = file.map(|path| std::path::absolute(&path).unwrap_or(path));
-        platform::activate_running_instance(file.as_deref());
+        if platform::activate_running_instance(file.as_deref()) || std::time::Instant::now() >= give_up {
+            return false;
+        }
+        // Held here, it would be there still once that copy is gone.
+        if let Ok(instance) = instance {
+            let _ = unsafe { CloseHandle(instance) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// From here on the program ends, come what may: a graphics driver that
+/// never comes back from tidying up, or a device that does not close, would
+/// leave it behind without a window, and with it there the program can
+/// neither be started again nor updated.
+pub(crate) fn end_for_certain() {
+    if ENDING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("linemix-end".into()).spawn(|| {
+        let quit = std::time::Instant::now();
+        std::thread::sleep(GONE_WITHIN);
+        crate::core::finish_files(FILES_WITHIN);
+        log::error!("still here {} s after it was quit: ended by force", quit.elapsed().as_secs());
+        end_now(1);
+    });
+}
+
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the program is on its way out.
+pub(crate) fn ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
+
+/// End the process where it stands. On the usual way out every library is
+/// told of it first, the graphics driver's and the plugins' too, when their
+/// threads are gone already: programs hang there, and nothing is left to
+/// be saved by then.
+fn end_now(code: u32) -> ! {
+    log::logger().flush();
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    std::process::exit(code as i32)
+}
+
+fn main() {
+    let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+    if !only_copy() {
         return;
     }
 
@@ -241,6 +304,15 @@ fn main() {
             register_restart(true);
         }
     }
+    // Made before the listener starts. The toolkit, as it starts, asks
+    // Windows for the raw mouse and keyboard, and of two that ask in one
+    // program Windows tells only the last: it could have taken the keyboard
+    // from the hotkeys. Nor is there any use for them in the windows, while
+    // the raw mouse wakes them for every movement it makes: given up at once.
+    let events = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build();
+    if let Ok(events) = &events {
+        events.listen_device_events(winit::event_loop::DeviceEvents::Never);
+    }
     let platform_thread = platform::spawn(shared.clone());
 
     let accent = shared.core.lock().config.settings.accent.unwrap_or(theme::DEFAULT_ACCENT);
@@ -261,25 +333,31 @@ fn main() {
         // Every window is drawn on this one thread, one after another: with
         // each waiting for the screen's refresh after its frame, two windows
         // with moving meters wait for each other and stutter. The program
-        // paces its frames itself (about 60 a second while meters move).
+        // paces its frames itself (see `pace`).
         glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         ..Default::default()
     };
-    let result = eframe::run_native("OXO LineMix", options, {
+    let run = |events: winit::event_loop::EventLoop<eframe::UserEvent>| {
         let shared = shared.clone();
         let signals = signals.clone();
-        Box::new(move |cc| Ok(Box::new(ui::Shell::new(cc, shared, signals))))
-    });
-    if let Err(error) = result {
+        let news = signals.clone();
+        let app = eframe::create_native("OXO LineMix", options, Box::new(move |cc| Ok(Box::new(ui::Shell::new(cc, shared, signals)))), &events);
+        events.run_app(&mut pace::Paced::new(app, news))
+    };
+    if let Err(error) = events.and_then(run) {
         log::error!("window error: {error}");
     }
 
+    end_for_certain();
     shared.shutdown();
     let _ = platform_thread.join();
     // The programs given outputs of their own play where Windows plays
     // again: their cables go with this process.
     shared.core.lock().give_programs_back();
     shared.core.lock().save_if_due(true);
+    drop(shared);
+    crate::core::finish_files(GONE_WITHIN + FILES_WITHIN);
+    end_now(0);
 }
 
 #[cfg(test)]

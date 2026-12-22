@@ -17,6 +17,45 @@ BSD 2-Clause License; the driver is signed by Microsoft. The installer carries i
 only if the user agrees; the licence text is in [packaging/usbip-win2-LICENSE.txt](packaging/usbip-win2-LICENSE.txt)
 and is installed next to the program. LineMix itself only runs the driver's command-line client.
 
+## The network voice
+
+"Voice and pitch" can make a voice anew with a neural network. The network is
+[LLVC](https://github.com/KoeAI/LLVC) by Koe AI (Konstantine Sadov, Matthew Hutter, Asara Near, *Low-latency
+Real-time Voice Conversion on CPU*, 2023, [arXiv:2311.00873](https://arxiv.org/abs/2311.00873)). The program
+contains its published weights (the `llvc_nc` checkpoint), rounded to 16 bits, and runs them with code of its
+own, written after LLVC's. LLVC's code and weights are under the MIT License:
+
+```
+MIT License
+
+Copyright (c) 2023 Koe AI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+LLVC was trained on [LibriSpeech](https://www.openslr.org/12), a corpus of read speech prepared by Vassil
+Panayotov with the assistance of Daniel Povey (V. Panayotov, G. Chen, D. Povey, S. Khudanpur, *LibriSpeech: an
+ASR corpus based on public domain audio books*, ICASSP 2015), under the
+[Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/). The
+voice the network speaks with is that of LibriSpeech's speaker 8312; the recordings were converted to it by
+LLVC's authors. No recording of the corpus is in the program.
+
 ## Rust libraries
 
 | Crate | Version | Licence |

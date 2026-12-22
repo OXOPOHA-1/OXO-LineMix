@@ -3,12 +3,14 @@
 //! Plugging in runs an external program and takes a moment, so it happens on
 //! a worker thread; the window only reads the resulting status.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, unbounded};
-use linemix_cable::{CableHost, CableSpec, Insert, InsertFactory, RecordingWatch, attach, defaults};
-use linemix_engine::dsp::{Guard, OverloadNote};
+use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
+use linemix_cable::roles::{Event, Keeper, ROLE_NAMES, Snapshot, roles_in_words};
+use linemix_cable::{CableHost, CableSpec, Insert, InsertFactory, Quality, RecordingWatch, attach, defaults};
+use linemix_engine::dsp::{CHANNELS, GUARD_AHEAD_SECONDS, Guard, OverloadNote, RAMP_SECONDS};
 use linemix_engine::{ChainShared, ChainSpec, ChainState};
 use parking_lot::Mutex;
 
@@ -24,20 +26,26 @@ pub enum CableState {
     Failed(String),
 }
 
-/// A cable that should be plugged in, and the default roles it may keep.
+/// A cable that should be plugged in, and the default roles the user has
+/// given it (`config::Cable::default_roles`): taken when it is plugged in;
+/// for one plugged in already, what the worker has seen since counts.
 type Wanted = (CableSpec, u8);
 
 enum Request {
     /// Make the plugged-in cables match this list.
     Sync(Vec<Wanted>),
-    /// Look again at which default roles the cables hold.
+    /// Windows' devices changed: look again at the cables' default roles.
     Refresh,
+    /// Windows started playing into cable `id`: say in the log who plays.
+    Playing(u32),
 }
 
 #[derive(Default)]
 struct Status {
     states: HashMap<u32, CableState>,
-    /// Default roles each plugged-in cable holds, one bit per role.
+    /// Default roles the user has given each plugged-in cable, one bit per
+    /// role (see `linemix_cable::roles`): what it held when it was plugged
+    /// in, with what the user changed in Windows since.
     roles: HashMap<u32, u8>,
 }
 
@@ -50,21 +58,89 @@ type Chains = Arc<Mutex<HashMap<u32, Arc<ChainShared>>>>;
 struct CableFx {
     shared: Arc<ChainShared>,
     state: ChainState,
-    /// Holds what the effects make below full scale.
+    /// Holds what the effects make below full scale, a millisecond late.
     guard: Guard,
     overload: OverloadNote,
+    /// Whether the guard is in the cable's way. With no effect on, the
+    /// cable passes its sound as it comes, on time; the guard's
+    /// millisecond comes in and goes with the effects, blended over
+    /// `blend_frames` as an effect is, never as a jump in time (a click).
+    guarding: bool,
+    /// Frames left of the blend, and whether the guard is coming in.
+    blend_left: u32,
+    coming: bool,
+    blend_frames: u32,
+    /// The sound as it came to the guard, for the blend; room for a second
+    /// of it, so that the cable's thread never has to ask for memory.
+    before: Vec<f32>,
+}
+
+impl CableFx {
+    fn new(shared: Arc<ChainShared>, rate: u32, place: String) -> Self {
+        let mut state = ChainState::new(rate);
+        state.prepare(&shared);
+        Self {
+            shared,
+            state,
+            guard: Guard::new(rate),
+            overload: OverloadNote::new(place),
+            guarding: false,
+            blend_left: 0,
+            coming: false,
+            blend_frames: ((rate as f32 * RAMP_SECONDS) as u32).max(1),
+            before: Vec::with_capacity(rate as usize * CHANNELS),
+        }
+    }
 }
 
 impl Insert for CableFx {
     fn is_active(&self) -> bool {
-        // The last effect switched off still fades out.
-        self.shared.is_active() || self.state.is_running()
+        // The last effect switched off still fades out, and the guard
+        // blends out after it.
+        self.shared.is_active() || self.state.is_running() || self.guarding
     }
 
     fn process(&mut self, stereo: &mut [f32]) {
+        // The thread is the cable's, which knows nothing of effects dying
+        // away; a few nanoseconds, so asked for each time.
+        linemix_engine::flush_denormals();
+        let wanted = self.shared.is_active() || self.state.is_running();
         self.state.process(&self.shared, stereo);
+        if wanted && (!self.guarding || !self.coming) {
+            if !self.guarding {
+                self.guard.clear();
+            }
+            // In, or back in from half-way out.
+            self.blend_left = if self.guarding { self.blend_frames - self.blend_left } else { self.blend_frames };
+            (self.guarding, self.coming) = (true, true);
+        } else if !wanted && self.guarding && self.coming {
+            self.blend_left = self.blend_frames - self.blend_left;
+            self.coming = false;
+        }
+        let blending = self.blend_left > 0 || !self.coming;
+        if blending && stereo.len() <= self.before.capacity() {
+            self.before.clear();
+            self.before.extend_from_slice(stereo);
+        }
         let loudest = self.guard.run(stereo);
         self.overload.report(loudest);
+        if blending && stereo.len() == self.before.len() {
+            for (frame, dry) in stereo.chunks_exact_mut(CHANNELS).zip(self.before.chunks_exact(CHANNELS)) {
+                if self.blend_left == 0 {
+                    // Out: from here on the sound passes on time.
+                    frame.copy_from_slice(dry);
+                    continue;
+                }
+                let done = 1.0 - self.blend_left as f32 / self.blend_frames as f32;
+                let wet = 0.5 - 0.5 * (std::f32::consts::PI * if self.coming { done } else { 1.0 - done }).cos();
+                frame[0] = dry[0] + (frame[0] - dry[0]) * wet;
+                frame[1] = dry[1] + (frame[1] - dry[1]) * wet;
+                self.blend_left -= 1;
+            }
+        }
+        if !self.coming && self.blend_left == 0 {
+            self.guarding = false;
+        }
     }
 }
 
@@ -108,24 +184,68 @@ impl Cables {
         let (requests, inbox) = unbounded::<Request>();
         let status = Arc::new(Mutex::new(Status::default()));
         let chains = Chains::default();
+        linemix_cable::on_playback(Arc::new({
+            let requests = requests.clone();
+            move |id, on| {
+                if on {
+                    let _ = requests.send(Request::Playing(id));
+                }
+            }
+        }));
         let _ = std::thread::Builder::new().name("linemix-cables".into()).spawn({
             let status = status.clone();
             let chains = chains.clone();
             move || {
-                let mut worker = Worker { host: None, hub_ports: HashMap::new(), status, signals, chains, recording };
-                while let Ok(first) = inbox.recv() {
+                let mut worker = Worker {
+                    host: None,
+                    hub_ports: HashMap::new(),
+                    status,
+                    signals,
+                    chains,
+                    recording,
+                    roles: Roles::default(),
+                    players_said: HashMap::new(),
+                    idle_said: HashSet::new(),
+                };
+                loop {
+                    // While a cable is arriving Windows is looked at on a
+                    // timer too: its endpoints may come minutes late.
+                    let first = match worker.roles.keeper.next_look(Instant::now()) {
+                        Some(wait) => match inbox.recv_timeout(wait) {
+                            Ok(request) => Some(request),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        },
+                        None => match inbox.recv() {
+                            Ok(request) => Some(request),
+                            Err(_) => break,
+                        },
+                    };
                     // Only the latest list matters; a refresh is implied by
                     // every sync.
                     let mut wanted = None;
-                    for request in std::iter::once(first).chain(inbox.try_iter()) {
-                        if let Request::Sync(list) = request {
-                            wanted = Some(list);
+                    let mut playing = Vec::new();
+                    for request in first.into_iter().chain(inbox.try_iter()) {
+                        match request {
+                            Request::Sync(list) => wanted = Some(list),
+                            Request::Refresh => linemix_cable::levels::look_again(),
+                            Request::Playing(id) => {
+                                if !playing.contains(&id) {
+                                    playing.push(id);
+                                }
+                            }
                         }
                     }
                     if let Some(wanted) = wanted {
                         worker.reconcile(wanted);
+                        linemix_cable::levels::look_again();
                     }
-                    worker.note_roles();
+                    for id in playing {
+                        worker.say_who_plays(id);
+                    }
+                    worker.roles.tend();
+                    worker.replug_if_due();
+                    worker.publish_roles();
                 }
                 // The application is exiting: dropping the host unplugs
                 // every cable.
@@ -144,9 +264,11 @@ impl Cables {
         self.chain(id).set(fx);
     }
 
-    /// The delay a cable's effects add as they run.
+    /// The delay a cable's effects add as they run, with the guard's
+    /// millisecond that comes with them.
     pub fn running_latency_ms(&self, id: u32) -> Option<f32> {
-        self.chain(id).running_latency_ms()
+        let chain = self.chain(id);
+        chain.running_latency_ms().map(|ms| if chain.is_active() { ms + GUARD_AHEAD_SECONDS * 1000.0 } else { ms })
     }
 
     /// Read and reset how hard each of a cable's effects works.
@@ -192,7 +314,7 @@ impl Cables {
         let _ = self.requests.send(Request::Sync(wanted));
     }
 
-    /// Windows' audio devices changed; see which roles the cables hold now.
+    /// Windows' audio devices changed; see to the cables' roles now.
     pub fn refresh(&self) {
         let _ = self.requests.send(Request::Refresh);
     }
@@ -201,7 +323,7 @@ impl Cables {
         self.status.lock().states.get(&id).cloned()
     }
 
-    /// Default roles a plugged-in cable holds, once known.
+    /// Default roles the user has given a plugged-in cable, once it is on.
     pub fn roles(&self, id: u32) -> Option<u8> {
         self.status.lock().roles.get(&id).copied()
     }
@@ -215,6 +337,130 @@ struct Worker {
     signals: Arc<Signals>,
     chains: Chains,
     recording: Arc<dyn Fn(u32, bool) + Send + Sync>,
+    roles: Roles,
+    /// What the log last said of who plays into each cable, and when: said
+    /// again only when it changes, or a while later.
+    players_said: HashMap<u32, (String, Instant)>,
+    /// Programs said to have an idle session on a cable, by cable.
+    idle_said: HashSet<(u32, String)>,
+}
+
+/// The default roles of the plugged-in cables: see `linemix_cable::roles`.
+#[derive(Default)]
+struct Roles {
+    keeper: Keeper,
+    /// Each watched cable's name, by serial, for the log.
+    names: HashMap<String, String>,
+    /// Cables whose endpoints came after `attach::plug` returned, by
+    /// serial: their sample format is set when they come.
+    unformatted: HashMap<String, Quality>,
+    /// Give-backs Windows refused, said once each.
+    refused: HashSet<(String, usize, String)>,
+}
+
+/// Who holds each default role in `snapshot`, for the log. The multimedia
+/// role is said to be "the same" when the general one's holder has it.
+fn defaults_in_words(snapshot: &Snapshot) -> String {
+    let id = |slot: usize| snapshot.holders[slot].as_ref().map(|holder| holder.id.as_str());
+    let holder = |slot: usize| id(slot).map_or_else(|| "none".to_owned(), |id| snapshot.describe(id));
+    let multimedia = |general: usize| if id(general + 1) == id(general) { "the same".to_owned() } else { holder(general + 1) };
+    format!(
+        "playback {} (multimedia {}), communications playback {}; recording {} (multimedia {}), communications recording {}",
+        holder(0),
+        multimedia(0),
+        holder(2),
+        holder(3),
+        multimedia(3),
+        holder(5)
+    )
+}
+
+impl Roles {
+    /// Cable `serial` (called `name`) is about to be plugged in; the user
+    /// has given it the roles `keep`.
+    fn plugging(&mut self, serial: &str, name: &str, keep: u8) {
+        // Windows may not be able to tell for a moment, its audio service
+        // starting again for one: it is asked a few times.
+        let look = |attempt| {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            defaults::look()
+        };
+        let before = (0..5).find_map(look).unwrap_or_default();
+        log::info!("cable {name}: plugging in; its roles on record: {}; Windows' defaults: {}", roles_in_words(keep), defaults_in_words(&before));
+        self.keeper.plugging(serial, keep, &before, Instant::now());
+        self.names.insert(serial.to_owned(), name.to_owned());
+    }
+
+    fn forget(&mut self, serial: &str) {
+        self.keeper.forget(serial, Instant::now());
+        self.names.remove(serial);
+        self.unformatted.remove(serial);
+    }
+
+    /// Look at Windows and see to the roles as the keeper decides. Returns
+    /// how many were given back.
+    fn tend(&mut self) -> usize {
+        if self.keeper.is_empty() {
+            return 0;
+        }
+        let Some(now) = defaults::look() else { return 0 };
+        let events = self.keeper.step(now.clone(), Instant::now());
+        let mut given = 0;
+        for event in events {
+            let name = |serial: &str| self.names.get(serial).cloned().unwrap_or_else(|| serial.to_owned());
+            match event {
+                Event::Arrived { serial, after } => {
+                    log::info!("cable {}: its endpoints arrived {:.1} s after it was plugged in; Windows' defaults now: {}", name(&serial), after.as_secs_f32(), defaults_in_words(&now));
+                    if let Some(quality) = self.unformatted.remove(&serial) {
+                        defaults::set_format_of_cable(&serial, quality.rate(), quality.sample_bytes());
+                    }
+                }
+                Event::GiveBack { serial, slot, to, returned } => {
+                    // First the giving, then the words.
+                    let why = || match returned {
+                        true => "it had it before it went away, and is back".to_owned(),
+                        // What was in front: were it a program devices are
+                        // chosen in, it would be one to know (see
+                        // `linemix_cable::choosing`).
+                        false => format!("Windows gave it to the cable as it arrived; in front: {}", linemix_cable::choosing::programs_in_front().join(", ")),
+                    };
+                    match defaults::give_role(&to, slot) {
+                        Ok(()) => {
+                            given += 1;
+                            self.refused.remove(&(serial.clone(), slot, to.clone()));
+                            log::info!("cable {}: {} given back to {} ({})", name(&serial), ROLE_NAMES[slot], now.describe(&to), why());
+                        }
+                        Err(error) => {
+                            if self.refused.insert((serial.clone(), slot, to.clone())) {
+                                log::warn!("cable {}: could not give the {} back to {}: {error}", name(&serial), ROLE_NAMES[slot], now.describe(&to));
+                            }
+                        }
+                    }
+                }
+                Event::Recorded { serial, slot, from } => {
+                    log::info!("cable {}: the user made it the {} in Windows (it was {}); kept from now on", name(&serial), ROLE_NAMES[slot], now.describe(&from));
+                }
+                Event::Dropped { serial, slot, to } => {
+                    log::info!("cable {}: no longer the {} (now {}); no longer kept", name(&serial), ROLE_NAMES[slot], now.describe(&to));
+                }
+                Event::TakenAgain { serial } => {
+                    log::warn!("cable {}: Windows made it a default device again after it was plugged in again; given back, and not plugged in a third time", name(&serial));
+                }
+                Event::Fell { serial, slot, from } => match from {
+                    Some(from) => log::info!(
+                        "cable {}: Windows made it the {} because {} is gone; not kept, given back when that is here again",
+                        name(&serial),
+                        ROLE_NAMES[slot],
+                        now.describe(&from)
+                    ),
+                    None => log::info!("cable {}: Windows made it the {}, with no other device to give it to; not kept", name(&serial), ROLE_NAMES[slot]),
+                },
+            }
+        }
+        given
+    }
 }
 
 impl Worker {
@@ -233,25 +479,153 @@ impl Worker {
         self.signals.repaint();
     }
 
-    /// Record which default roles each plugged-in cable holds.
-    fn note_roles(&self) {
+    /// Say in the log which programs play into cable `id`: Windows started
+    /// playing into it. LineMix's own output to it is one; any other is a
+    /// program that chose the cable, or Windows' default device being it.
+    fn say_who_plays(&mut self, id: u32) {
         let Some(host) = &self.host else { return };
-        let held: Vec<(u32, u8)> = host
+        let Some(cable) = host.list().into_iter().find(|cable| cable.spec.id == id) else { return };
+        let (Some(endpoint), _) = defaults::endpoints_of(&cable.spec.serial()) else { return };
+        let own = std::process::id();
+        let players = linemix_engine::apps::players_on(&endpoint);
+        let program_of = |player: &linemix_engine::apps::Player| {
+            if player.pid == own {
+                "LineMix".to_owned()
+            } else {
+                player.program.as_deref().map_or_else(|| format!("process {}", player.pid), linemix_engine::apps::exe_name)
+            }
+        };
+        let name = cable.spec.name.clone();
+        // Windows keeps a program's session on an endpoint, inactive, after
+        // its stream has closed: no proof of anything. Said once each, apart.
+        for player in players.iter().filter(|player| !player.active && player.pid != own) {
+            let program = program_of(player);
+            if self.idle_said.insert((id, program.clone())) {
+                log::info!("cable {id} \u{ab}{name}\u{bb}: {program} has an idle session on it (not playing into it)");
+            }
+        }
+        // Only a running stream plays into the cable; "silent": running,
+        // with no signal in it just now.
+        let active: Vec<&linemix_engine::apps::Player> = players.iter().filter(|player| player.active).collect();
+        let named: Vec<String> =
+            active.iter().map(|player| format!("{}{}", program_of(player), if player.sounding { "" } else { " (silent)" })).collect();
+        let foreign = active.iter().any(|player| player.pid != own);
+        let said = if foreign {
+            format!("another program plays into it: {}", named.join(", "))
+        } else if named.is_empty() {
+            "no program's stream is seen running on it yet".to_owned()
+        } else {
+            "only LineMix plays into it".to_owned()
+        };
+        // Windows starts and stops playing into a cable in quick runs.
+        let now = Instant::now();
+        if self.players_said.get(&id).is_some_and(|(before, at)| *before == said && now.duration_since(*at) < Duration::from_secs(2)) {
+            return;
+        }
+        self.players_said.insert(id, (said.clone(), now));
+        let serial = cable.spec.serial();
+        // A program running a stream into a cable that is just arriving and
+        // is nobody's default: after the cable was plugged in again, that
+        // program chose the cable itself.
+        let arriving = self.roles.keeper.is_arriving(&serial, now) && self.roles.keeper.keep_of(&serial) == Some(0);
+        match (foreign && arriving, self.roles.keeper.was_replugged(&serial)) {
+            (true, true) => log::warn!("cable {id} \u{ab}{name}\u{bb}: {said}, after it was plugged in again: that program chose the cable itself"),
+            (true, false) => log::info!("cable {id} \u{ab}{name}\u{bb}: {said}, while it is arriving"),
+            _ => log::info!("cable {id} \u{ab}{name}\u{bb}: {said}"),
+        }
+    }
+
+    /// Plug in once more every cable Windows made a default as it arrived
+    /// (see `linemix_cable::roles::Keeper::replug_due`): a program that
+    /// moved onto it in that moment is thrown off it, back to the real
+    /// default device.
+    fn replug_if_due(&mut self) {
+        for serial in self.roles.keeper.replug_due(Instant::now()) {
+            let Some(cable) = self.host.as_ref().and_then(|host| {
+                host.list().into_iter().find(|cable| cable.spec.serial().eq_ignore_ascii_case(&serial) && cable.attached)
+            }) else {
+                // Not plugged in (any more): nothing to undo.
+                self.roles.keeper.replugging(&serial, Instant::now());
+                continue;
+            };
+            let (id, name, quality) = (cable.spec.id, cable.spec.name.clone(), cable.spec.quality);
+            let Some(&hub_port) = self.hub_ports.get(&id) else {
+                self.roles.keeper.replugging(&serial, Instant::now());
+                continue;
+            };
+            log::info!("cable \u{ab}{name}\u{bb}: Windows made it a default device as it arrived; plugged in again so that no program stays on it");
+            // Who is on it now, to be thrown off by this.
+            self.players_said.remove(&id);
+            self.say_who_plays(id);
+            self.players_said.remove(&id);
+            // Being plugged in, as at the start: no error shown meanwhile.
+            self.set(id, Some(CableState::Starting));
+            self.roles.keeper.replugging(&serial, Instant::now());
+            if let Some(host) = &self.host {
+                host.expect_unplug(id);
+            }
+            if let Err(error) = attach::detach(hub_port) {
+                log::warn!("cable \u{ab}{name}\u{bb}: could not unplug it to plug it in again: {error}");
+                self.set(id, Some(CableState::On));
+                continue;
+            }
+            attach::wait_gone(&serial);
+            let Some(host) = &self.host else { return };
+            // The host lets go of the connection a moment after Windows has
+            // let go of the device; it can be plugged in again only then.
+            let free_by = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < free_by && host.list().iter().any(|cable| cable.spec.id == id && cable.attached) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            self.roles.keeper.replugging(&serial, Instant::now());
+            let roles = &mut self.roles;
+            let mut plug = || attach::plug(host.port(), &cable.busid, &serial, quality, || roles.tend());
+            let plugged = plug().or_else(|error| {
+                // Nobody asked for this plugging in, so nobody is there to
+                // try again when Windows was not ready for it.
+                log::warn!("cable {id}: plugging it in again: {error}; once more");
+                std::thread::sleep(Duration::from_secs(2));
+                plug()
+            });
+            match plugged {
+                Ok(plugged) => {
+                    if !plugged.arrived && !self.roles.keeper.has_arrived(&serial) {
+                        self.roles.unformatted.insert(serial.clone(), quality);
+                    }
+                    self.hub_ports.insert(id, plugged.hub_port);
+                    self.set(id, Some(CableState::On));
+                    linemix_cable::levels::look_again();
+                }
+                Err(error) => {
+                    self.roles.forget(&serial);
+                    self.hub_ports.remove(&id);
+                    log::warn!("cable {id}: plugging it in again: {error}");
+                    self.set(id, Some(CableState::Failed(error)));
+                }
+            }
+        }
+    }
+
+    /// Tell which default roles the user has given each plugged-in cable.
+    fn publish_roles(&self) {
+        let Some(host) = &self.host else { return };
+        let kept: Vec<(u32, u8)> = host
             .list()
             .into_iter()
             .filter(|cable| cable.attached)
-            .map(|cable| (cable.spec.id, defaults::held_by(&cable.spec.serial())))
+            .filter_map(|cable| self.roles.keeper.keep_of(&cable.spec.serial()).map(|keep| (cable.spec.id, keep)))
             .collect();
         let mut status = self.status.lock();
-        for (id, roles) in held {
-            // Only for cables that have settled in; one that is still being
-            // plugged in may hold a role Windows is about to lose again.
-            if status.states.get(&id) == Some(&CableState::On) {
-                status.roles.insert(id, roles);
+        let mut changed = false;
+        for (id, roles) in kept {
+            if status.states.get(&id) == Some(&CableState::On) && status.roles.insert(id, roles) != Some(roles) {
+                changed = true;
             }
         }
         drop(status);
-        self.signals.repaint();
+        if changed {
+            self.signals.repaint();
+        }
     }
 
     fn reconcile(&mut self, wanted: Vec<Wanted>) {
@@ -280,6 +654,7 @@ impl Worker {
         for cable in host.list() {
             if !wanted.iter().any(|(spec, _)| *spec == cable.spec) {
                 host.remove(cable.spec.id);
+                self.roles.forget(&cable.spec.serial());
                 self.hub_ports.remove(&cable.spec.id);
                 self.set(cable.spec.id, None);
                 if cable.attached {
@@ -296,11 +671,7 @@ impl Worker {
             // The cable runs its effect chain on whatever passes through.
             let shared = self.chains.lock().entry(id).or_default().clone();
             let place = format!("cable {name}");
-            let factory: InsertFactory = Arc::new(move |rate| {
-                let mut state = ChainState::new(rate);
-                state.prepare(&shared);
-                Box::new(CableFx { shared: shared.clone(), state, guard: Guard::new(rate), overload: OverloadNote::new(place.clone()) })
-            });
+            let factory: InsertFactory = Arc::new(move |rate| Box::new(CableFx::new(shared.clone(), rate, place.clone())));
             host.set_insert(id, Some(factory));
             let recording = self.recording.clone();
             let watch: RecordingWatch = Arc::new(move |on| recording(id, on));
@@ -316,16 +687,95 @@ impl Worker {
                 continue;
             }
             self.set(id, Some(CableState::Starting));
-            match attach::plug(host.port(), &busid, &serial, quality, keep) {
-                Ok(port) => {
-                    self.hub_ports.insert(id, port);
+            // Quit and started again at once, the program may be here before
+            // Windows has let go of the cables the copy before this one had.
+            attach::wait_gone(&serial);
+            self.roles.plugging(&serial, &name, keep);
+            let roles = &mut self.roles;
+            match attach::plug(host.port(), &busid, &serial, quality, || roles.tend()) {
+                Ok(plugged) => {
+                    if plugged.arrived {
+                        // Its format is set already.
+                    } else if roles.keeper.has_arrived(&serial) {
+                        // Seen by the last look only.
+                        attach::set_format(&serial, quality, || roles.tend());
+                    } else {
+                        roles.unformatted.insert(serial.clone(), quality);
+                        log::info!(
+                            "cable {name}: its endpoints are not there 10 s after it was plugged in (Windows may be installing its driver); its default roles are watched until they come"
+                        );
+                    }
+                    self.hub_ports.insert(id, plugged.hub_port);
                     self.set(id, Some(CableState::On));
+                    // Now, not when the last of them is in: a program may
+                    // turn it down at once.
+                    linemix_cable::levels::look_again();
                 }
                 Err(error) => {
+                    self.roles.forget(&serial);
                     log::warn!("cable {id}: {error}");
                     self.set(id, Some(CableState::Failed(error)));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cable's sound through its insert as the cable runs it: packets of
+    /// 1 ms, through the insert only while it says it is active.
+    #[test]
+    fn the_guard_comes_into_a_cable_and_goes_without_a_jump_in_time() {
+        let rate = 48_000u32;
+        let shared = Arc::new(ChainShared::new());
+        let mut fx = CableFx::new(shared.clone(), rate, "cable test".into());
+        let delay = Guard::new(rate).delay_frames();
+        let on: ChainSpec = serde_json::from_value(serde_json::json!({
+            "slots": [{ "id": 1, "enabled": true, "effect": { "type": "eq", "enabled": true, "preamp_db": 0.0, "bands": [] } }]
+        }))
+        .unwrap();
+        let off = ChainSpec::default();
+        let frames = rate as usize;
+        let input: Vec<f32> = (0..frames)
+            .flat_map(|n| {
+                let v = 0.5 * (std::f32::consts::TAU * 440.0 * n as f32 / rate as f32).sin();
+                [v, -v]
+            })
+            .collect();
+        let packet = rate as usize / 1000;
+        let run = |fx: &mut CableFx| {
+            let mut output = input.clone();
+            for (n, chunk) in output.chunks_mut(packet * CHANNELS).enumerate() {
+                match n {
+                    100 => shared.set(&on),
+                    300 => shared.set(&off),
+                    _ => {}
+                }
+                if fx.is_active() {
+                    fx.process(chunk);
+                }
+            }
+            output
+        };
+        let largest =
+            |output: &[f32]| output.chunks_exact(CHANNELS).collect::<Vec<_>>().windows(2).fold(0.0f32, |m, w| m.max((w[1][0] - w[0][0]).abs()));
+        let output = run(&mut fx);
+        // No step larger than the sine's own: no jump in time either way.
+        let own = 0.5 * std::f32::consts::TAU * 440.0 / rate as f32;
+        assert!(largest(&output) < own * 1.05, "a step of {} against the sine's own {own}", largest(&output));
+        // Without the blend the millisecond would come and go as a jump.
+        let mut abrupt = CableFx::new(shared.clone(), rate, "cable test".into());
+        abrupt.blend_frames = 1;
+        assert!(largest(&run(&mut abrupt)) > own * 5.0);
+        // In: the sound a millisecond late; out again: on time, bit for bit.
+        let at = |ms: usize| ms * packet * CHANNELS;
+        for i in (at(150)..at(290)).step_by(CHANNELS) {
+            assert!((output[i] - input[i - delay * CHANNELS]).abs() < 1e-5, "frame {}", i / CHANNELS);
+        }
+        assert!(!fx.is_active());
+        assert_eq!(output[at(350)..], input[at(350)..]);
     }
 }

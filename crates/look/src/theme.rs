@@ -167,6 +167,13 @@ pub fn apply(ctx: &egui::Context, theme: Theme, accent: [u8; 3]) {
     if changed || !STYLED.with(|styled| styled.replace(true)) {
         install_style(ctx);
     }
+    // A box being typed in is left when the mouse goes down elsewhere, not
+    // when it comes up again: what was typed is taken before the click on
+    // something else (another preset, version B) does its work.
+    let left_on_press = egui::SurrenderFocusOn::Presses;
+    if ctx.options(|options| options.input_options.surrender_focus_on) != left_on_press {
+        ctx.options_mut(|options| options.input_options.surrender_focus_on = left_on_press);
+    }
 }
 
 /// How long the pointer rests on a control before its hint appears.

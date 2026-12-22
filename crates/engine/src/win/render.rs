@@ -251,6 +251,7 @@ fn run(
                     feed.restart();
                 }
                 chain.clear();
+                guard.clear();
                 let woken = match unsafe { open(endpoint) } {
                     Ok(woken) if woken.format.rate == rate => woken,
                     // The device was set to another rate meanwhile: the
@@ -303,13 +304,19 @@ fn run(
     }
     // The lines into it are no longer held back by its sleep.
     shared.demand.set_asleep(false);
+    match stopped_by_owner {
+        true => log::info!("render {endpoint} closed: no longer wanted"),
+        false => log::info!("render {endpoint} closed: it ended (opened again if still wanted)"),
+    }
     stopped_by_owner
 }
 
 /// How long nobody has to record from a cable before the output into it
-/// sleeps: a program that stops and starts again at once (one voice
-/// message after another) finds it awake.
-const SLEEP_AFTER: Duration = Duration::from_secs(3);
+/// sleeps. A program that stops and starts again (one take after another, one
+/// voice message after another) finds it awake, and with it the microphone,
+/// which takes a quarter of a second to start: the first word of every take
+/// was at its mercy when this was three seconds.
+const SLEEP_AFTER: Duration = Duration::from_secs(60);
 
 /// The render thread's working memory.
 struct Mixer<'a> {
@@ -368,7 +375,8 @@ unsafe fn fill(
         state.gain.set(shared.gain.get());
         state.gain.apply(mix);
         // The meter shows the sound as it was made, past full scale too, so
-        // that an overload is seen; the device gets it held below.
+        // that an overload is seen; the device gets it held below, a
+        // millisecond later (see `Guard`).
         let loudest = state.guard.run(mix);
         if crate::tap::on() {
             crate::tap::record("9-output", mix, stream.format.rate);
@@ -383,8 +391,10 @@ unsafe fn fill(
 
         format::encode_from_stereo(&stream.format, mix, data);
         stream.render.ReleaseBuffer(frames as u32, 0)?;
-        // What the device holds now: the delay it adds.
-        shared.health.set_latency((padding as usize + frames) as f32 / stream.format.rate as f32 * 1000.0);
+        // What the device holds now and what the guard holds back: the
+        // delay this output adds.
+        let held = padding as usize + frames + state.guard.delay_frames();
+        shared.health.set_latency(held as f32 / stream.format.rate as f32 * 1000.0);
         shared.health.flowing();
         Ok(dry)
     }

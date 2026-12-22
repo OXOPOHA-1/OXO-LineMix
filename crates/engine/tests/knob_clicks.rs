@@ -115,11 +115,16 @@ fn effects() -> Vec<(&'static str, Value)> {
         ("echo", serde_json::json!({ "type": "echo", "wet_db": -6.0, "dry_db": 0.0, "taps": [ { "time_ms": 120.0, "feedback": 0.4, "level_db": -3.0 } ] })),
         ("delay", serde_json::json!({ "type": "delay" })),
         ("limiter", serde_json::json!({ "type": "limiter", "ceiling_db": -6.0 })),
+        // Nothing to turn: the survey finds no knob, and so no click.
+        ("meter", serde_json::json!({ "type": "meter" })),
         ("denoise", serde_json::json!({ "type": "denoise" })),
         ("declick", serde_json::json!({ "type": "declick" })),
         ("stereo", serde_json::json!({ "type": "stereo", "width": 1.5, "balance": 0.2 })),
+        ("stereo bass", serde_json::json!({ "type": "stereo", "width": 1.5, "mono_below_hz": 120.0, "mono_safe": true })),
         ("pitch", serde_json::json!({ "type": "pitch", "semitones": -4.0 })),
         ("voice", serde_json::json!({ "type": "voice", "character": "woman" })),
+        // Its knobs are the other way's: turned, they must do nothing at all.
+        ("voice network", serde_json::json!({ "type": "voice", "way": "network", "character": "woman" })),
         ("spectral", serde_json::json!({ "type": "spectral" })),
         ("amp clean", serde_json::json!({ "type": "amp", "channel": "clean" })),
         ("amp", serde_json::json!({"type": "amp", "pedal": true})),
@@ -130,6 +135,7 @@ fn effects() -> Vec<(&'static str, Value)> {
         ("ensemble", serde_json::json!({ "type": "modulation", "mode": "ensemble" })),
         ("tremolo", serde_json::json!({ "type": "modulation", "mode": "tremolo" })),
         ("reverb", serde_json::json!({ "type": "reverb", "dry_db": -2.0 })),
+        ("tape", serde_json::json!({ "type": "tape", "drive": 0.7, "mix": 0.8 })),
     ]
 }
 
@@ -168,6 +174,13 @@ fn clicks(name: &str) -> Vec<String> {
         }
     } else {
         knobs(&full, &mut Vec::new(), &mut turns);
+    }
+    if full["type"] == "voice" {
+        // The way the voice is changed: the other one comes in later than
+        // this survey looks (see the voice's own test), but nothing may
+        // leap at once either.
+        let other = if full["way"] == "network" { "shift" } else { "network" };
+        turns.push((vec!["way".to_owned()], Value::from(other)));
     }
     if name == "amp" {
         // The amp also fades switches that change the signal path while a note rings.
@@ -212,6 +225,49 @@ fn clicks(name: &str) -> Vec<String> {
     found
 }
 
+/// Comparing a chain (hearing its input at its output's loudness) switched
+/// on and off while a tone plays: the switch crossfades, so the difference
+/// it makes grows and goes without a leap. The chain has bass cut, a lift
+/// and a limiter that looks ahead, so the two takes differ in level, colour
+/// and time.
+#[test]
+fn comparing_a_chain_comes_in_and_goes_without_a_click() {
+    let spec: ChainSpec = serde_json::from_value(serde_json::json!({ "slots": [
+        { "id": 1, "enabled": true, "effect": { "type": "eq", "enabled": true, "preamp_db": 4.0,
+            "bands": [ { "kind": "low_shelf", "freq": 250.0, "gain_db": -9.0, "q": 0.7 } ] } },
+        { "id": 2, "enabled": true, "effect": { "type": "limiter", "ceiling_db": -3.0, "lookahead_ms": 3.0 } }
+    ] }))
+    .unwrap();
+    let input = tone(RATE as usize * 8 / 10 + BLOCK);
+    let before = 60;
+    let from = before * BLOCK;
+    let play = |first: bool, second: bool| {
+        let shared = ChainShared::new();
+        shared.set(&spec);
+        let mut state = ChainState::new(RATE);
+        state.prepare(&shared);
+        let mut out = input.clone();
+        for (index, block) in out.chunks_mut(BLOCK * 2).enumerate() {
+            // The chain's window is open the whole time.
+            shared.watch_compare();
+            shared.set_comparing(if index < before { first } else { second });
+            state.process(&shared, block);
+        }
+        out
+    };
+    let mut found = Vec::new();
+    for (first, second) in [(false, true), (true, false)] {
+        let (still, moved) = (play(first, first), play(first, second));
+        let difference: Vec<f32> = (from..from + BLOCK * 20).map(|n| moved[n * 2] - still[n * 2]).collect();
+        let leap = |part: &[f32], first: bool| part.windows(2).fold(if first { part[0].abs() } else { 0.0f32 }, |most, pair| most.max((pair[1] - pair[0]).abs()));
+        let (at_turn, settled) = (leap(&difference[..BLOCK], true), leap(&difference[BLOCK * 15..], false));
+        if at_turn > CLICK && at_turn > 2.0 * settled {
+            found.push(format!("compare {first} -> {second}: leap at the turn {at_turn:.4}, settled {settled:.4}"));
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
 macro_rules! no_clicks {
     ($($test:ident: $name:literal),* $(,)?) => {
         $(
@@ -241,11 +297,14 @@ no_clicks! {
     echo: "echo",
     delay: "delay",
     limiter: "limiter",
+    meter: "meter",
     denoise: "denoise",
     declick: "declick",
     stereo: "stereo",
+    stereo_bass: "stereo bass",
     pitch: "pitch",
     voice: "voice",
+    voice_network: "voice network",
     spectral: "spectral",
     amp: "amp",
     amp_clean: "amp clean",
@@ -259,4 +318,5 @@ no_clicks! {
     ensemble: "ensemble",
     tremolo: "tremolo",
     reverb: "reverb",
+    tape: "tape",
 }

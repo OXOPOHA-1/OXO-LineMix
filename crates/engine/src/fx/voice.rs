@@ -7,23 +7,30 @@
 //! its formants (those ringings) sit higher too, though by much less than
 //! the pitch. Raise both together and the voice turns into a cartoon. So
 //! the pitch and the formants are moved apart (see `psola`): a woman's
-//! voice here is six semitones up with the formants up by about a sixth, a
-//! man's five down with the formants a sixth lower, and so on.
+//! voice here is ten semitones up with the formants up by a little over a
+//! fifth, a man's five down with the formants a seventh lower, and so on.
 //!
 //! The other characters add simple parts: a fixed pitch (a robot speaks on
 //! one note), the voice multiplied by a slow tone (the ring modulation
 //! behind a robot's buzz), a short metallic echo, a wobble of the level,
-//! gentle overdrive, and a few equaliser filters for the tone. "Amount" mixes
-//! the character with the voice as it was; the pitch and the formants can be
-//! moved further by hand.
+//! gentle overdrive, and a few equaliser filters for the tone. "Amount" is
+//! how far of the way to the character the voice goes; the pitch and the
+//! formants can be moved further by hand. (Which voice is chosen, and what
+//! was set for the others, is in `voice_choice`.)
 //!
 //! The method is classical signal processing, written for this project.
+//!
+//! There is a second way, beside all this and instead of it: a small neural
+//! network that says what is said in another person's voice (see
+//! `voice_net` and [`VoiceWay`]).
 
 use serde::{Deserialize, Serialize};
 
 use super::eq::{self, Band, BandKind, Coefficients};
 use super::pitch::{MAX_SEMITONES, PitchSpec, PitchUnit};
 use super::psola::Psola;
+use super::voice_choice::TunedVoices;
+use super::voice_net::{self, NetVoice};
 use super::{Effect, Processor};
 use crate::dsp::CHANNELS;
 
@@ -31,8 +38,10 @@ use crate::dsp::CHANNELS;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceCharacter {
-    /// No character: only plain pitch, if any.
+    /// No character: only plain pitch, if any. (Settings saved with the
+    /// "model" character, a trial that was taken out, open as this.)
     #[default]
+    #[serde(alias = "model")]
     NoCharacter,
     /// One's own: the pitch and the timbre set by hand.
     Own,
@@ -47,6 +56,23 @@ pub enum VoiceCharacter {
     /// The low, rough voice of an old prank call.
     #[serde(alias = "demon")]
     Anonymous,
+}
+
+/// Which way the voice is changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceWay {
+    /// The voice there is, moved: its pitch and its formants, and all the
+    /// other knobs of [`VoiceSpec`].
+    #[default]
+    Shift,
+    /// The voice made anew by a neural network, a woman's, on the
+    /// speaker's own tune. None of the other knobs has a say in it.
+    Network,
+}
+
+impl VoiceWay {
+    pub const ALL: [Self; 2] = [Self::Shift, Self::Network];
 }
 
 /// How a character is made.
@@ -195,9 +221,17 @@ const TUNE_STEPS: [f32; 3] = [2.5, 3.5, 4.5];
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceSpec {
+    /// Which way the voice is changed. With the network, everything below
+    /// is left alone, but kept: back at [`VoiceWay::Shift`] it is all as it
+    /// was set.
+    pub way: VoiceWay,
     pub character: VoiceCharacter,
-    /// How much of the character is heard, 0 to 1; the rest is the voice
-    /// as it was.
+    /// How far the voice is changed, 0 to 1: its pitch and formants are
+    /// moved that much of the way (a robot's one note held that much of
+    /// the way), and that much of the character's tone is laid on. Never by
+    /// mixing in the voice as it was: under a voice moved in pitch that was
+    /// heard as the speaker's real voice in the background (at 0.9, 19 dB
+    /// under it). At 0 the voice passes as it was.
     pub amount: f32,
     /// The pitch moved further by hand, semitones.
     pub shift: f32,
@@ -221,11 +255,15 @@ pub struct VoiceSpec {
     /// How fast the voice gets to the note, ms: 0 at once (the hard, robotic
     /// sound), more for a softer touch.
     pub tune_speed_ms: f32,
+    /// What was set by hand for the voices not chosen now (see
+    /// [`VoiceSpec::choose`]). The sound does not depend on it.
+    #[serde(skip_serializing_if = "TunedVoices::is_empty")]
+    pub tuned: TunedVoices,
 }
 
 impl Default for VoiceSpec {
     fn default() -> Self {
-        Self { character: VoiceCharacter::NoCharacter, amount: 1.0, shift: 0.0, formant: 0.0, pitch: 0.0, tune: 0.0, tune_key: -1, tune_minor: false, tune_speed_ms: 20.0 }
+        Self { way: VoiceWay::Shift, character: VoiceCharacter::NoCharacter, amount: 1.0, shift: 0.0, formant: 0.0, pitch: 0.0, tune: 0.0, tune_key: -1, tune_minor: false, tune_speed_ms: 20.0, tuned: TunedVoices::default() }
     }
 }
 
@@ -238,7 +276,7 @@ impl VoiceSpec {
         let tune = if self.tune.is_finite() { self.tune.clamp(0.0, MAX_TUNE) } else { 0.0 };
         let tune_key = if (0..12).contains(&self.tune_key) { self.tune_key } else { -1 };
         let tune_speed_ms = if self.tune_speed_ms.is_finite() { self.tune_speed_ms.clamp(0.0, MAX_TUNE_SPEED_MS) } else { 20.0 };
-        Self { character: self.character, amount, shift, formant, pitch, tune, tune_key, tune_minor: self.tune_minor, tune_speed_ms }
+        Self { way: self.way, character: self.character, amount, shift, formant, pitch, tune, tune_key, tune_minor: self.tune_minor, tune_speed_ms, tuned: self.tuned }
     }
 
     /// How far of the way to the note autotune pulls (0 to 1), and how long
@@ -256,7 +294,7 @@ impl VoiceSpec {
     }
 
     /// The notes autotune pulls to: a bit for each of the twelve, C first.
-    fn tune_notes(&self) -> u16 {
+    pub fn tune_notes(&self) -> u16 {
         let spec = self.sanitised();
         // How far past 2 the strength is: 0 the key's notes, then the
         // pentatonic, the chord, the root and fifth.
@@ -282,13 +320,16 @@ impl VoiceSpec {
 
     /// Whether plain pitch is moved.
     fn pitched(&self) -> bool {
-        self.sanitised().pitch != 0.0
+        self.way == VoiceWay::Shift && self.sanitised().pitch != 0.0
     }
 
     /// Whether the voice itself is reworked (pitch, formants, one note):
     /// that holds it back by the reworking's delay.
     fn reworks(&self) -> bool {
         let spec = self.sanitised();
+        if spec.way == VoiceWay::Network {
+            return false;
+        }
         if spec.character == VoiceCharacter::NoCharacter {
             return spec.tune > 0.0;
         }
@@ -297,8 +338,11 @@ impl VoiceSpec {
     }
 
     /// The delay, ms: the reworking's, which is a lowest voice's period and a
-    /// little more.
+    /// little more, or the network's.
     pub fn latency_ms(&self) -> f32 {
+        if self.way == VoiceWay::Network {
+            return voice_net::LATENCY_MS;
+        }
         let pitch = if self.pitched() { PITCH_WINDOW_MS / 2.0 } else { 0.0 };
         let character = if self.reworks() { super::psola::LATENCY_SECONDS * 1000.0 } else { 0.0 };
         pitch + character
@@ -332,7 +376,8 @@ impl Filter {
 /// The most filters a character's tone is made of.
 const MOST_FILTERS: usize = 5;
 
-pub(crate) struct VoiceUnit {
+/// The voice changed by moving it ([`VoiceWay::Shift`]).
+struct Shifted {
     rate: u32,
     spec: VoiceSpec,
     recipe: Recipe,
@@ -366,9 +411,8 @@ pub(crate) struct VoiceUnit {
     awake: [bool; 3],
 }
 
-impl VoiceUnit {
-    pub(crate) fn new(rate: u32) -> Self {
-        let rate = rate.max(8000);
+impl Shifted {
+    fn new(rate: u32) -> Self {
         let reworked = Psola::new(rate);
         let plain = PitchUnit::new(rate);
         let mut widest = plain;
@@ -403,13 +447,21 @@ impl VoiceUnit {
         self.spec = *spec;
         let spec = spec.sanitised();
         let recipe = spec.character.recipe();
-        let pitch = 2f32.powf((recipe.semitones + spec.shift) / 12.0);
-        let formant = recipe.formant * (1.0 + spec.formant);
+        // "Amount" is how far the voice goes (see `VoiceSpec::amount`); at
+        // 1 every number here is the character's own.
+        let amount = spec.amount;
+        // Without a character what was set by hand for one has no say:
+        // nothing in the window shows it.
+        let (shift, by_hand) = if spec.character == VoiceCharacter::NoCharacter { (0.0, 0.0) } else { (spec.shift, spec.formant) };
+        let pitch = 2f32.powf((recipe.semitones + shift) * amount / 12.0);
+        let formant = (recipe.formant * (1.0 + by_hand)).powf(amount);
         self.reworked.set(pitch, formant, recipe.monotone);
-        self.reworked.shape(recipe.evening, recipe.interpolate, recipe.floor, recipe.floor_strength, recipe.hold);
+        self.reworked.hold_note(amount);
+        self.reworked.shape(recipe.evening * amount, recipe.interpolate, recipe.floor, recipe.floor_strength * amount, recipe.hold);
         self.below.set(pitch * 2f32.powf(-recipe.below / 12.0), formant * 0.9, 0.0);
         let notes = if spec.tune > 0.0 { spec.tune_notes() } else { 0 };
         let (share, speed) = spec.tune_pull();
+        let share = share * amount;
         self.reworked.tune(share, notes, speed);
         self.below.tune(share, notes, speed);
         let hardness = spec.tune_hardness();
@@ -420,7 +472,7 @@ impl VoiceUnit {
             self.filters_for = Some(spec.character);
         }
         self.recipe = recipe;
-        self.plain.apply(&Effect::Pitch(PitchSpec { semitones: spec.pitch, mix: 1.0, window_ms: PITCH_WINDOW_MS }));
+        self.plain.apply(&Effect::Pitch(PitchSpec { semitones: spec.pitch * amount, mix: 1.0, window_ms: PITCH_WINDOW_MS }));
     }
 
     /// Frames the voice is held back by: plain pitch's and the character's.
@@ -429,15 +481,11 @@ impl VoiceUnit {
         let character = if self.spec.reworks() { self.reworked.latency() } else { 0 };
         pitch + character
     }
-}
 
-impl Processor for VoiceUnit {
-    fn apply(&mut self, effect: &Effect) {
-        if let Effect::Voice(spec) = effect
-            && *spec != self.spec
-        {
-            self.configure(spec);
-        }
+    /// Begin again from silence, with the amount set there at once.
+    fn start(&mut self) {
+        self.clear();
+        self.amount_now = f32::NAN;
     }
 
     fn run(&mut self, stereo: &mut [f32]) {
@@ -476,12 +524,24 @@ impl Processor for VoiceUnit {
         let echo_back = ((recipe.echo * rate) as usize).clamp(1, echo_len - 1);
         let dry_len = self.dry[0].len();
         let frames = (stereo.len() / CHANNELS).max(1);
+        let asked = spec.amount;
         if !self.amount_now.is_finite() {
-            self.amount_now = spec.amount;
+            self.amount_now = asked;
         }
-        let amount_step = (spec.amount - self.amount_now) / frames as f32;
+        let amount_step = (asked - self.amount_now) / frames as f32;
+        // At no amount the voice passes as it was, held back; coming from
+        // or going to it, the two are crossed over a block (the voice moved
+        // by nothing yet is all but the voice as it was).
+        let (from_dry, to_dry) = (self.amount_now <= 0.0, asked <= 0.0);
         for (index, frame) in stereo.chunks_exact_mut(CHANNELS).enumerate() {
             let amount = self.amount_now + amount_step * (index + 1) as f32;
+            let along = (index + 1) as f32 / frames as f32;
+            let changed = match (from_dry, to_dry) {
+                (true, true) => 0.0,
+                (true, false) => along,
+                (false, true) => 1.0 - along,
+                (false, false) => 1.0,
+            };
             let ring = (std::f32::consts::TAU * self.ring_phase).sin();
             let wobble = 1.0 - recipe.wobble_depth * (0.5 + 0.5 * (std::f32::consts::TAU * self.wobble_phase).sin());
             for (channel, sample) in frame.iter_mut().enumerate() {
@@ -493,7 +553,10 @@ impl Processor for VoiceUnit {
                 } else {
                     *sample
                 };
-                let mut wet = self.moved[index * CHANNELS + channel];
+                // The voice moved, before the character's tone: what less
+                // than the whole amount leaves more of.
+                let moved = self.moved[index * CHANNELS + channel];
+                let mut wet = moved;
                 if layered {
                     wet = 0.8 * wet + recipe.below_level * self.lower[index * CHANNELS + channel];
                 }
@@ -514,14 +577,14 @@ impl Processor for VoiceUnit {
                     wet = (wet * recipe.drive).tanh() / recipe.drive.tanh();
                 }
                 wet *= wobble * recipe.makeup;
-                *sample = dry * (1.0 - amount) + wet * amount;
+                *sample = dry * (1.0 - changed) + (moved * (1.0 - amount) + wet * amount) * changed;
             }
             self.dry_at = (self.dry_at + 1) % dry_len;
             self.echo_at = (self.echo_at + 1) % echo_len;
             self.ring_phase = (self.ring_phase + recipe.ring_hz / rate).fract();
             self.wobble_phase = (self.wobble_phase + recipe.wobble_hz / rate).fract();
         }
-        self.amount_now = spec.amount;
+        self.amount_now = asked;
     }
 
     fn clear(&mut self) {
@@ -536,9 +599,136 @@ impl Processor for VoiceUnit {
             line.fill(0.0);
         }
     }
+}
+
+/// How long the sound takes to go over from one way to the other.
+const CROSS_SECONDS: f32 = 0.02;
+
+/// The voice changer: either way, and the going over from one to the other.
+///
+/// The two hold the voice back by different times, and each begins with
+/// nothing. So the way left plays on until the other has something to say,
+/// and only then the sound crosses over: no hole and no click.
+pub(crate) struct VoiceUnit {
+    spec: VoiceSpec,
+    shifted: Shifted,
+    network: NetVoice,
+    /// Frames until the crossing begins, and until it ends (none left of
+    /// either: only the way asked for runs), and how long one is.
+    waiting: usize,
+    crossing: usize,
+    cross: usize,
+    /// The way being left, while they cross.
+    left: Vec<f32>,
+    /// Whether any sound went through: before that there is nothing to
+    /// cross over from.
+    ran: bool,
+}
+
+impl VoiceUnit {
+    pub(crate) fn new(rate: u32) -> Self {
+        let rate = rate.max(8000);
+        Self {
+            spec: VoiceSpec::default(),
+            shifted: Shifted::new(rate),
+            network: NetVoice::new(rate),
+            waiting: 0,
+            crossing: 0,
+            cross: ((rate as f32 * CROSS_SECONDS) as usize).max(1),
+            left: Vec::with_capacity(rate as usize / 5 * CHANNELS),
+            ran: false,
+        }
+    }
+
+    /// Go over to the way in `self.spec` from the other one.
+    fn turn(&mut self) {
+        if !self.ran {
+            return;
+        }
+        if self.waiting > 0 {
+            // Turned back before the other was heard at all.
+            (self.waiting, self.crossing) = (0, 0);
+        } else if self.crossing > 0 {
+            // Turned back halfway: from where it is.
+            self.crossing = self.cross - self.crossing;
+        } else {
+            match self.spec.way {
+                VoiceWay::Shift => self.shifted.start(),
+                VoiceWay::Network => self.network.clear(),
+            }
+            self.waiting = self.latency();
+            self.crossing = self.cross;
+        }
+    }
+
+    fn run_way(&mut self, way: VoiceWay, stereo: &mut [f32]) {
+        match way {
+            VoiceWay::Shift => self.shifted.run(stereo),
+            VoiceWay::Network => self.network.run(stereo),
+        }
+    }
+}
+
+impl Processor for VoiceUnit {
+    fn apply(&mut self, effect: &Effect) {
+        if let Effect::Voice(spec) = effect
+            && *spec != self.spec
+        {
+            let turned = spec.way != self.spec.way;
+            self.spec = *spec;
+            // With the network on, the knobs of the other way wait: it may
+            // still be heard, on its way out.
+            if spec.way == VoiceWay::Shift {
+                self.shifted.configure(spec);
+            }
+            if turned {
+                self.turn();
+            }
+        }
+    }
+
+    fn run(&mut self, stereo: &mut [f32]) {
+        self.ran = true;
+        if self.crossing == 0 {
+            return self.run_way(self.spec.way, stereo);
+        }
+        let leaving = match self.spec.way {
+            VoiceWay::Shift => VoiceWay::Network,
+            VoiceWay::Network => VoiceWay::Shift,
+        };
+        let mut left = std::mem::take(&mut self.left);
+        left.clear();
+        left.extend_from_slice(stereo);
+        self.run_way(leaving, &mut left);
+        self.run_way(self.spec.way, stereo);
+        for (frame, left) in stereo.chunks_exact_mut(CHANNELS).zip(left.chunks_exact(CHANNELS)) {
+            if self.waiting > 0 {
+                self.waiting -= 1;
+                frame.copy_from_slice(left);
+                continue;
+            }
+            self.crossing = self.crossing.saturating_sub(1);
+            // The two are different sounds: their powers add up to one.
+            let along = std::f32::consts::FRAC_PI_2 * (1.0 - self.crossing as f32 / self.cross as f32);
+            let (come, go) = along.sin_cos();
+            for (value, left) in frame.iter_mut().zip(left) {
+                *value = *value * come + left * go;
+            }
+        }
+        self.left = left;
+    }
+
+    fn clear(&mut self) {
+        self.shifted.clear();
+        self.network.clear();
+        (self.waiting, self.crossing) = (0, 0);
+    }
 
     fn latency(&self) -> usize {
-        self.delay()
+        match self.spec.way {
+            VoiceWay::Shift => self.shifted.delay(),
+            VoiceWay::Network => self.network.latency(),
+        }
     }
 }
 
@@ -668,6 +858,107 @@ mod tests {
         }
     }
 
+    /// The pitch of the voice in the middle of `audio`, Hz.
+    fn pitch_of(audio: &[f32], rate: u32) -> f32 {
+        let mono: Vec<f32> = audio.chunks_exact(CHANNELS).map(|frame| frame[0]).collect();
+        let part = &mono[mono.len() / 2..mono.len() / 2 + rate as usize / 5];
+        let score = |lag: usize| -> f32 {
+            let (mut c, mut a, mut b) = (0.0f32, 0.0f32, 0.0f32);
+            for i in lag..part.len() {
+                c += part[i] * part[i - lag];
+                a += part[i] * part[i];
+                b += part[i - lag] * part[i - lag];
+            }
+            c / (a * b).sqrt().max(1e-12)
+        };
+        let scores: Vec<(usize, f32)> = ((rate as usize / 600)..(rate as usize / 60)).map(|lag| (lag, score(lag))).collect();
+        let best = scores.iter().map(|(_, s)| *s).fold(0.0f32, f32::max);
+        rate as f32 / scores.iter().find(|(_, s)| *s >= 0.97 * best).unwrap().0 as f32
+    }
+
+    /// How strong a tone of `hz` is in the second half of `audio`.
+    fn tone_in(audio: &[f32], rate: u32, hz: f32) -> f32 {
+        let mono: Vec<f32> = audio.chunks_exact(CHANNELS).map(|frame| frame[0]).collect();
+        let part = &mono[mono.len() / 2..];
+        let (mut sin, mut cos) = (0.0f64, 0.0f64);
+        for (n, v) in part.iter().enumerate() {
+            let phase = std::f64::consts::TAU * f64::from(hz) * n as f64 / f64::from(rate);
+            sin += f64::from(*v) * phase.sin();
+            cos += f64::from(*v) * phase.cos();
+        }
+        (2.0 * (sin * sin + cos * cos).sqrt() / part.len() as f64) as f32
+    }
+
+    #[test]
+    fn less_amount_moves_the_voice_less_and_mixes_none_of_it_in() {
+        // A man's voice is five semitones down; at half the amount, two and
+        // a half, and at nine tenths nothing of the voice as it was is left
+        // under it. (Mixed in, as "Amount" was, the speaker's own voice was
+        // heard behind the changed one: a tenth of it, 19 dB under.)
+        let rate = 48_000;
+        let input = voice(rate, 2.0);
+        let run = |amount: f32| {
+            let mut unit = VoiceUnit::new(rate);
+            unit.apply(&Effect::Voice(VoiceSpec { character: VoiceCharacter::Man, amount, ..VoiceSpec::default() }));
+            let mut audio = input.clone();
+            for block in audio.chunks_mut(480 * CHANNELS) {
+                unit.run(block);
+            }
+            audio
+        };
+        let semitones = |audio: &[f32]| 12.0 * (pitch_of(audio, rate) / 140.0).log2();
+        let (whole, half) = (semitones(&run(1.0)), semitones(&run(0.5)));
+        assert!((whole + 5.0).abs() < 0.3, "the whole of it moved the voice by {whole:.2} semitones");
+        assert!((half + 2.5).abs() < 0.3, "half of it moved the voice by {half:.2} semitones");
+        let most = run(0.9);
+        let (own, was) = (tone_in(&most, rate, 140.0), tone_in(&input, rate, 140.0));
+        println!("the voice's own note under the changed one: {:.1} dB", 20.0 * (own / was).log10());
+        assert!(own < was * 0.01, "the voice as it was is heard under the changed one: {own} of {was}");
+    }
+
+    #[test]
+    fn a_robot_at_half_the_amount_keeps_half_its_tune() {
+        // A robot's one note (100 Hz) held half of the way: a voice at 140 Hz
+        // comes out between the two, evenly by pitch.
+        let rate = 48_000;
+        let mut unit = VoiceUnit::new(rate);
+        unit.apply(&Effect::Voice(VoiceSpec { character: VoiceCharacter::Robot, amount: 0.5, ..VoiceSpec::default() }));
+        let mut audio = voice(rate, 2.0);
+        for block in audio.chunks_mut(480 * CHANNELS) {
+            unit.run(block);
+        }
+        let heard = pitch_of(&audio, rate);
+        let between = (100.0f32 * 140.0).sqrt();
+        assert!((heard / between - 1.0).abs() < 0.03, "{heard:.1} Hz, between the note and the voice is {between:.1}");
+    }
+
+    #[test]
+    fn a_setting_saved_with_the_model_voice_opens_with_no_character() {
+        // The "model" character was a trial and was taken out: what was
+        // saved with it (its own knobs too) still opens, as no character.
+        let saved = r#"{"character":"model","amount":1.0,"shift":2.0,"formant":0.0,"pitch":0.0,"tune":0.0,"tune_key":-1,"tune_minor":false,"tune_speed_ms":20.0,"air":1.0,"tilt":0.0,"pin_hz":150.0,"melody":0.33}"#;
+        let spec: VoiceSpec = serde_json::from_str(saved).expect("the setting opens");
+        assert_eq!(spec.character, VoiceCharacter::NoCharacter);
+        assert_eq!(serde_json::to_value(spec).unwrap()["character"], "no_character");
+    }
+
+    #[test]
+    fn a_character_taken_off_leaves_nothing_of_its_knobs_in_autotune() {
+        // Versions up to 1.0.5 kept the pitch and the timbre set for a
+        // character when it was taken off, and autotune then sang with them.
+        let rate = 48_000;
+        let sung = |shift: f32, formant: f32| {
+            let mut unit = VoiceUnit::new(rate);
+            unit.apply(&Effect::Voice(VoiceSpec { shift, formant, tune: 1.0, ..VoiceSpec::default() }));
+            let mut audio = voice(rate, 1.0);
+            for block in audio.chunks_mut(480 * CHANNELS) {
+                unit.run(block);
+            }
+            audio
+        };
+        assert!(sung(-4.0, -0.06) == sung(0.0, 0.0));
+    }
+
     #[test]
     fn at_no_amount_the_voice_passes_as_it_was_only_held_back() {
         let rate = 48_000;
@@ -683,5 +974,93 @@ mod tests {
         let mut radio = VoiceUnit::new(rate);
         radio.apply(&Effect::Voice(VoiceSpec { character: VoiceCharacter::Radio, ..VoiceSpec::default() }));
         assert_eq!(radio.latency(), 0);
+    }
+
+    #[test]
+    fn a_setting_saved_before_there_were_two_ways_opens_as_the_one_there_was() {
+        let saved = r#"{"character":"woman","amount":0.8,"shift":2.0,"formant":0.1,"pitch":0.0,"tune":0.0,"tune_key":-1,"tune_minor":false,"tune_speed_ms":20.0}"#;
+        let spec: VoiceSpec = serde_json::from_str(saved).expect("the setting opens");
+        assert_eq!(spec, VoiceSpec { character: VoiceCharacter::Woman, amount: 0.8, shift: 2.0, formant: 0.1, ..VoiceSpec::default() });
+        assert_eq!(spec.way, VoiceWay::Shift);
+        // The network keeps the other way's knobs, and they hold nothing back.
+        let spec = VoiceSpec { way: VoiceWay::Network, pitch: 3.0, ..spec };
+        assert_eq!(serde_json::to_value(spec).unwrap()["way"], "network");
+        assert_eq!(serde_json::from_value::<VoiceSpec>(serde_json::to_value(spec).unwrap()).unwrap(), spec);
+        assert_eq!(spec.sanitised(), spec);
+        assert_eq!(spec.latency_ms(), voice_net::LATENCY_MS);
+        assert_eq!(VoiceSpec { way: VoiceWay::Shift, ..spec }.latency_ms(), 20.0 + super::super::psola::LATENCY_SECONDS * 1000.0);
+    }
+
+    /// The largest step from one sample to the next.
+    fn steepest(audio: &[f32]) -> f32 {
+        audio.chunks_exact(CHANNELS).map(|frame| frame[0]).collect::<Vec<_>>().windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn going_over_to_the_network_and_back_neither_clicks_nor_leaves_a_hole() {
+        voice_net::warm();
+        let rate = 48_000;
+        let input = voice(rate, 4.0);
+        let man = VoiceSpec { character: VoiceCharacter::Man, ..VoiceSpec::default() };
+        let network = VoiceSpec { way: VoiceWay::Network, ..man };
+        let play = |spec: &dyn Fn(usize) -> VoiceSpec, block: usize| {
+            let mut unit = VoiceUnit::new(rate);
+            let mut audio = input.clone();
+            for (n, block) in audio.chunks_mut(block * CHANNELS).enumerate() {
+                unit.apply(&Effect::Voice(spec(n)));
+                unit.run(block);
+            }
+            audio
+        };
+        let level = |audio: &[f32]| (audio.iter().map(|v| v * v).sum::<f32>() / audio.len() as f32).sqrt();
+        let (shifted, made) = (play(&|_| man, 480), play(&|_| network, 480));
+        let at = |seconds: f32| (seconds * rate as f32) as usize * CHANNELS;
+        // The steepest either gets on its own, once settled.
+        let settled = steepest(&shifted[at(1.0)..]).max(steepest(&made[at(1.0)..]));
+        for block in [480, 97] {
+            let blocks = |seconds: f32| (seconds * rate as f32) as usize / block;
+            // Over at 1 s and back at 2 s; at 3 s over and at once back, at
+            // different places of the going over.
+            for turned_back in [0.005f32, 0.02, 0.03] {
+                let both = play(
+                    &|n| if (blocks(1.0)..blocks(2.0)).contains(&n) || (blocks(3.0)..blocks(3.0 + turned_back)).contains(&n) { network } else { man },
+                    block,
+                );
+                for turn in [1.0f32, 2.0, 3.0] {
+                    let part = &both[at(turn - 0.01)..at(turn + 0.12)];
+                    assert!(steepest(part) < settled * 1.5, "blocks of {block}, at {turn} s: a step of {} where {settled} is usual", steepest(part));
+                    let quietest = part.chunks(at(0.01)).filter(|part| part.len() == at(0.01)).map(&level).fold(f32::MAX, f32::min);
+                    let usual = shifted[at(1.0)..].chunks(at(0.01)).chain(made[at(1.0)..].chunks(at(0.01))).map(&level).fold(f32::MAX, f32::min);
+                    assert!(quietest > usual * 0.4, "blocks of {block}, at {turn} s: a hole, {quietest} where the quietest is {usual}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_network_has_nothing_of_the_voice_as_it_was_and_no_use_for_the_knobs() {
+        // One note, 140 Hz: the voice made anew is an octave up, and the
+        // speaker's own note is not under it. The other way's knobs change
+        // nothing, not a bit of it.
+        voice_net::warm();
+        let rate = 48_000;
+        let input = voice(rate, 3.0);
+        let run = |spec: VoiceSpec| {
+            let mut unit = VoiceUnit::new(rate);
+            unit.apply(&Effect::Voice(spec));
+            let mut audio = input.clone();
+            for block in audio.chunks_mut(480 * CHANNELS) {
+                unit.run(block);
+            }
+            assert_eq!(unit.latency(), unit.network.latency());
+            audio
+        };
+        let network = VoiceSpec { way: VoiceWay::Network, ..VoiceSpec::default() };
+        let made = run(network);
+        let knobs = VoiceSpec { character: VoiceCharacter::Robot, amount: 0.3, shift: 4.0, formant: 0.2, pitch: -7.0, tune: 2.0, ..network };
+        assert!(run(knobs) == made);
+        let (own, was, note) = (tone_in(&made, rate, 140.0), tone_in(&input, rate, 140.0), pitch_of(&made, rate));
+        assert!((note / 280.0 - 1.0).abs() < 0.05, "the voice made anew is at {note:.0} Hz");
+        assert!(own < was * 0.01, "the voice as it was is heard under the one made: {own} of {was}");
     }
 }

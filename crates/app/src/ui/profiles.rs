@@ -192,7 +192,8 @@ impl App {
 
     /// The live profile's name, edited where it stands in the list; every
     /// change applies at once, as names do elsewhere. Enter, or leaving the
-    /// field, ends the editing.
+    /// field, ends the editing; Escape, or an emptied field, gives it back
+    /// the name it had.
     fn profile_name_field(&mut self, ui: &mut Ui, core: &mut Core, id: Id, focused: bool) {
         let response = ui
             .horizontal(|ui| {
@@ -205,10 +206,15 @@ impl App {
             .inner;
         if !focused {
             response.request_focus();
+            self.rename_was = Some((id, self.profile_name.clone()));
             self.profile_menu = Menu::Rename { focused: true };
         }
-        if response.changed() {
-            core.rename_profile(id, &self.profile_name);
+        let escaped = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let before = self.rename_was.as_ref().filter(|(profile, _)| *profile == id).map(|(_, name)| name.as_str());
+        if (response.changed() || escaped)
+            && let Some(name) = super::name_typed(if escaped { "" } else { &self.profile_name }, before)
+        {
+            core.rename_profile(id, name);
         }
         if focused && response.lost_focus() {
             self.profile_menu = Menu::List;

@@ -381,6 +381,13 @@ pub struct App {
     /// A text field had the keyboard when the last frame ended.
     was_typing: bool,
     rename: String,
+    /// The source or output of one of the cables whose name is being typed
+    /// in its menu: the cable takes the name when the typing is over (it is
+    /// plugged in again under it, which is not to happen at every letter).
+    cable_named: Option<Id>,
+    /// The line or profile whose name is being typed in its menu, and the
+    /// name it had before: what an emptied box or Escape puts back.
+    rename_was: Option<(Id, String)>,
     /// Cable names being edited, by cable id.
     cable_names: HashMap<u32, String>,
     /// Whether the cable driver was found, and when that was last checked.
@@ -592,6 +599,8 @@ impl App {
             profile_seen: 0,
             profile_chip: Rect::NOTHING,
             rename: String::new(),
+            cable_named: None,
+            rename_was: None,
             cable_names: HashMap::new(),
             driver: (false, f64::MIN),
             eq_sliders: false,
@@ -691,6 +700,7 @@ impl App {
             false
         } else {
             core.save_if_due(true);
+            crate::end_for_certain();
             true
         }
     }
@@ -729,6 +739,8 @@ impl App {
         }
         let shared = self.shared.clone();
         let mut core = shared.core.lock();
+        // The window may have gone to the tray with a cable's name typed.
+        self.cable_name_typed(&mut core);
         if devices_changed {
             core.cables.refresh();
             self.adopt_due = true;
@@ -742,6 +754,7 @@ impl App {
             core.adopt_awaited(&self.devices);
         }
         core.note_cable_roles();
+        core.note_listen_status();
         core.adopt_fits();
         // What is looked at now and again (MIDI keyboards, the rate of the
         // output whose last minutes are kept) is not looked at here: in the
@@ -759,6 +772,12 @@ impl App {
         // The devices there are, for lines that fall back to the default.
         if devices_changed || core.devices_unknown() {
             core.set_devices(&self.devices);
+        }
+        // A cable just plugged in that Windows cannot name yet: looked at
+        // again soon (in the tray the listener does it, less often).
+        core.check_cables_if_due();
+        if let Some(wait) = core.cable_check_in() {
+            ctx.request_repaint_after(wait.max(Duration::from_millis(50)));
         }
         core.save_if_due(false);
         if core.has_unsaved() {
@@ -866,6 +885,9 @@ impl App {
             let shown = self.shown.entry(*id).or_insert(0.0);
             *shown = widgets::meter_follow(*shown, *level, dt);
         }
+        // One taken away while it sounded would never fall silent, and the
+        // windows would never rest.
+        self.shown.retain(|id, _| [&levels.sources, &levels.links, &levels.sinks, &levels.branches].iter().any(|list| list.contains_key(id)));
         let any_active = self.status.values().any(|s| *s == NodeStatus::Active);
         self.any_active = any_active;
 
@@ -907,7 +929,7 @@ impl App {
             }
         }
         ui.painter().rect_filled(full, CornerRadius::ZERO, theme::col().background);
-        self.resize_by_edges(&ctx, full);
+        Self::resize_by_edges(&ctx, full);
         let header = Rect::from_min_max(full.min, pos2(full.right(), full.top() + HEADER_HEIGHT));
         self.header(ui, header, &mut core, strings);
 
@@ -965,6 +987,7 @@ impl App {
             Some(Popup::Profiles) => self.profiles_popup(&ctx, &mut core, strings),
             None => {}
         }
+        self.cable_name_typed(&mut core);
         if released {
             self.just_closed = None;
             self.grab = None;
@@ -974,14 +997,7 @@ impl App {
 
         // What a hand changed here (a name, a switch, an effect) may show in
         // the windows of their own too.
-        let touched = ctx.input(|i| {
-            i.pointer.any_down()
-                || released
-                || i.events.iter().any(|event| !matches!(event, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone))
-        });
-        if touched {
-            self.repaint_windows(&ctx, Some(egui::ViewportId::ROOT));
-        }
+        self.others_follow(&ctx, egui::ViewportId::ROOT, ctx.input(floating::Hand::of));
 
         core.save_if_due(false);
         self.was_typing = ctx.egui_wants_keyboard_input();
@@ -989,18 +1005,7 @@ impl App {
         // meters wait until it is back (the engine runs on regardless).
         let seen = self.main_window_seen();
         if any_active && seen {
-            // Meters move: at the screen's pace, focused or not, since a meter
-            // watched beside another program must not look like a slow
-            // computer. While every meter rests at zero (silence), often
-            // enough that the first sound shows at once.
-            let moving = self.shown.values().any(|level| *level > 0.0);
-            let focused = ctx.input(|i| i.focused);
-            let every = match (moving, focused) {
-                (true, true) => 16,
-                (true, false) => 33,
-                (false, _) => 50,
-            };
-            ctx.request_repaint_after(Duration::from_millis(every));
+            ctx.request_repaint_after(self.meters_again(false, ctx.input(|i| i.focused)));
         } else if core.has_unsaved() || recording || self.import_pending() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
@@ -1132,7 +1137,7 @@ impl App {
                 }
                 ui.painter().text(pos2(pill.right() - 16.0, pill.center().y), Align2::CENTER_CENTER, icon::CLOSE, theme::icons(10.0), theme::col().text_dim);
                 if response.clicked() {
-                    core.set_listen(None);
+                    core.set_listen(None, "the pill in the main window");
                 }
                 if on_right {
                     controls_left = pill.left();
@@ -1157,7 +1162,8 @@ impl App {
             if bar.drag_started_by(egui::PointerButton::Primary) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
-        } else {
+        } else if Self::edge_under_pointer(&ctx, self.window).is_none() {
+            // By its very top the window is resized, not moved.
             floating::follow(ui, &bar, Some(window));
         }
     }
@@ -1229,15 +1235,14 @@ impl App {
                                     .margin(egui::Margin::symmetric(8, 5));
                                 let response = ui.add(edit);
                                 // Renaming re-plugs the cable, so apply it
-                                // once, when the field is left.
+                                // once, when the field is left. Its sources
+                                // and outputs take the name with it.
                                 if response.lost_focus() {
-                                    let wanted = name.trim().to_owned();
-                                    if !wanted.is_empty() && wanted != core.config.cables[index].name {
-                                        core.config.cables[index].name = wanted;
-                                        changed = true;
-                                    } else {
-                                        *name = core.config.cables[index].name.clone();
+                                    // Escape leaves the name as it was.
+                                    if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        core.rename_cable(id, name);
                                     }
+                                    *name = core.config.cables[index].name.clone();
                                 }
                                 // Effects inside the cable itself.
                                 let active = core.config.cables[index].fx.is_active();
@@ -1294,17 +1299,18 @@ impl App {
         });
     }
 
-    /// A frameless window has no border to grab; let its edges resize it.
-    fn resize_by_edges(&self, ctx: &egui::Context, window: Rect) {
+    /// The edge or corner of `window` the pointer is on, if any, with the
+    /// pointer's look there. A maximised window has none to be resized by.
+    fn edge_under_pointer(ctx: &egui::Context, window: Rect) -> Option<(egui::viewport::ResizeDirection, CursorIcon)> {
         use egui::viewport::ResizeDirection as Edge;
         if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
-            return;
+            return None;
         }
-        let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+        let pointer = ctx.input(|i| i.pointer.latest_pos())?;
         const REACH: f32 = 5.0;
         let (west, east) = (pointer.x < window.left() + REACH, pointer.x > window.right() - REACH);
         let (north, south) = (pointer.y < window.top() + REACH, pointer.y > window.bottom() - REACH);
-        let (edge, cursor) = match (west, east, north, south) {
+        Some(match (west, east, north, south) {
             (true, _, true, _) => (Edge::NorthWest, CursorIcon::ResizeNwSe),
             (_, true, _, true) => (Edge::SouthEast, CursorIcon::ResizeNwSe),
             (_, true, true, _) => (Edge::NorthEast, CursorIcon::ResizeNeSw),
@@ -1313,10 +1319,15 @@ impl App {
             (_, true, ..) => (Edge::East, CursorIcon::ResizeHorizontal),
             (_, _, true, _) => (Edge::North, CursorIcon::ResizeVertical),
             (_, _, _, true) => (Edge::South, CursorIcon::ResizeVertical),
-            _ => return,
-        };
+            _ => return None,
+        })
+    }
+
+    /// A frameless window has no border to grab; let its edges resize it.
+    fn resize_by_edges(ctx: &egui::Context, window: Rect) {
+        let Some((edge, cursor)) = Self::edge_under_pointer(ctx, window) else { return };
         ctx.set_cursor_icon(cursor);
-        if ctx.input(|i| i.pointer.primary_pressed()) {
+        if ctx.input(floating::pressed_and_held) {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(edge));
         }
     }
@@ -2645,6 +2656,9 @@ impl App {
                     core.play_cue(true);
                 }
             }
+            if cue {
+                nowhere_to_hear(ui, core, strings, 10.0);
+            }
         }
     }
 
@@ -2774,18 +2788,26 @@ impl App {
                 let edit = egui::TextEdit::singleline(&mut app.rename)
                     .desired_width(ui.available_width() - 8.0)
                     .margin(egui::Margin::symmetric(8, 6));
-                if ui.add(edit).changed() {
-                    let name = app.rename.trim().to_owned();
-                    if !name.is_empty() {
-                        if let Some(source) = core.config.sources.iter_mut().find(|s| s.id == id) {
-                            source.name = name;
-                        } else if let Some(sink) = core.config.sinks.iter_mut().find(|s| s.id == id) {
-                            sink.name = name;
-                        } else if let Some(block) = core.config.blocks.iter_mut().find(|b| b.id == id) {
-                            block.name = name;
-                        }
-                        core.commit();
+                let response = ui.add(edit);
+                if !response.has_focus() && !response.lost_focus() {
+                    app.rename_was = Some((id, core.name_of(id)));
+                }
+                let before = app.rename_was.as_ref().filter(|(line, _)| *line == id).map(|(_, name)| name.clone());
+                let escaped = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                if (response.changed() || escaped)
+                    && let Some(name) = name_typed(if escaped { "" } else { &app.rename }, before.as_deref())
+                {
+                    // A cable's line shows the name as it is typed; the
+                    // cable takes it when the typing is over, if there is a
+                    // new one by then: for it the cable is plugged in again.
+                    app.cable_named = (before.as_deref() != Some(name) && core.cable_of_line(id).is_some()).then_some(id);
+                    core.name_line(id, name);
+                }
+                if response.lost_focus() {
+                    if app.cable_named == Some(id) {
+                        app.name_cable_of(core, id);
                     }
+                    app.rename = core.name_of(id);
                 }
             });
 
@@ -2965,6 +2987,32 @@ impl App {
         }
     }
 
+    /// The name typed in the menu of a cable's line, once its menu is gone.
+    fn cable_name_typed(&mut self, core: &mut Core) {
+        if let Some(line) = self.cable_named
+            && self.popup != Some(Popup::Node(line))
+        {
+            self.name_cable_of(core, line);
+        }
+    }
+
+    /// Give the name typed for source or output `line` to the cable it is:
+    /// one cable has one name, here and in Windows, whichever of its places
+    /// it was typed in.
+    fn name_cable_of(&mut self, core: &mut Core, line: Id) {
+        self.cable_named = None;
+        let Some(cable) = core.cable_of_line(line) else { return };
+        let name = core.name_of(line);
+        if !core.rename_cable(cable, &name)
+            && let Some(own) = core.config.cables.iter().find(|c| c.id == cable).map(|c| c.name.clone())
+        {
+            // The cable keeps its name, so its line has it too.
+            core.name_line(line, &own);
+        }
+        // The cables window shows the name the cable has now.
+        self.cable_names.remove(&cable);
+    }
+
     /// Whether the card of source or output `id` carries a name the user
     /// gave it, rather than the one its device gave it when it was added.
     fn named_by_hand(&self, core: &Core, id: Id) -> bool {
@@ -3134,6 +3182,7 @@ impl App {
 
         // What the keys sound like.
         settings_heading(ui, strings.cue_title, strings.cue_hint);
+        nowhere_to_hear(ui, core, strings, 0.0);
         self.settings_cues(ui, core, strings);
         settings_divider(ui);
 
@@ -3661,6 +3710,25 @@ fn volume_control(ui: &mut Ui, rect: Rect, id: egui::Id, gain: &mut f32) -> bool
     changed
 }
 
+/// The name a box holding `typed` gives: what is typed, or the name there was
+/// `before` while there is nothing in it.
+fn name_typed<'a>(typed: &'a str, before: Option<&'a str>) -> Option<&'a str> {
+    let typed = typed.trim();
+    if typed.is_empty() { before } else { Some(typed) }
+}
+
+/// Said where a sound for the listening device is set up, when no device is
+/// there to play it: otherwise it would be silent without a word.
+fn nowhere_to_hear(ui: &mut Ui, core: &Core, strings: &Strings, indent: f32) {
+    if !core.nowhere_to_hear() {
+        return;
+    }
+    let ink = theme::col().warning;
+    let words = ui.painter().layout(strings.listen_no_device.to_owned(), theme::text(11.5), ink, ui.available_width() - 2.0 * indent);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), words.size().y + 6.0), Sense::hover());
+    ui.painter().galley(pos2(rect.left() + indent, rect.top() + 3.0), words, ink);
+}
+
 /// The name of a group of settings rows, with what the group is for when the
 /// pointer rests on it, if `hint` says.
 fn settings_heading(ui: &mut Ui, title: &str, hint: &str) {
@@ -3779,6 +3847,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_taken_out_letter_by_letter_is_the_one_there_was() {
+        let before = Some("Stream");
+        // Not the last letter left, "S".
+        let given: Vec<_> = ["Strea", "S", "", "  ", " Show "].map(|typed| name_typed(typed, before)).into();
+        assert_eq!(given, [Some("Strea"), Some("S"), before, before, Some("Show")]);
+        assert_eq!(name_typed("", None), None);
+    }
+
+    #[test]
     fn the_drag_hint_sits_in_the_free_space_below_the_cards_or_else_at_the_bottom() {
         let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
         let size = vec2(300.0, 16.0);
@@ -3859,6 +3936,56 @@ mod tests {
         assert_eq!(sheet_height(1, 1, blocks), blocks as f32 * (BLOCK_CARD + CARD_GAP) - CARD_GAP + SHEET_MARGIN);
         // One column empty does not shrink the sheet below the other's cards.
         assert_eq!(sheet_height(0, 5, 0), 5.0 * pitch - CARD_GAP + SHEET_MARGIN);
+    }
+
+    #[test]
+    fn an_edge_held_resizes_the_window_and_one_tapped_does_not() {
+        use egui::viewport::ResizeDirection as Edge;
+        use egui::{Event, PointerButton, RawInput, ViewportCommand, ViewportId};
+        let window = Rect::from_min_size(pos2(0.0, 0.0), vec2(1160.0, 680.0));
+        let ctx = egui::Context::default();
+        let header = Rect::from_min_max(window.min, pos2(window.right(), HEADER_HEIGHT));
+        // Which edge Windows is told of in a frame with these events, and
+        // whether the title bar takes the window, to move it.
+        let told = |events: Vec<Event>| {
+            let mut moved = false;
+            let input = RawInput { screen_rect: Some(window), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                App::resize_by_edges(ui.ctx(), window);
+                let bar = ui.interact(header, ui.scope_id().with("title-bar"), Sense::click_and_drag());
+                moved = App::edge_under_pointer(ui.ctx(), window).is_none() && floating::taken(ui, &bar);
+            });
+            // Nothing is painted here, so nobody takes the textures.
+            output.textures_delta.clear();
+            let commands = output.viewport_output.remove(&ViewportId::ROOT).map_or(Vec::new(), |root| root.commands);
+            let edge = commands.into_iter().find_map(|command| match command {
+                ViewportCommand::BeginResize(edge) => Some(edge),
+                _ => None,
+            });
+            (edge, moved)
+        };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for (at, edge) in [
+            (pos2(2.0, 400.0), Edge::West),
+            (pos2(1158.0, 400.0), Edge::East),
+            (pos2(500.0, 2.0), Edge::North),
+            (pos2(500.0, 678.0), Edge::South),
+            (pos2(1158.0, 678.0), Edge::SouthEast),
+        ] {
+            assert_eq!(told(vec![Event::PointerMoved(at), button(at, true)]), (Some(edge), false));
+            assert_eq!(told(vec![button(at, false)]), (None, false));
+            // Windows would go on resizing until the next click.
+            assert_eq!(told(vec![button(at, true), button(at, false)]), (None, false));
+        }
+        // The title bar moves it, all but its very top: never both at once.
+        for y in 0..HEADER_HEIGHT as usize {
+            let at = pos2(500.0, y as f32 + 0.5);
+            let expected = if y < 5 { (Some(Edge::North), false) } else { (None, true) };
+            assert_eq!(told(vec![Event::PointerMoved(at), button(at, true)]), expected, "{y}");
+            told(vec![button(at, false)]);
+        }
+        let inside = pos2(500.0, 400.0);
+        assert_eq!(told(vec![Event::PointerMoved(inside), button(inside, true)]), (None, false));
     }
 
     #[test]

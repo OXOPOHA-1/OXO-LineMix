@@ -16,15 +16,17 @@
 //! * [`attach`] asks the host controller to plug a cable in.
 
 pub mod attach;
+pub mod choosing;
 pub mod defaults;
 mod host;
 pub mod levels;
 pub mod per_program;
+pub mod roles;
 mod session;
 pub mod uac1;
 pub mod uac2;
 pub mod usbip;
 
 pub use host::{CableHost, CableInfo};
-pub use session::{Insert, InsertFactory, RecordingWatch, Tap};
+pub use session::{Insert, InsertFactory, PlaybackHook, RecordingWatch, Tap, on_playback};
 pub use uac1::{CableSpec, Quality};

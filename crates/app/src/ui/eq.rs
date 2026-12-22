@@ -198,19 +198,20 @@ impl App {
                         app.pane.eq_selected = None;
                     }
                 });
+                // Put in before the last row, whose A and B swap what is in.
+                // The slot's switch is in the title bar, which applies it
+                // itself.
+                if eq != original
+                    && let Some(slot) = core.fx_mut(id).and_then(|chain| chain.slots.iter_mut().find(|slot| slot.id == slot_id))
+                {
+                    // Inside a chain the slot's switch is the only switch.
+                    eq.enabled = true;
+                    slot.effect = Effect::Eq(eq);
+                    core.commit();
+                }
                 app.effect_footer(ui, core, id, slot_id, strings);
             });
         });
-
-        // The slot's switch is in the title bar, which applies it itself.
-        if eq != original
-            && let Some(slot) = core.fx_mut(id).and_then(|chain| chain.slots.iter_mut().find(|slot| slot.id == slot_id))
-        {
-            // Inside a chain the slot's switch is the only switch.
-            eq.enabled = true;
-            slot.effect = Effect::Eq(eq);
-            core.commit();
-        }
     }
 
     /// The row above the graph: curve or sliders, the phase, prevent clipping.

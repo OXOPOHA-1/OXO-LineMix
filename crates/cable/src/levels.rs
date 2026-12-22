@@ -13,7 +13,7 @@
 //! second besides.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_core::BOOL;
@@ -21,6 +21,8 @@ use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioEndpoi
 use windows::Win32::Media::Audio::{AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eRender};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows_core::implement;
+
+use crate::roles::Kind;
 
 /// Whether an end of a cable is not as it should be.
 fn is_off(level: f32, muted: bool) -> bool {
@@ -32,6 +34,16 @@ fn is_off(level: f32, muted: bool) -> bool {
 struct Bell {
     rung: Mutex<bool>,
     ring: Condvar,
+    /// When cables were last heard to come or go.
+    came: Mutex<Option<Instant>>,
+}
+
+static BELL: LazyLock<Arc<Bell>> = LazyLock::new(Arc::default);
+
+/// Cables may have come or gone: the keeper looks at which there are.
+pub fn look_again() {
+    *BELL.came.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    BELL.ring();
 }
 
 impl Bell {
@@ -74,6 +86,8 @@ struct End {
     /// put back since.
     told: Option<Instant>,
     untold: u32,
+    /// Windows no longer answers for it: its cable was unplugged.
+    gone: bool,
 }
 
 impl Drop for End {
@@ -93,19 +107,19 @@ fn ends(enumerator: &IMMDeviceEnumerator, bell: &Arc<Bell>, known: Vec<End>) -> 
             let Ok(collection) = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) else { continue };
             for index in 0..collection.GetCount().unwrap_or(0) {
                 let Ok(device) = collection.Item(index) else { continue };
-                let Some(id) = device.GetId().ok().and_then(|raw| raw.to_string().ok()) else { continue };
-                if crate::defaults::cable_serial_of(&id).is_none() {
-                    continue;
-                }
+                let Some(id) = crate::defaults::id_of(&device) else { continue };
                 // One already kept stays as it is.
                 if let Some(kept) = known.iter_mut().find(|end| end.as_ref().is_some_and(|end| end.id == id)) {
                     found.extend(kept.take());
                     continue;
                 }
+                if !matches!(crate::defaults::told(&device, id.clone()).kind, Kind::Cable(_)) {
+                    continue;
+                }
                 let Ok(volume) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { continue };
                 let told_by: IAudioEndpointVolumeCallback = Changed(bell.clone()).into();
                 if volume.RegisterControlChangeNotify(&told_by).is_ok() {
-                    found.push(End { id, volume, told_by, told: None, untold: 0 });
+                    found.push(End { id, volume, told_by, told: None, untold: 0, gone: false });
                 }
             }
         }
@@ -118,7 +132,10 @@ fn put_back(ends: &mut [End]) -> usize {
     let mut moved = 0;
     for end in ends {
         unsafe {
-            let level = end.volume.GetMasterVolumeLevelScalar().unwrap_or(1.0);
+            let Ok(level) = end.volume.GetMasterVolumeLevelScalar() else {
+                end.gone = true;
+                continue;
+            };
             let muted = end.volume.GetMute().map(BOOL::as_bool).unwrap_or(false);
             if is_off(level, muted) {
                 let _ = end.volume.SetMasterVolumeLevelScalar(1.0, std::ptr::null());
@@ -143,6 +160,22 @@ fn is_time_to_tell(told: Option<Instant>, now: Instant) -> bool {
     told.is_none_or(|told| now.saturating_duration_since(told) >= TELL_EVERY)
 }
 
+/// How often the ends there are are listed when no cable was heard to come
+/// or go. Listing them takes Windows several milliseconds where there are
+/// many devices: done every second, it was most of what the program did
+/// while it rested in the tray.
+const LISTED_EVERY: Duration = Duration::from_secs(10);
+/// For this long after one was, they are listed every time: an end may be
+/// there only some seconds after its cable is.
+const LISTED_ALWAYS_FOR: Duration = Duration::from_secs(20);
+
+/// Whether the ends are listed again at `now`, last listed at `listed`, a
+/// cable last heard to come or go at `came`.
+fn is_time_to_list(listed: Option<Instant>, came: Option<Instant>, now: Instant) -> bool {
+    let since = |then: Instant| now.saturating_duration_since(then);
+    listed.is_none_or(|listed| since(listed) >= LISTED_EVERY) || came.is_some_and(|came| since(came) < LISTED_ALWAYS_FOR)
+}
+
 /// Start keeping the cables' levels, for as long as the program runs. Safe
 /// to call more than once: there is one keeper.
 pub fn keep() {
@@ -158,12 +191,21 @@ pub fn keep() {
             log::warn!("the cables' levels are not kept: no device list");
             return;
         };
-        let bell = Arc::new(Bell::default());
+        let bell = &*BELL;
         let mut kept: Vec<End> = Vec::new();
+        let mut listed = None;
         loop {
-            // Cables come and go: the list is taken anew each time.
-            kept = ends(&enumerator, &bell, kept);
+            let now = Instant::now();
+            let came = *bell.came.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if is_time_to_list(listed, came, now) {
+                kept = ends(&enumerator, bell, kept);
+                listed = Some(now);
+            }
             put_back(&mut kept);
+            if kept.iter().any(|end| end.gone) {
+                kept.retain(|end| !end.gone);
+                listed = None;
+            }
             bell.wait(Duration::from_secs(1));
         }
     });
@@ -191,6 +233,19 @@ mod tests {
         assert!(!is_time_to_tell(Some(now), now + Duration::from_millis(100)));
         assert!(!is_time_to_tell(Some(now), now + Duration::from_secs(59)));
         assert!(is_time_to_tell(Some(now), now + TELL_EVERY));
+    }
+
+    #[test]
+    fn the_ends_are_listed_every_second_only_while_cables_come_and_go() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(is_time_to_list(None, None, at(0)));
+        // Nothing heard: every ten seconds.
+        assert!((1..10).all(|s| !is_time_to_list(Some(at(0)), None, at(s))));
+        assert!(is_time_to_list(Some(at(0)), None, at(10)));
+        // A cable plugged in: each second while its ends may still come.
+        assert!((100..120).all(|s| is_time_to_list(Some(at(s - 1)), Some(at(100)), at(s))));
+        assert!(!is_time_to_list(Some(at(119)), Some(at(100)), at(120)));
     }
 
     #[test]

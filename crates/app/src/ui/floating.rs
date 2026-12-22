@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2};
-use linemix_engine::fx::{Effect, Readings};
+use linemix_engine::fx::{Effect, Loudness, Readings};
 use linemix_engine::Id;
 
 use super::App;
@@ -150,6 +150,8 @@ pub(super) struct Pane {
     pub(super) fresh: bool,
     /// It drew a meter this frame.
     pub(super) meters: bool,
+    /// When one of its own meters last showed something new.
+    meters_moved: Option<Instant>,
     /// It is done (its "Done", its cross, Escape) and closes after this frame.
     pub(super) close: bool,
     /// It is to show something else from the next frame on (the back arrow
@@ -167,6 +169,62 @@ impl Pane {
     fn new() -> Self {
         Self { fresh: true, ..Self::default() }
     }
+
+    /// Take in what the effect on screen measured, `dt` seconds after the
+    /// last time.
+    pub(super) fn follow_readings(&mut self, raw: &Readings, dt: f32) {
+        let before = self.readings;
+        let shown = &mut self.readings;
+        for (shown, raw) in [(&mut shown.input, raw.input), (&mut shown.output, raw.output), (&mut shown.detector, raw.detector)] {
+            *shown = widgets::meter_follow(*shown, raw, dt);
+        }
+        for (shown, raw) in shown.bands.iter_mut().zip(raw.bands) {
+            *shown = reduction_follow(*shown, raw, dt);
+        }
+        // Pitches are not levels: shown as they are (the note strip holds
+        // them over a short gap itself).
+        shown.heard_hz = raw.heard_hz;
+        shown.played_hz = raw.played_hz;
+        // A loudness reading is shown as it came, and stays until the next.
+        if raw.loudness.is_some() {
+            shown.loudness = raw.loudness;
+        }
+        // The time it measures goes on in silence too, and moves nothing.
+        let timeless = |readings: Readings| Readings { loudness: readings.loudness.map(|loudness| Loudness { seconds: 0.0, ..loudness }), ..readings };
+        if timeless(before) != timeless(self.readings) {
+            self.meters_moved = Some(Instant::now());
+        }
+    }
+
+    /// The same for how much each effect of the chain on screen turns the
+    /// sound down, as read into `raw`.
+    pub(super) fn follow_reduction(&mut self, dt: f32) {
+        self.reduction.resize(self.raw.len(), 0.0);
+        for (shown, raw) in self.reduction.iter_mut().zip(&self.raw) {
+            let before = std::mem::replace(shown, reduction_follow(*shown, *raw, dt));
+            if *shown != before {
+                self.meters_moved = Some(Instant::now());
+            }
+        }
+    }
+
+    /// Whether its own meters move. They may while those of the main window
+    /// rest: before a gate that is shut, on a cable nobody listens to.
+    fn meters_move(&self) -> bool {
+        self.meters_moved.is_some_and(|at| at.elapsed() < STILL)
+    }
+}
+
+/// Meters that have shown the same for this long are at rest. Sooner than
+/// that they may be: sound comes in blocks, and a frame between two of them
+/// finds nothing new.
+const STILL: Duration = Duration::from_millis(300);
+
+/// Follow a reduction of `raw` dB from what is `shown`, `dt` seconds later:
+/// a peak shows at once, and falls back over a quarter of a second.
+fn reduction_follow(shown: f32, raw: f32, dt: f32) -> f32 {
+    let next = raw.max(shown * (-dt / 0.25).exp());
+    if next < 0.05 { 0.0 } else { next }
 }
 
 /// One open window.
@@ -202,10 +260,48 @@ const PATIENCE: u32 = 90;
 const TALLEST_SHARE: f32 = 0.8;
 
 /// Meters move this often while sound plays: at the screen's pace in the
-/// window being worked in, half that in the others. Steady, either way:
-/// every window is drawn without waiting on the others (see `main.rs`).
+/// window being worked in, half that in the others, so that a meter watched
+/// beside another program does not look like a slow computer. Steady, either
+/// way: every window is drawn without waiting on the others (see `main.rs`).
 const METERS: Duration = Duration::from_millis(16);
 const METERS_AWAY: Duration = Duration::from_millis(33);
+/// While every meter rests at zero (silence): often enough that the first
+/// sound shows at once.
+const METERS_AT_REST: Duration = Duration::from_millis(50);
+
+/// While something is held with the mouse in one window (a knob turned, a
+/// fader pulled), the others show what it changes this often.
+const FOLLOW: Duration = Duration::from_millis(50);
+
+/// What a hand did to a window in a frame, as far as the others may show it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Hand {
+    Idle,
+    /// The mouse is held down in it, or its wheel turns: something may be
+    /// changing still.
+    Holds,
+    /// Let go, or anything else done with the mouse or the keyboard.
+    Done,
+}
+
+impl Hand {
+    pub(super) fn of(input: &egui::InputState) -> Self {
+        Self::told(&input.events, input.pointer.any_down(), input.pointer.any_released())
+    }
+
+    fn told(events: &[egui::Event], down: bool, released: bool) -> Self {
+        use egui::Event::{MouseMoved, MouseWheel, PointerGone, PointerMoved};
+        let turns = |event: &egui::Event| matches!(event, MouseWheel { .. });
+        let moves = |event: &egui::Event| matches!(event, PointerMoved(_) | MouseMoved(_) | PointerGone);
+        if released || events.iter().any(|event| !moves(event) && !turns(event)) {
+            Self::Done
+        } else if down || events.iter().any(turns) {
+            Self::Holds
+        } else {
+            Self::Idle
+        }
+    }
+}
 
 /// The title a window starts with, by which its native window is found.
 fn marker(viewport: ViewportId) -> String {
@@ -329,6 +425,36 @@ impl App {
         for viewport in up.chain(std::iter::once(ViewportId::ROOT)) {
             if Some(viewport) != except {
                 ctx.request_repaint_of(viewport);
+            }
+        }
+    }
+
+    /// How soon a window with meters in it is drawn again while they may
+    /// move: whether one of its own does now, besides the meters of the
+    /// main window, and whether it is worked in.
+    pub(super) fn meters_again(&self, own_move: bool, focused: bool) -> Duration {
+        let moving = own_move || self.shown.values().any(|level| *level > 0.0);
+        match (moving, focused) {
+            (true, true) => METERS,
+            (true, false) => METERS_AWAY,
+            (false, _) => METERS_AT_REST,
+        }
+    }
+
+    /// The other windows after a frame of `drawn`, in which `hand` was at
+    /// work: what it changed there may show in them. At once when it is done,
+    /// and now and again while it still turns or pulls something: all of
+    /// them with every movement of the mouse would be several times the work
+    /// of the window that is looked at.
+    pub(super) fn others_follow(&self, ctx: &egui::Context, drawn: ViewportId, hand: Hand) {
+        match hand {
+            Hand::Idle => {}
+            Hand::Done => self.repaint_windows(ctx, Some(drawn)),
+            Hand::Holds => {
+                let up = self.windows.iter().filter(|w| w.hwnd.is_some()).map(|w| w.viewport);
+                for viewport in up.chain(std::iter::once(ViewportId::ROOT)).filter(|viewport| *viewport != drawn) {
+                    ctx.request_repaint_after_for(FOLLOW, viewport);
+                }
             }
         }
     }
@@ -487,13 +613,8 @@ impl App {
         let meters = pane.meters;
 
         // What a hand changed here may show elsewhere too.
-        let touched = ctx.input(|i| {
-            i.pointer.any_down()
-                || i.pointer.any_released()
-                || i.events.iter().any(|event| !matches!(event, egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_) | egui::Event::PointerGone))
-        });
-        if touched && !pane.moving {
-            self.repaint_windows(&ctx, Some(viewport));
+        if !pane.moving {
+            self.others_follow(&ctx, viewport, ctx.input(Hand::of));
         }
         if look(&core) != look_before {
             // In the new colours and words at once, not at the next movement.
@@ -541,8 +662,8 @@ impl App {
         // Meters move by themselves while sound plays; nothing else here does.
         let main = self.shared.main_window.load(std::sync::atomic::Ordering::Acquire);
         if meters && self.any_active && key.has_meters() && !native::is_minimized(main) {
-            let focused = ctx.input(|i| i.focused);
-            ctx.request_repaint_after(if focused { METERS } else { METERS_AWAY });
+            let own_move = self.windows[index].pane.meters_move();
+            ctx.request_repaint_after(self.meters_again(own_move, ctx.input(|i| i.focused)));
         }
         // Saving is the main window's work; make sure it wakes up for it.
         if core.has_unsaved() {
@@ -758,10 +879,23 @@ pub(super) fn follow(ui: &Ui, grip: &egui::Response, hwnd: Option<isize>) -> boo
         }
         return false;
     };
-    if grip.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) {
+    if taken(ui, grip) {
         native::start_move(hwnd);
     }
     native::is_moving(hwnd)
+}
+
+/// Whether the mouse takes a window by its title bar `grip` in this frame.
+pub(super) fn taken(ui: &Ui, grip: &egui::Response) -> bool {
+    grip.contains_pointer() && ui.input(pressed_and_held)
+}
+
+/// Whether the mouse button went down in this frame and is down still. A tap
+/// on a touchpad can be over within one frame, and a window that Windows is
+/// asked to move or resize after it would stick to the pointer until the
+/// next click.
+pub(super) fn pressed_and_held(input: &egui::InputState) -> bool {
+    input.pointer.primary_pressed() && input.pointer.primary_down()
 }
 
 /// Whether window `hwnd` was moved by the mouse a moment ago, so that a
@@ -883,6 +1017,11 @@ mod native {
     /// it, the window hears where the pointer is and that the button is up,
     /// as it would have without Windows in between.
     unsafe extern "system" fn watch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+        // Heard here, the button came up without Windows moving the window:
+        // while it does, it keeps that to itself.
+        if message == WM_LBUTTONUP {
+            MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take_if(|moving| moving.hwnd == hwnd.0 as isize);
+        }
         if message == WM_EXITSIZEMOVE {
             let ended = {
                 let mut moving = MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -955,7 +1094,91 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use super::{Window, fit};
+    use super::{Hand, Loudness, Pane, Readings, Window, fit, pressed_and_held};
+
+    #[test]
+    fn the_meters_of_a_window_rest_when_they_show_the_same() {
+        // What it takes to notice that they moved within this frame.
+        let moved = |pane: &mut Pane| pane.meters_moved.take().is_some();
+        let mut pane = Pane::default();
+        let silence = Readings { loudness: Some(Loudness::default()), ..Readings::default() };
+        pane.follow_readings(&silence, 0.016);
+        assert!(moved(&mut pane) && !pane.meters_move());
+        // Speech before a gate that is shut: nothing comes out, and the
+        // level it decides by moves.
+        for level in [0.004, 0.006, 0.005] {
+            pane.follow_readings(&Readings { detector: level, ..silence }, 0.016);
+            assert!(pane.meters_move() && moved(&mut pane));
+        }
+        // Silence: down to nothing in a second and a half, and then still,
+        // though the loudness meter counts the time and the gate stays shut.
+        pane.raw = vec![60.0, 0.0];
+        pane.follow_reduction(0.016);
+        assert!(moved(&mut pane));
+        for frame in 0..200 {
+            let loudness = Some(Loudness { seconds: frame as f32 * 0.016, ..Loudness::default() });
+            pane.follow_readings(&Readings { loudness, ..silence }, 0.016);
+            pane.follow_reduction(0.016);
+            assert!(!moved(&mut pane) || frame < 100, "frame {frame}");
+        }
+        assert_eq!((pane.readings.detector, &pane.reduction[..]), (0.0, &[60.0, 0.0][..]));
+        // A reduction that is over falls back to nothing.
+        pane.raw = vec![0.0, 0.0];
+        pane.follow_reduction(0.016);
+        assert!(moved(&mut pane) && pane.reduction[0] > 50.0);
+        (0..200).for_each(|_| pane.follow_reduction(0.016));
+        assert!(moved(&mut pane) && pane.reduction == [0.0, 0.0]);
+        pane.follow_reduction(0.016);
+        assert!(!moved(&mut pane));
+    }
+
+    #[test]
+    fn a_knob_being_turned_is_told_from_one_let_go_of() {
+        use egui::{Event, PointerButton, pos2, vec2};
+        let moved = Event::PointerMoved(pos2(3.0, 4.0));
+        let button = |pressed| Event::PointerButton { pos: pos2(3.0, 4.0), button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Default::default(),
+        };
+        // The mouse passing over changes nothing in the other windows.
+        assert_eq!(Hand::told(&[], false, false), Hand::Idle);
+        assert_eq!(Hand::told(&[moved.clone(), Event::PointerGone], false, false), Hand::Idle);
+        // Pressed, held, let go.
+        assert_eq!(Hand::told(&[button(true)], true, false), Hand::Done);
+        assert_eq!(Hand::told(std::slice::from_ref(&moved), true, false), Hand::Holds);
+        assert_eq!(Hand::told(&[], true, false), Hand::Holds);
+        assert_eq!(Hand::told(&[moved.clone(), button(false)], false, true), Hand::Done);
+        // The wheel over a knob, and something typed.
+        assert_eq!(Hand::told(std::slice::from_ref(&wheel), false, false), Hand::Holds);
+        assert_eq!(Hand::told(&[wheel, Event::Text("5".into())], false, false), Hand::Done);
+    }
+
+    #[test]
+    fn a_tap_that_is_over_within_one_frame_moves_no_window() {
+        use egui::{Event, PointerButton, RawInput, pos2};
+        let at = pos2(3.0, 4.0);
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let ctx = egui::Context::default();
+        // Whether a frame has a press in it, and whether that moves a window.
+        let frame = |events: Vec<Event>| {
+            let mut seen = (false, false);
+            let mut output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                seen = ui.input(|i| (i.pointer.primary_pressed(), pressed_and_held(i)));
+            });
+            // Nothing is painted here, so nobody takes the textures.
+            output.textures_delta.clear();
+            seen
+        };
+        assert_eq!(frame(vec![Event::PointerMoved(at), button(true), button(false)]), (true, false));
+        // Pressed, held, let go: begun once, as it goes down.
+        assert_eq!(frame(vec![button(true)]), (true, true));
+        assert_eq!(frame(vec![Event::PointerMoved(pos2(5.0, 6.0))]), (false, false));
+        assert_eq!(frame(vec![button(false)]), (false, false));
+    }
 
     #[test]
     fn a_window_inside_the_screen_stays_where_it_is() {

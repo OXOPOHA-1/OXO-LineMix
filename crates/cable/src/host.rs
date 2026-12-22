@@ -163,6 +163,15 @@ impl CableHost {
         }
     }
 
+    /// LineMix is about to have the driver unplug cable `id` itself (see
+    /// `attach::detach`): its connection closing is then said as the
+    /// unplugging it is, not as a failure.
+    pub fn expect_unplug(&self, id: u32) {
+        if let Some(session) = self.shared.cables.lock().get(&id).and_then(|slot| slot.session.as_ref()) {
+            session.expect_unplug();
+        }
+    }
+
     /// Remove a cable. If it is attached, Windows sees it unplugged.
     pub fn remove(&self, id: u32) {
         if let Some(slot) = self.shared.cables.lock().remove(&id)

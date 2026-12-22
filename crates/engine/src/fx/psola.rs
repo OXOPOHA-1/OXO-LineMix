@@ -52,6 +52,36 @@ const REGISTER_SECONDS: f32 = 0.5;
 /// How far below the floor a single note may dip before it is raised on
 /// its own, semitones.
 const BOTTOM_SEMITONES: f32 = 3.0;
+/// A note dipping below the floor is raised on its own only once it is held
+/// (see `Psola::lay_grains`): from this long, s, fully this much later; and
+/// never in the first of a voiced stretch, s.
+const HELD_SECONDS: f32 = 0.15;
+const HELD_RAMP_SECONDS: f32 = 0.1;
+const ONSET_SECONDS: f32 = 0.08;
+/// Where the voice sits is remembered over about this long, s (see
+/// `Psola::believed`).
+const USUAL_SECONDS: f32 = 2.0;
+/// A period this far from the usual one, octaves, is a strange one: as
+/// likely the ringing of a vowel, or two periods taken for one, as the voice.
+const STRANGE_OCTAVES: f32 = 0.4;
+/// How many looks in a row a period far shorter than usual is waited for.
+const STRANGE_LOOKS: u32 = 3;
+/// A period this near the usual one, octaves, is taken at the first look
+/// where a voice starts.
+const FAMILIAR_OCTAVES: f32 = 0.25;
+/// How good, against the best, the shortest period has to be to be taken:
+/// near the usual one, and elsewhere.
+const GOOD_ENOUGH: f32 = 0.88;
+const GOOD_ENOUGH_STRANGE: f32 = 0.97;
+/// How much of its power a voice has to keep where it is cut, or the cut is
+/// slid (see `Psola::keep_level`): -5 dB; and, where no cut keeps that much,
+/// how much of what the best would keep: -1 dB.
+const KEPT: f32 = 0.316;
+const NEAR_BEST: f32 = 0.8;
+/// The share a new look at what is kept has against those before it, and the
+/// most a cut is slid at one pulse, in periods.
+const LOOK_SHARE: f32 = 0.7;
+const SLIDE_MOST: f32 = 0.15;
 /// How alike the voice must be to itself one period on to count as voiced.
 const VOICED: f32 = 0.55;
 /// Frames kept clear past the end of a grain: the four-point curve that
@@ -87,6 +117,19 @@ pub(crate) struct Psola {
     /// middle, so that one wrong reading (an octave off, a gap) does not
     /// break a voice.
     found: [f32; 3],
+    /// How much of its power the voice keeps, by where in its period it is
+    /// cut: the mean over the period, and how far above it at the cut there
+    /// is and a quarter of a period on; none before the first look.
+    keeps: Option<[f32; 3]>,
+    /// How far the cut has been slid from where it was when the voice
+    /// started, frames, up to half a period either way.
+    slid: f32,
+    /// The period the voice usually has, frames (0 till one is heard), over
+    /// how many looks it was taken, and how many looks in a row have now
+    /// heard one far shorter.
+    usual: f32,
+    usual_looks: f32,
+    strange: u32,
     /// Where the last grain was cut, absolute frames.
     last_centre: f64,
     tracked_at: u64,
@@ -103,6 +146,9 @@ pub(crate) struct Psola {
     pitch: f32,
     formant: f32,
     monotone: f32,
+    /// How far of the way to the one note the pitch is held, 0 to 1: at 1
+    /// the note alone, below it the voice's own tune flattened towards it.
+    monotone_share: f32,
     grain: Vec<f32>,
     /// The spacing the grains of a voice are laid at, before the pitch
     /// moves it, evened out from one pulse to the next; 0 where none is.
@@ -125,6 +171,12 @@ pub(crate) struct Psola {
     /// Where the voice moved sits of late (log2 Hz, 0 for not yet): its
     /// register, which the floor raises as a whole (see `Psola::shape`).
     register: f32,
+    /// How long the voice has gone on since it last had no period, and how
+    /// long it has dipped below the floor, s; and how much (log2 of the
+    /// ratio) its notes have been raised on their own of late, once held.
+    voiced_for: f32,
+    dipped_for: f32,
+    raised: f32,
     /// Autotune: how much of the way to the note it is pulled (0 for none),
     /// the notes of the scale (a bit for each of the twelve, C first), how
     /// fast it gets there (s, 0 at once), and where it is: the note pulled
@@ -185,6 +237,7 @@ impl Psola {
             pitch: 1.0,
             formant: 1.0,
             monotone: 0.0,
+            monotone_share: 1.0,
             grain: Vec::with_capacity(4 * longest_period),
             even: 0.0,
             evening: 0.0,
@@ -195,6 +248,9 @@ impl Psola {
             hold: 0,
             held: 0,
             register: 0.0,
+            voiced_for: 0.0,
+            dipped_for: 0.0,
+            raised: 0.0,
             tune: 0.0,
             tune_notes: 0,
             tune_speed: 0.0,
@@ -203,6 +259,11 @@ impl Psola {
             tune_centre: 0.0,
             tune_hold: TUNE_HOLD,
             tune_centre_seconds: TUNE_CENTRE_SECONDS,
+            keeps: None,
+            slid: 0.0,
+            usual: 0.0,
+            usual_looks: 0.0,
+            strange: 0,
             last_energy: 0.0,
             burst: false,
         }
@@ -214,6 +275,20 @@ impl Psola {
         self.pitch = if pitch.is_finite() { pitch.clamp(0.25, 4.0) } else { 1.0 };
         self.formant = if formant.is_finite() { formant.clamp(MIN_FORMANT, MAX_FORMANT) } else { 1.0 };
         self.monotone = if monotone.is_finite() { monotone.clamp(0.0, HIGHEST_HZ) } else { 0.0 };
+    }
+
+    /// How far of the way to the one note the pitch is held (see
+    /// `monotone_share`); 1 unless set.
+    pub(crate) fn hold_note(&mut self, share: f32) {
+        self.monotone_share = if share.is_finite() { share.clamp(0.0, 1.0) } else { 1.0 };
+    }
+
+    /// The spacing of the pulses of a voice held at one note: the note's
+    /// own, or, held only part of the way, between the spacing the voice
+    /// would have (`own`) and the note's, evenly by pitch.
+    fn note_spacing(&self, own: f32) -> f32 {
+        let note = self.rate as f32 / self.monotone;
+        if self.monotone_share >= 1.0 || own <= 0.0 { note } else { own * (note / own).powf(self.monotone_share) }
     }
 
     /// How a voice moved up is to be smoothed, so that it sounds like
@@ -282,14 +357,22 @@ impl Psola {
         self.last_centre = f64::MIN;
         self.even = 0.0;
         self.before_cut = 0;
+        self.keeps = None;
+        self.slid = 0.0;
         self.held = 0;
         self.register = 0.0;
+        self.voiced_for = 0.0;
+        self.dipped_for = 0.0;
+        self.raised = 0.0;
         self.tune_target = 0.0;
         self.tune_offset = 0.0;
         self.tune_centre = 0.0;
         self.tracked_at = 0;
         self.track.fill(0.0);
         self.low = [0.0; 4];
+        self.usual = 0.0;
+        self.usual_looks = 0.0;
+        self.strange = 0;
         self.last_energy = 0.0;
         self.burst = false;
     }
@@ -328,13 +411,19 @@ impl Psola {
                 }
                 // A voice starting after a pause is taken once two looks in a
                 // row agree on it: a single one is as likely the burst of a
-                // consonant, which stays a noise.
-                if steady > 0.0 && self.period <= 0.0 {
+                // consonant, which stays a noise. Unless it is the pitch this
+                // voice usually has, which a burst hits only by chance: that
+                // is taken at once, or the first pulse of a syllable goes out
+                // unmoved, a man's grunt before a woman's vowel.
+                if self.period <= 0.0 && self.octaves_from_usual(found).is_some_and(|off| off.abs() < FAMILIAR_OCTAVES) {
+                    steady = found;
+                } else if steady > 0.0 && self.period <= 0.0 {
                     let [_, before, now] = self.found;
                     if before <= 0.0 || now <= 0.0 || (before / now).max(now / before) > 1.15 {
                         steady = 0.0;
                     }
                 }
+                let steady = self.believed(steady);
                 if steady > 0.0 {
                     self.period = steady;
                     self.held = 0;
@@ -383,6 +472,41 @@ impl Psola {
         }
     }
 
+    /// How far a period is from the one the voice usually has, octaves; none
+    /// while either is not known.
+    fn octaves_from_usual(&self, period: f32) -> Option<f32> {
+        (period > 0.0 && self.usual > 0.0).then(|| (period / self.usual).log2())
+    }
+
+    /// The period to go by when `steady` is heard, and the usual one learnt
+    /// from it.
+    ///
+    /// A vowel's ringing repeats itself too, two to four times in a period,
+    /// and where the voice starts, fades or closes its lips it is heard
+    /// instead of the voice for 10 to 25 ms: the pitch leapt an octave or two
+    /// up and back, a croak (1.5 s of it in 70 s of nine people talking).
+    /// So a period far shorter than usual has to last before it is gone by.
+    /// Till then the voice goes on as it was, or as it usually is.
+    fn believed(&mut self, steady: f32) -> f32 {
+        let Some(off) = self.octaves_from_usual(steady) else {
+            if steady > 0.0 {
+                self.usual = steady;
+                self.usual_looks = 1.0;
+            } else if self.period <= 0.0 {
+                self.strange = 0;
+            }
+            return steady;
+        };
+        self.strange = if off < -STRANGE_OCTAVES { self.strange + 1 } else { 0 };
+        if (1..=STRANGE_LOOKS).contains(&self.strange) {
+            let going_on = self.octaves_from_usual(self.period).is_some_and(|off| off.abs() < STRANGE_OCTAVES);
+            return if going_on { self.period } else { self.usual };
+        }
+        self.usual_looks = (self.usual_looks + 1.0).min(USUAL_SECONDS / TRACK_SECONDS);
+        self.usual *= (steady / self.usual).powf(1.0 / self.usual_looks);
+        steady
+    }
+
     /// The period of what was heard last, frames; 0 where there is none.
     fn find_period(&mut self) -> f32 {
         let len = self.track.len();
@@ -427,8 +551,12 @@ impl Psola {
             return 0.0;
         }
         // The shortest lag nearly as good as the best: not a period twice
-        // over.
-        let lag = (shortest..longest).find(|lag| scores[*lag] >= 0.88 * best && is_peak(&scores, *lag));
+        // over. Far from where the voice usually is, it has to be as good as
+        // the best, or a vowel's ringing is taken for the voice.
+        let usual = self.usual / step;
+        let (from, to) = (usual * 2f32.powf(-STRANGE_OCTAVES), usual * 2f32.powf(STRANGE_OCTAVES));
+        let enough = |lag: usize| if (from..to).contains(&(lag as f32)) { GOOD_ENOUGH } else { GOOD_ENOUGH_STRANGE };
+        let lag = (shortest..longest).find(|lag| scores[*lag] >= enough(*lag) * best && is_peak(&scores, *lag));
         let Some(lag) = lag else {
             return 0.0;
         };
@@ -478,6 +606,103 @@ impl Psola {
         2f32.powf(self.tune_offset / 12.0)
     }
 
+    /// The power of the voice round `at`, and the power it would have laid
+    /// down cut there, if it went on for good as it is there: its grains
+    /// `spacing` apart, reaching `reach` frames of the input either way.
+    fn powers(&self, at: i64, period: f32, spacing: f32, reach: f32) -> (f32, f32) {
+        let mask = self.ring - 1;
+        let mid = |from: f32| {
+            let index = ((at + from.round() as i64).clamp(0, self.taken as i64 - 1) as usize) & mask;
+            self.input[0][index] + self.input[1][index]
+        };
+        let step = (period / 64.0).max(1.0);
+        let points = (period / step) as usize;
+        let came = (0..points).map(|n| mid(step * n as f32 - period * 0.5).powi(2)).sum::<f32>() / points as f32;
+        // One period of what is laid down, in the time of the input: over
+        // each point of it all the grains that reach there.
+        let apart = spacing * self.formant;
+        let points = ((apart / step) as usize).max(8);
+        let mut laid = 0.0f32;
+        for n in 0..points {
+            let point = apart * n as f32 / points as f32;
+            let (mut sum, mut weight) = (0.0f32, 1e-6f32);
+            let mut from = point - ((reach + point) / apart).floor() * apart;
+            while from < reach {
+                let window = (0.5 * PI * from / reach).cos().powi(2);
+                sum += window * mid(from);
+                weight += window;
+                from += apart;
+            }
+            laid += (sum / weight).powi(2);
+        }
+        (came, laid / points as f32)
+    }
+
+    /// Slide the cut along the voice where it would sink cut here, and give
+    /// how far, frames. What is in the grains stays where it was: they are
+    /// laid further on by as much.
+    ///
+    /// Where a voice starts, the first cut falls anywhere in its period, and
+    /// the cuts after it fall alike. Moved to another pitch, the harmonics of
+    /// the voice fall between those it had, and each is made of the two
+    /// beside it, as they stand in the grain. Cut far from the pulse, they
+    /// stand against each other and cancel: an "m" or an "n" (hardly more
+    /// than two harmonics) sank by 9 to 12 dB and swelled back, a croak, that
+    /// was there one time and not the next.
+    ///
+    /// As only neighbours meet, how much is kept goes up and down once round
+    /// the period, a cosine: four looks a quarter of a period apart give all
+    /// of it. As long as the cut keeps enough it is left alone; where it does
+    /// not, it goes to the nearest place that does (never through the worst
+    /// one), and back to its own as soon as that will do. Drawn onto the
+    /// pulse all the time, it was never still, and that made the top of the
+    /// voice rough.
+    fn keep_level(&mut self, period: f32, spacing: f32, reach: f32) -> i64 {
+        const TURN: f32 = std::f32::consts::TAU;
+        let centre = self.mark.round() as i64;
+        // As late as there is sound for: to know of a change in time.
+        let quarter = 0.25 * period;
+        let room = (self.taken as i64 - 1 - MARGIN as i64 - centre) as f32 - reach;
+        let late = (room / quarter).floor().clamp(-1.0, 2.0) as i64;
+        let (mut came, mut laid) = (0.0f32, [0.0f32; 4]);
+        for on in late - 3..=late {
+            let (there, kept) = self.powers(centre + (on as f32 * quarter).round() as i64, period, spacing, reach);
+            came += 0.25 * there;
+            laid[on.rem_euclid(4) as usize] = kept;
+        }
+        let new = [0.25 * laid.iter().sum::<f32>(), 0.5 * (laid[0] - laid[2]), 0.5 * (laid[1] - laid[3])].map(|value| value / came);
+        // Silence, or a sound too loud to square, says nothing.
+        if new.iter().any(|value| !value.is_finite()) {
+            return 0;
+        }
+        let first = self.keeps.is_none();
+        let old = self.keeps.unwrap_or(new);
+        let [mean, here, on] = std::array::from_fn(|n| old[n] + LOOK_SHARE * (new[n] - old[n]));
+        // The angles run from the best place to cut.
+        let swing = here.hypot(on).max(1e-9);
+        let now = (-on).atan2(here);
+        let enough = KEPT.min(NEAR_BEST * (mean + swing));
+        let widest = ((enough - mean) / swing).clamp(-1.0, 1.0).acos();
+        let home = now - TURN * self.slid / period;
+        let home = home - TURN * (home / TURN).round();
+        let aim = if home.abs() <= widest { home } else { now.clamp(-widest, widest) };
+        // Nothing of the voice is laid yet at its first pulse: at once.
+        let most = if first { 0.5 } else { SLIDE_MOST };
+        let by = (((aim - now) / TURN).clamp(-most, most) * period).round();
+        // Never onto sound that has not come in yet.
+        let by = by.min((room - 1.0).floor().max(0.0));
+        self.mark += f64::from(by);
+        self.last_centre += f64::from(by);
+        self.place += f64::from(by) / f64::from(self.formant);
+        self.slid += by;
+        if self.slid.abs() > 0.5 * period {
+            self.slid -= period * self.slid.signum();
+        }
+        let (sin, cos) = (TURN * by / period).sin_cos();
+        self.keeps = Some([mean, here * cos + on * sin, on * cos - here * sin]);
+        by as i64
+    }
+
     /// Cut the grain at the next mark and lay it down at every place that
     /// falls to it, then move the mark on by a period.
     fn lay_grains(&mut self) {
@@ -493,7 +718,10 @@ impl Psola {
         // several peaks nearly as strong, and the cut would jump between
         // them, which rattles.)
         let gap = self.mark - self.last_centre;
-        let follows = self.last_centre > 0.0 && gap > f64::from(period) * 0.5 && gap < f64::from(period) * 1.6;
+        // (Before the first cut `last_centre` is far below any frame. A cut
+        // slid back to before the first frame counts as any other: taken for
+        // none, the voice would start over and over at one place.)
+        let follows = gap > f64::from(period) * 0.5 && gap < f64::from(period) * 1.6;
         if voiced && follows {
             let reach = (f64::from(period) * 0.25).max(1.0) as i64;
             let expected = (self.last_centre + f64::from(period)).round() as i64;
@@ -504,7 +732,7 @@ impl Psola {
             // longest period. A cut further on would read sound that has not
             // come in yet: what the ring still holds from long ago, laid into
             // the voice as a crackle.
-            let spacing = if self.monotone > 0.0 { self.rate as f32 / self.monotone } else { period / self.pitch };
+            let spacing = if self.monotone > 0.0 { self.note_spacing(period / self.pitch) } else { period / self.pitch };
             let extent = period.max(spacing * self.formant).min(self.longest_period as f32).ceil() as i64 + 3;
             let mid = |at: i64| {
                 let index = (at.max(0) as usize) & mask;
@@ -537,9 +765,9 @@ impl Psola {
             period
         };
         self.last_centre = self.mark;
-        let centre = self.mark.round() as i64;
+        let mut centre = self.mark.round() as i64;
         // The pulse before this one, if the voice has gone on through it.
-        let earlier = if voiced && follows { self.before_cut } else { 0 };
+        let mut earlier = if voiced && follows { self.before_cut } else { 0 };
         // Its places: the next ones as far as the mark reaches.
         // A man's voice is uneven from one pulse to the next; laid down as
         // unevenly a pitch higher, it sounds a man's voice sped up rather
@@ -554,7 +782,7 @@ impl Psola {
         let spacing = if !voiced {
             period as f64
         } else if self.monotone > 0.0 {
-            f64::from(self.rate as f32 / self.monotone)
+            f64::from(self.note_spacing(self.even / self.pitch))
         } else {
             {
                 // Moved as asked, then raised where it would fall too low.
@@ -575,8 +803,34 @@ impl Psola {
                     // A note that still dips far below is raised on its own.
                     let bottom = self.floor * 2f32.powf(-BOTTOM_SEMITONES / 12.0);
                     let now = self.rate as f32 / self.even * ratio;
-                    if now < bottom {
-                        ratio *= (bottom / now).powf(self.floor_strength);
+                    let lift = if now < bottom { (bottom / now).powf(self.floor_strength) } else { 1.0 };
+                    // But only once it is held. A dip that passes (a creak
+                    // or a growl for a moment, the restarts of a rolled r,
+                    // a syllable starting low) raised on its own jumped up
+                    // a few semitones by itself for its tens of milliseconds,
+                    // a squeak, and only 2% of creaky moments were moved as
+                    // asked (44% moved plainly). The creaks in the speech
+                    // measured last under 95 ms (19 in 20); a low note held
+                    // past 150 ms is raised on its own, reached over 100 ms,
+                    // as before. Till then it is raised as much as the
+                    // voice's held notes have been of late.
+                    self.voiced_for += seconds;
+                    self.dipped_for = if lift > 1.0 { self.dipped_for + seconds } else { 0.0 };
+                    let usual = lift.min(2f32.powf(self.raised));
+                    let held = (self.dipped_for - HELD_SECONDS) / HELD_RAMP_SECONDS;
+                    let start = self.voiced_for < ONSET_SECONDS;
+                    let used = if start || held <= 0.0 {
+                        usual
+                    } else if held < 1.0 {
+                        usual * (lift / usual).powf(held)
+                    } else {
+                        lift
+                    };
+                    if used > 1.0 {
+                        ratio *= used;
+                    }
+                    if !start && (self.dipped_for == 0.0 || held >= 1.0) {
+                        self.raised += (used.log2() - self.raised) * (1.0 - (-seconds / REGISTER_SECONDS).exp());
                     }
                 }
                 if self.tune > 0.0 && self.tune_notes != 0 {
@@ -586,6 +840,8 @@ impl Psola {
             }
         };
         if !voiced {
+            self.voiced_for = 0.0;
+            self.dipped_for = 0.0;
             // A new phrase finds its own note.
             self.tune_target = 0.0;
             self.tune_offset = 0.0;
@@ -598,7 +854,6 @@ impl Psola {
         // own, the two would beat against it, a rattle (an r rolled through
         // the voice). Halved, the difference is gone.
         let between_pulses = self.interpolate && earlier > 0 && self.monotone <= 0.0;
-        let reach = if between_pulses { self.mark } else { self.mark + f64::from(cut_period) * 0.5 };
         // Squeezed or stretched by the formant ratio.
         // At least twice the spacing, so that grains always overlap: laid
         // further apart than they are long (a voice moved down, its formants
@@ -608,6 +863,17 @@ impl Psola {
         let natural = (2 * half) as f32 / self.formant;
         let widest = 2.0 * self.longest_period as f32 / self.formant;
         let full_length = natural.max(2.0 * spacing as f32).min(widest).round().max(4.0) as usize;
+        if voiced {
+            if !follows {
+                (self.keeps, self.slid) = (None, 0.0);
+            }
+            let by = self.keep_level(period, spacing as f32, full_length as f32 * self.formant * 0.5);
+            centre += by;
+            if earlier > 0 {
+                earlier += by;
+            }
+        }
+        let reach = if between_pulses { self.mark } else { self.mark + f64::from(cut_period) * 0.5 };
         let given = self.given as f64;
         while self.place < reach {
             // A grain that would start where the sound has already gone out
@@ -929,6 +1195,131 @@ pub(crate) mod tests {
         assert!(hard + 15.0 < soft, "on the new note {hard} ms after the step made hard, {soft} ms at 100%");
     }
 
+    /// The period gone by, look by look, as Hz (0 for none).
+    fn followed(mono: &[f32], rate: u32) -> Vec<f32> {
+        let mut psola = Psola::new(rate);
+        psola.set(1.8, 1.2, 0.0);
+        mono.chunks((TRACK_SECONDS * rate as f32) as usize)
+            .map(|look| {
+                let mut block: Vec<f32> = look.iter().flat_map(|v| [*v, *v]).collect();
+                psola.run(&mut block);
+                if psola.period > 0.0 { rate as f32 / psola.period } else { 0.0 }
+            })
+            .collect()
+    }
+
+    /// An "m" from `turn` of a period on: hardly more than two harmonics, at
+    /// -20.9 dB.
+    fn hum(turn: f32) -> f32 {
+        let tone = |k: f32| (std::f32::consts::TAU * k * turn).cos();
+        0.1 * (tone(1.0) + 0.8 * tone(2.0) + 0.1 * tone(3.0))
+    }
+
+    /// The level of `mono` over each 20 ms, dB.
+    fn levels(mono: &[f32], rate: u32) -> Vec<f32> {
+        let part = rate as usize / 50;
+        mono.chunks_exact(part).map(|part| 10.0 * (part.iter().map(|v| v * v).sum::<f32>() / part.len() as f32 + 1e-12).log10()).collect()
+    }
+
+    #[test]
+    fn a_hum_keeps_its_level_wherever_the_voice_starts() {
+        // Cut far from the pulse its harmonics cancelled, and how loud it
+        // came out hung on where in its period it began.
+        let (rate, hz) = (48_000u32, 140.0);
+        let mut left_alone = 0;
+        for start in 0..16 {
+            let input: Vec<f32> = (0..rate)
+                .flat_map(|n| [if n < rate / 5 { 0.0 } else { hum(hz * n as f32 / rate as f32 + start as f32 / 16.0) }; CHANNELS])
+                .collect();
+            let mut psola = Psola::new(rate);
+            psola.set(1.78, 1.22, 0.0);
+            psola.shape(0.8, true, 0.0, 0.0, 0.0);
+            let mut audio = input;
+            audio.chunks_mut(480 * CHANNELS).for_each(|block| psola.run(block));
+            let mono: Vec<f32> = audio.chunks_exact(CHANNELS).map(|frame| frame[0]).collect();
+            // From 60 ms after it is heard on.
+            let after = levels(&mono[rate as usize * 29 / 100..], rate);
+            let (low, high) = after.iter().fold((f32::MAX, f32::MIN), |(low, high), level| (low.min(*level), high.max(*level)));
+            assert!(low > -27.0, "started at {start}/16, it sank to {low:.1} dB");
+            assert!(high - low < 1.5, "started at {start}/16, it swelled from {low:.1} to {high:.1} dB");
+            left_alone += usize::from(psola.slid == 0.0);
+        }
+        // Where it keeps its level the cut is not touched.
+        assert!((4..=12).contains(&left_alone), "left alone {left_alone} times in 16");
+    }
+
+    #[test]
+    fn a_vowel_going_over_into_a_hum_does_not_sink() {
+        // The cut good for the vowel need not be good for the "m" after it.
+        let (rate, hz) = (48_000u32, 140.0);
+        for turned in 0..8 {
+            let input: Vec<f32> = (0..rate)
+                .flat_map(|n| {
+                    let seconds = n as f32 / rate as f32;
+                    let vowel = 0.5 * (std::f32::consts::TAU * hz * seconds).cos().max(0.0).powi(7) - 0.09;
+                    let along = ((seconds - 0.4) / 0.02).clamp(0.0, 1.0);
+                    [vowel * (1.0 - along) + hum(hz * seconds + turned as f32 / 8.0) * along; CHANNELS]
+                })
+                .collect();
+            let out = run_shaped(rate, 1.78, 1.22, (0.8, true, 0.0, 0.0), &input);
+            // 40 ms after the vowel is gone, a latency later.
+            let after = levels(&out[rate as usize * 49 / 100..], rate);
+            let low = after.iter().copied().fold(f32::MAX, f32::min);
+            assert!(low > -27.0, "turned by {turned}/8, it sank to {low:.1} dB: {after:.1?}");
+        }
+    }
+
+    #[test]
+    fn a_voice_there_from_the_first_frame_goes_through() {
+        // The first cut may be slid back to before the first frame: it must
+        // not be laid there again and again.
+        for rate in [44_100u32, 48_000, 96_000, 192_000] {
+            for start in 0..10 {
+                let voice: Vec<f32> = (0..rate / 2)
+                    .flat_map(|n| {
+                        let turn = 170.0 * n as f32 / rate as f32 + start as f32 / 10.0;
+                        [0.2 * (std::f32::consts::TAU * turn).sin().max(0.0).powi(3); CHANNELS]
+                    })
+                    .collect();
+                let out = run_shaped(rate, 1.78, 1.22, (0.8, true, 245.0, 0.6), &voice);
+                assert_eq!(out.len(), voice.len() / CHANNELS);
+                let part = &out[out.len() / 2..];
+                let level = (part.iter().map(|v| v * v).sum::<f32>() / part.len() as f32).sqrt();
+                assert!((0.02..0.2).contains(&level), "{rate} Hz, start {start}: {level}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_vowels_ringing_heard_for_a_moment_is_not_taken_for_the_voice() {
+        // As a voice closes its lips a harmonic near the ringing is nearly
+        // all that is left for a while: the pitch leapt to it and back.
+        let rate = 48_000;
+        let hz = 138.0;
+        let voice: Vec<f32> = (0..rate * 2)
+            .map(|n| {
+                let t = n as f32 / rate as f32;
+                // A tenth of a second in every 400 ms.
+                let left = if t % 0.4 > 0.3 { 0.25 } else { 1.0 };
+                let tone = |k: f32| (std::f32::consts::TAU * hz * k * t).sin();
+                0.2 * (left * (tone(1.0) + 0.5 * tone(2.0) + 0.3 * tone(4.0)) + tone(3.0))
+            })
+            .collect();
+        let heard = followed(&voice, rate);
+        let leapt = heard.iter().skip(20).filter(|heard| **heard > hz * 1.3).count();
+        assert_eq!(leapt, 0, "{leapt} looks of {} an octave or more up", heard.len());
+    }
+
+    #[test]
+    fn a_voice_that_really_goes_an_octave_up_is_followed() {
+        let rate = 48_000;
+        let line: Vec<f32> = sung(rate, 2.0, |t| if t < 1.0 { 130.0 } else { 260.0 }).into_iter().step_by(CHANNELS).collect();
+        let heard = followed(&line, rate);
+        let there = heard.iter().skip(200).position(|heard| (heard / 260.0 - 1.0).abs() < 0.05).expect("never followed") as f32 * TRACK_SECONDS;
+        assert!(there < 0.06, "followed after {there} s");
+        assert!(heard[220..].iter().all(|heard| (heard / 260.0 - 1.0).abs() < 0.05), "not held");
+    }
+
     #[test]
     fn autotune_holds_its_note_through_a_vibrato() {
         // Chosen moment by moment, the note flipped to its neighbour with
@@ -994,6 +1385,29 @@ pub(crate) mod tests {
         let high = run_shaped(rate, 1.78, 1.22, (0.8, true, 245.0, 0.6), &vowel(rate, 150.0, 1.2));
         let heard = pitch_of(&high, rate);
         assert!((heard - 267.0).abs() < 12.0, "pitch {heard:.1} Hz, wanted 267 (above the floor)");
+    }
+
+    #[test]
+    fn a_brief_dip_is_raised_as_the_voice_around_it_and_a_held_one_on_its_own() {
+        // A voice at 140 Hz dips to 90 Hz, once for 60 ms (a creak that
+        // passes) and once for 500 ms (a low note held), raised as a woman:
+        // the brief dip comes out moved as the voice around it is, the held
+        // one is raised on its own toward the floor once held.
+        let rate = 48_000;
+        let hz = |t: f32| if (1.0..1.06).contains(&t) || (2.0..2.5).contains(&t) { 90.0 } else { 140.0 };
+        let input = sung(rate, 3.0, hz);
+        let woman = (0.8, true, 245.0, 0.6);
+        let out = run_shaped(rate, 2f32.powf(10.0 / 12.0), 1.22, woman, &input);
+        let (heard_in, heard_out) = (contour(&input.iter().step_by(2).copied().collect::<Vec<_>>(), rate), contour(&out, rate));
+        // The shifter's delay is about 30 ms: three looks of 10 ms.
+        let moved = |at: f32| {
+            let i = (at * 100.0) as usize;
+            12.0 * (heard_out[i + 3] / heard_in[i]).log2()
+        };
+        let (around, brief, held) = (moved(0.9), moved(1.03), moved(2.45));
+        println!("moved by: around {around:.2} st, brief dip {brief:.2}, held dip at its end {held:.2}");
+        assert!((brief - around).abs() < 1.0, "a brief dip moved {brief:.2} st, the voice around it {around:.2}");
+        assert!(held > around + 1.0, "a held low note is no longer raised on its own: {held:.2} st, around {around:.2}");
     }
 
     #[test]

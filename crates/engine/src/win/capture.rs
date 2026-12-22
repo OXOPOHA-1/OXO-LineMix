@@ -1,5 +1,6 @@
 //! Capture streams: one realtime thread per open source.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -140,7 +141,12 @@ pub(super) struct Stream {
     pub(super) format: StreamFormat,
     pub(super) event: Event,
     /// Nothing has been read from it yet.
-    pub(super) fresh: std::cell::Cell<bool>,
+    pub(super) fresh: Cell<bool>,
+    /// Where its next packet should begin, in the device's own count of
+    /// frames, and when it was last looked into: they tell of lost sound how
+    /// much of it is gone and who was late.
+    next: Cell<u64>,
+    looked_at: Cell<Instant>,
 }
 
 /// Returns true if the loop ended because the owner asked it to.
@@ -302,6 +308,13 @@ fn run(
         unsafe {
             let _ = stream.client.Stop();
         }
+    }
+    // Every way a stream that ran ends is said: one let go of without a
+    // word could not be told apart from one still running when the log is
+    // read.
+    match stopped_by_owner {
+        true => log::info!("capture {target:?} closed: no longer wanted (its source, or every line from it, taken away; or nothing it feeds open)"),
+        false => log::info!("capture {target:?} closed: it ended (opened again if still wanted)"),
     }
     stopped_by_owner
 }
@@ -534,22 +547,28 @@ unsafe fn drain(
     block: &mut Vec<f32>,
     chain: &mut SourceChain,
 ) -> windows::core::Result<bool> {
+    let mut away = Duration::ZERO;
     unsafe {
         let mut any = false;
         loop {
+            // The longest the device was kept waiting: since the last call,
+            // or while the effects worked on the packet before this one.
+            away = away.max(stream.looked_at.replace(Instant::now()).elapsed());
             if stream.capture.GetNextPacketSize()? == 0 {
                 return Ok(any);
             }
             let mut data = std::ptr::null_mut();
             let mut frames = 0u32;
             let mut flags = 0u32;
-            stream.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+            let mut position = 0u64;
+            stream.capture.GetBuffer(&mut data, &mut frames, &mut flags, Some(&mut position), None)?;
             // Windows lost some of what was recorded before this packet
             // (the first packet of a stream says so too: nothing came
             // before it).
             let first = stream.fresh.replace(false);
+            let expected = stream.next.replace(position.wrapping_add(u64::from(frames)));
             if flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0 && !first {
-                shared.health.glitch("Windows lost recorded sound: the capture was not read in time");
+                shared.health.glitch_told(|| lost_sound(position.saturating_sub(expected), stream.format.rate, away));
             }
             shared.health.flowing();
             if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
@@ -605,12 +624,36 @@ pub(super) unsafe fn open(target: &CaptureTarget) -> Result<Stream, OpenError> {
         client.SetEventHandle(event.handle()).map_err(|e| OpenError::from_win("event handle", &e))?;
         let capture: IAudioCaptureClient =
             client.GetService().map_err(|e| OpenError::from_win("capture service", &e))?;
-        Ok(Stream { client, capture, format, event, fresh: std::cell::Cell::new(true) })
+        Ok(Stream {
+            client,
+            capture,
+            format,
+            event,
+            fresh: Cell::new(true),
+            next: Cell::new(0),
+            looked_at: Cell::new(Instant::now()),
+        })
     }
 }
 
 /// How much recorded sound Windows keeps for us, in units of 100 ns.
 const CAPTURE_ROOM_100NS: i64 = 2_000_000;
+
+/// What to say of `lost` frames missing from a recording that was last looked
+/// into so long ago (`away`). Kept waiting for longer than there is room for,
+/// the sound was lost here; else it never came, from Windows or the device.
+fn lost_sound(lost: u64, rate: u32, away: Duration) -> String {
+    let how_much = match lost {
+        0 => "some".to_owned(),
+        lost => format!("{:.1} ms", lost as f64 * 1000.0 / f64::from(rate.max(1))),
+    };
+    let away = away.as_secs_f64() * 1000.0;
+    if away * 10_000.0 >= CAPTURE_ROOM_100NS as f64 {
+        format!("{how_much} of recorded sound lost: LineMix came for it only after {away:.0} ms")
+    } else {
+        format!("{how_much} of recorded sound lost before it came to LineMix, by Windows or the device (last read {away:.0} ms before)")
+    }
+}
 
 /// Whether a capture device can give its sound as it is, past Windows'
 /// effects (`System.Devices.AudioDevice.RawProcessingSupported`).
@@ -752,5 +795,27 @@ unsafe fn open_process(pid: u32) -> Result<(IAudioClient, StreamFormat), OpenErr
             .map_err(fail("initialize process loopback"))?;
         let format = format::parse(&wave).expect("own format is valid");
         Ok((client, format))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lost sound is told of with its length, and with whose fault it is: a
+    /// log that blames LineMix for what Windows dropped sends one looking in
+    /// the wrong place.
+    #[test]
+    fn lost_sound_is_told_with_its_length_and_its_fault() {
+        let ms = Duration::from_millis;
+        assert_eq!(
+            lost_sound(480, 48_000, ms(12)),
+            "10.0 ms of recorded sound lost before it came to LineMix, by Windows or the device (last read 12 ms before)"
+        );
+        assert_eq!(lost_sound(4_800, 48_000, ms(310)), "100.0 ms of recorded sound lost: LineMix came for it only after 310 ms");
+        // A device that keeps no count of its frames still has it said.
+        assert!(lost_sound(0, 48_000, ms(12)).starts_with("some of recorded sound lost before"));
+        // Nor is a rate of nothing a reason to stop.
+        assert!(lost_sound(1, 0, ms(12)).starts_with("1000.0 ms"));
     }
 }

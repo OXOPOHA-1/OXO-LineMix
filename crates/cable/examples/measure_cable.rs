@@ -6,7 +6,7 @@
 //! high-speed UAC2 driver's are several ms off).
 //!
 //! ```text
-//! measure "LineMix Cable 1" [seconds] [proaudio]
+//! cargo run --release --example measure_cable -- "LineMix Cable 1" [seconds] [proaudio]
 //! ```
 //!
 //! The signals are quiet and go only into the cable; nothing is audible
@@ -85,7 +85,7 @@ fn qpc_100ns() -> i64 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let adapter = args.first().expect("usage: measure <cable name> [seconds] [proaudio]").clone();
+    let adapter = args.first().expect("usage: measure_cable <cable name> [seconds] [proaudio]").clone();
     let seconds: u64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(10);
     // Play and record from "Pro Audio" threads, as audio programs do. Without
     // it a busy machine makes this program itself late, and its own

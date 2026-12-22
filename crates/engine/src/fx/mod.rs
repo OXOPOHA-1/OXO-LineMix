@@ -23,6 +23,7 @@
 
 mod amp;
 mod analyser;
+mod compare;
 mod convolve;
 mod declick;
 mod delay;
@@ -31,6 +32,7 @@ mod dynamics;
 mod eel;
 mod eq;
 mod level;
+mod loudness;
 mod modulation;
 mod reverb;
 mod strip;
@@ -39,12 +41,15 @@ mod oversample;
 mod pitch;
 mod psola;
 mod voice;
+mod voice_choice;
+mod voice_net;
 mod voice_synth;
 mod script;
 pub(crate) mod soundboard;
 mod spectral;
 mod stereo;
 mod stft;
+mod tape;
 mod true_peak;
 mod k_weight;
 
@@ -63,10 +68,12 @@ pub use convolve::{ConvolveSpec, ImpulseStatus, MAX_IMPULSE_SECONDS, impulse_out
 pub use declick::DeclickSpec;
 pub use delay::{DelaySpec, MAX_DELAY_MS};
 pub use pitch::{MAX_SEMITONES, MAX_WINDOW_MS, MIN_WINDOW_MS, PitchSpec};
-pub use voice::{MAX_TUNE, MAX_TUNE_SPEED_MS, TUNE_FULL_PULL, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, VoiceCharacter, VoiceSpec};
+pub use voice::{MAX_TUNE, MAX_TUNE_SPEED_MS, TUNE_FULL_PULL, MAX_VOICE_FORMANT, MAX_VOICE_SHIFT, VoiceCharacter, VoiceSpec, VoiceWay};
+pub use voice_choice::{TunedVoices, VoiceChoice};
 pub use denoise::{DenoiseSpec, PRINT_POINTS, PRINT_SECONDS, PRINT_STEP_HZ};
 pub use dynamics::{CompressorSpec, GateSpec, LimiterSpec, MAX_LOOKAHEAD_MS, MAX_PRECOMP_MS};
 pub use level::{EchoSpec, LevellerSpec, MAX_ECHO_MS, MAX_FEEDBACK, MAX_TAPS, Tap};
+pub use loudness::MeterSpec;
 pub use modulation::{ModulationMode, ModulationPreset, ModulationSpec, ChorusKnobs, FlangerKnobs, PhaserKnobs, EnsembleKnobs, TremoloKnobs};
 pub use voice_synth::{NoteSource, WobbleFollow, VoiceSynthMode, VoiceSynthPreset, VoiceSynthSpec, VocoderKnobs, FollowerKnobs, VocoderCarrier, SynthWave};
 pub use reverb::{ReverbPreset, ReverbSpec};
@@ -77,7 +84,8 @@ pub use soundboard::{
     MAX_PADS, MAX_SOUND_SECONDS, Pad, PadAction, PadKey, PadMode, PadPlaying, SoundboardSpec, SoundStatus, is_local_file, sound_status,
 };
 pub use spectral::{CURVE_FROM_HZ, CURVE_TO_HZ, CurvePoint, MAX_CURVE_POINTS, SpectralMode, SpectralSection, SpectralSize, SpectralSpec};
-pub use stereo::{CROSSFEED_CUTOFF_RANGE_HZ, CROSSFEED_DELAY_RANGE_MS, MAX_CHANNEL_DELAY_MS, StereoSpec, Take, WIDEN_RANGE_MS};
+pub use tape::TapeSpec;
+pub use stereo::{CROSSFEED_CUTOFF_RANGE_HZ, CROSSFEED_DELAY_RANGE_MS, MAX_CHANNEL_DELAY_MS, MONO_BASS_HZ, MONO_BASS_RANGE_HZ, StereoSpec, Take, WIDEN_RANGE_MS};
 pub use eq::{
     Band, BandKind, Channels, EqSpec, MAX_BANDS, MAX_FREQ, MAX_GAIN_DB, MAX_Q, MAX_SHELF_SLOPE, MIN_FREQ, MIN_Q, MIN_SHELF_SLOPE,
     PASS_SLOPES, PassCharacter, shelf_slope, shelf_width,
@@ -121,6 +129,8 @@ pub enum Effect {
     Delay(DelaySpec),
     /// Guarantees the level never passes a ceiling.
     Limiter(LimiterSpec),
+    /// Changes nothing; shows how loud the sound is at its place, in LUFS.
+    Meter(MeterSpec),
     /// Removes steady background noise.
     Denoise(DenoiseSpec),
     /// Removes keyboard and mouse clicks and knocks.
@@ -136,6 +146,9 @@ pub enum Effect {
     /// A channel strip: a voice from any microphone brought to a studio
     /// finish (voicing, a tube, an optical compressor).
     Strip(StripSpec),
+    /// The colour of magnetic tape: highs that saturate first, a loop that
+    /// remembers what the sound just did.
+    Tape(TapeSpec),
     /// A drawn curve over the spectrum: equaliser, gate or compressor.
     Spectral(SpectralSpec),
     /// Sounds as if passed through a room, a cabinet or a measured filter.
@@ -163,6 +176,7 @@ impl Effect {
             | Effect::VoiceSynth(_)
             | Effect::Reverb(_)
             | Effect::Stereo(_)
+            | Effect::Meter(_)
             // Its filters answer at once: they hold nothing back.
             | Effect::Strip(_)
             // What a script adds is only known once it runs.
@@ -170,6 +184,7 @@ impl Effect {
             | Effect::Soundboard(_) => 0.0,
             // The settings window uses 48 kHz. The running chain uses its actual stream rate.
             Effect::Amp(_) => amp::LATENCY as f32 / 48.0,
+            Effect::Tape(spec) => spec.latency_ms(),
             Effect::Gate(spec) => spec.sanitised().lookahead_ms,
             Effect::Compressor(spec) => spec.sanitised().latency_ms(),
             Effect::Limiter(spec) => spec.latency_ms(),
@@ -400,12 +415,14 @@ fn build(effect: &Effect, sample_rate: u32) -> Box<dyn Processor> {
         Effect::Reverb(_) => Box::new(reverb::ReverbUnit::new(sample_rate)),
         Effect::Delay(_) => Box::new(delay::DelayUnit::new(sample_rate)),
         Effect::Limiter(_) => Box::new(dynamics::LimiterUnit::new(sample_rate)),
+        Effect::Meter(_) => Box::new(loudness::MeterUnit::new(sample_rate)),
         Effect::Denoise(_) => Box::new(denoise::DenoiseUnit::new(sample_rate)),
         Effect::Declick(_) => Box::new(declick::DeclickUnit::new(sample_rate)),
         Effect::Pitch(_) => Box::new(pitch::PitchUnit::new(sample_rate)),
         Effect::Voice(_) => Box::new(voice::VoiceUnit::new(sample_rate)),
         Effect::VoiceSynth(_) => Box::new(voice_synth::VoiceSynthUnit::new(sample_rate)),
         Effect::Strip(_) => Box::new(strip::StripUnit::new(sample_rate)),
+        Effect::Tape(_) => Box::new(tape::TapeUnit::new(sample_rate)),
         Effect::Stereo(_) => Box::new(stereo::StereoUnit::new(sample_rate)),
         Effect::Spectral(_) => Box::new(spectral::SpectralUnit::new(sample_rate)),
         Effect::Convolve(_) => Box::new(convolve::ConvolveUnit::new(sample_rate)),
@@ -433,6 +450,46 @@ pub struct Readings {
     /// The pitch a voice synth hears and the one it plays, Hz (0: none).
     pub heard_hz: f32,
     pub played_hz: f32,
+    /// What a loudness meter reads, as it is now; `None` when nothing new
+    /// came since the last look.
+    pub loudness: Option<Loudness>,
+}
+
+/// What a loudness meter reads (see [`MeterSpec`]): each loudness as
+/// streaming platforms and broadcasters measure it, `f32::NEG_INFINITY`
+/// while there is nothing to read yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Loudness {
+    /// Over the last 0.4 s, LUFS.
+    pub momentary: f32,
+    /// Over the last 3 s, LUFS.
+    pub short_term: f32,
+    /// Since the meter was started over, pauses left out, LUFS.
+    pub integrated: f32,
+    /// How far loud and quiet passages lie apart, LU.
+    pub range: f32,
+    /// The highest the wave went since the meter was started over, between
+    /// samples too, dBTP.
+    pub true_peak: f32,
+    /// How long it has measured since it was started over, seconds.
+    pub seconds: f32,
+}
+
+impl Default for Loudness {
+    fn default() -> Self {
+        let nothing = f32::NEG_INFINITY;
+        Self { momentary: nothing, short_term: nothing, integrated: nothing, range: nothing, true_peak: nothing, seconds: 0.0 }
+    }
+}
+
+impl Loudness {
+    fn values(&self) -> [f32; 6] {
+        [self.momentary, self.short_term, self.integrated, self.range, self.true_peak, self.seconds]
+    }
+
+    fn from_values([momentary, short_term, integrated, range, true_peak, seconds]: [f32; 6]) -> Self {
+        Self { momentary, short_term, integrated, range, true_peak, seconds }
+    }
 }
 
 /// The [`Readings`] of one slot, written by the audio thread and taken by
@@ -447,6 +504,11 @@ struct ReadingMeters {
     /// (a meter keeps the highest: right for a level, wrong for a note).
     heard_hz: AtomicU32,
     played_hz: AtomicU32,
+    /// A loudness meter's reading as it is now, and whether one came since
+    /// the last look. A look in the middle of a write mixes two readings a
+    /// block apart: no difference anybody could see.
+    loudness: [AtomicU32; 6],
+    loudness_fresh: AtomicBool,
 }
 
 impl ReadingMeters {
@@ -459,6 +521,12 @@ impl ReadingMeters {
         self.detector.report(readings.detector);
         self.heard_hz.store(readings.heard_hz.to_bits(), Ordering::Relaxed);
         self.played_hz.store(readings.played_hz.to_bits(), Ordering::Relaxed);
+        if let Some(loudness) = &readings.loudness {
+            for (atom, value) in self.loudness.iter().zip(loudness.values()) {
+                atom.store(value.to_bits(), Ordering::Relaxed);
+            }
+            self.loudness_fresh.store(true, Ordering::Release);
+        }
     }
 
     fn take(&self) -> Readings {
@@ -469,6 +537,10 @@ impl ReadingMeters {
             detector: self.detector.take(),
             heard_hz: f32::from_bits(self.heard_hz.swap(0, Ordering::Relaxed)),
             played_hz: f32::from_bits(self.played_hz.swap(0, Ordering::Relaxed)),
+            loudness: self
+                .loudness_fresh
+                .swap(false, Ordering::Acquire)
+                .then(|| Loudness::from_values(std::array::from_fn(|at| f32::from_bits(self.loudness[at].load(Ordering::Relaxed))))),
         }
     }
 }
@@ -522,6 +594,12 @@ pub struct ChainShared {
     pad_serial: AtomicU64,
     /// What the soundboards of the chain are playing, and when that was told.
     pad_playing: Mutex<(Vec<PadPlaying>, u64)>,
+    /// The chain plays its input at its output's loudness instead of its
+    /// output (see [`ChainShared::set_comparing`]).
+    comparing: AtomicBool,
+    /// Until when on [`clock_ms`] the chain's window is open, so that what
+    /// a comparison needs is measured (0: never opened).
+    compare_watched_until: AtomicU64,
 }
 
 /// A key or click for a soundboard, waiting to be picked up by every stream
@@ -536,6 +614,13 @@ struct PadEvent {
     pad: u64,
     action: PadAction,
 }
+
+/// How long a chain's window holds a comparison after it was last drawn, in
+/// milliseconds. Longer than a spectrum's lease: a window that is open but
+/// misses a few frames (the program busy for a moment) must not drop the
+/// comparison under the user's ears; a second of it after the window really
+/// went is the lesser harm.
+const COMPARE_LEASE_MS: u64 = 1000;
 
 /// How many pad events are kept for streams to pick up.
 const PAD_EVENTS: usize = 64;
@@ -566,7 +651,63 @@ impl ChainShared {
             pad_events: Mutex::new(VecDeque::with_capacity(PAD_EVENTS)),
             pad_serial: AtomicU64::new(0),
             pad_playing: Mutex::new((Vec::with_capacity(4 * PAD_EVENTS), 0)),
+            comparing: AtomicBool::new(false),
+            compare_watched_until: AtomicU64::new(0),
         }
+    }
+
+    /// The chain's window is open: a comparison may be asked for any moment,
+    /// so what it needs is measured, and one that is on stays on. Lasts a
+    /// second; call it while drawing, as [`ChainShared::watch_spectrum`].
+    /// A window opened afresh, after the last lease ran out, finds the
+    /// comparison off: it ended when the window stopped being drawn.
+    pub fn watch_compare(&self) {
+        let now = clock_ms();
+        if self.compare_watched_until.swap(now + COMPARE_LEASE_MS, Ordering::Relaxed) <= now {
+            self.comparing.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether the chain's window has been drawn lately. The clock is read
+    /// only once a window has been.
+    fn compare_watched(&self) -> bool {
+        let until = self.compare_watched_until.load(Ordering::Relaxed);
+        until != 0 && clock_ms() < until
+    }
+
+    /// Whether what a comparison needs is to be measured: the chain's window
+    /// is open (a comparison is only ever on while it is).
+    fn compare_wanted(&self) -> bool {
+        self.compare_watched()
+    }
+
+    /// Start what the effect in slot `slot` measures over (a loudness
+    /// meter's Reset). Every stream the chain runs on picks it up at its
+    /// next block, as it does a soundboard's key.
+    pub fn start_over(&self, slot: u64) {
+        self.pad(slot, 0, PadAction::StartOver);
+    }
+
+    /// Hear the chain without its effects at the loudness it has with them:
+    /// while on, the chain plays its input instead of its output, held back
+    /// by the chain's delay and turned up or down to the output's loudness,
+    /// crossfading on the way. A listening aid of the chain's window, not a
+    /// setting: it lives only here, is never saved, and holds only while
+    /// the window keeps renewing its lease ([`ChainShared::watch_compare`]).
+    /// Once the window is closed, or not drawn for a second, the chain fades
+    /// back to its own output by itself: a line never goes on without its
+    /// effects with nothing on screen to say so.
+    pub fn set_comparing(&self, on: bool) {
+        if on {
+            // Switched on from the window, which is open right now.
+            self.compare_watched_until.store(clock_ms() + COMPARE_LEASE_MS, Ordering::Relaxed);
+        }
+        self.comparing.store(on, Ordering::Relaxed);
+    }
+
+    /// Whether the chain is being compared (see [`ChainShared::set_comparing`]).
+    pub fn is_comparing(&self) -> bool {
+        self.comparing.load(Ordering::Relaxed) && self.compare_watched()
     }
 
     /// Ask the soundboard in slot `slot` to do `action` with its sound `pad`
@@ -643,6 +784,14 @@ impl ChainShared {
         // What an effect needs once, worked out here, off the audio thread.
         if spec.slots.iter().any(|slot| matches!(slot.effect, Effect::Amp(_))) {
             amp::warm();
+        }
+        for slot in &spec.slots {
+            if let Effect::Voice(voice) = &slot.effect {
+                voice_net::warm_filters();
+                if voice.way == VoiceWay::Network {
+                    voice_net::warm();
+                }
+            }
         }
         let mut current = self.spec.lock();
         if *current != *spec {
@@ -737,6 +886,11 @@ pub struct ChainState {
     tap: Option<String>,
     /// The last pad event picked up.
     pad_seen: u64,
+    /// The input held back and the loudness of both, for listening to the
+    /// chain without its effects (see [`ChainShared::set_comparing`]).
+    compare: compare::Compare,
+    /// Whether the effects ran in the last block.
+    held: bool,
 }
 
 /// What an effect is, in a word.
@@ -752,6 +906,8 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::Limiter(_) => "limiter",
         Effect::Denoise(_) => "denoise",
         Effect::Voice(_) => "voice",
+        Effect::Tape(_) => "tape",
+        Effect::Meter(_) => "meter",
         Effect::Plugin(_) => "plugin",
         _ => "effect",
     }
@@ -785,7 +941,18 @@ impl ChainState {
         // Room for any block a device asks for (a second), so the audio
         // thread never has to ask for memory.
         let before = Vec::with_capacity(sample_rate as usize * crate::dsp::CHANNELS);
-        Self { sample_rate, seen: 0, units: Vec::new(), switch_frames, before, ran: false, tap: None, pad_seen: 0 }
+        Self {
+            sample_rate,
+            seen: 0,
+            units: Vec::new(),
+            switch_frames,
+            before,
+            ran: false,
+            tap: None,
+            pad_seen: 0,
+            compare: compare::Compare::new(sample_rate),
+            held: false,
+        }
     }
 
     /// Pick up a changed setting, if any: for a stream that has no audio to
@@ -873,6 +1040,11 @@ impl ChainState {
             }
             unit.enabled = slot.enabled;
         }
+        // Room to hold the input back by the chain's delay, made now: a
+        // block never asks for memory.
+        if count > 0 {
+            self.compare.reserve(self.latency());
+        }
     }
 
     /// Run the chain over interleaved stereo samples, in place.
@@ -899,7 +1071,8 @@ impl ChainState {
         // One sample that is not a number would stay for good in an echo ring
         // or a filter's memory. A chain with nothing to do leaves the audio
         // alone, bit for bit.
-        if self.is_running() {
+        let running = self.is_running();
+        if running {
             for sample in stereo.iter_mut() {
                 if !sample.is_finite() {
                     *sample = 0.0;
@@ -911,8 +1084,22 @@ impl ChainState {
         let block_ns = (stereo.len() / crate::dsp::CHANNELS) as u64 * 1_000_000_000 / u64::from(self.sample_rate.max(1));
         // The delay as it really is, for the window: a plugin's own is
         // known only once it is loaded.
-        let latency_us = self.latency() as u64 * 1_000_000 / u64::from(self.sample_rate.max(1));
+        let latency = self.latency();
+        let latency_us = latency as u64 * 1_000_000 / u64::from(self.sample_rate.max(1));
         shared.running_latency_us.store(latency_us, Ordering::Relaxed);
+        // The input, held back to play in place of the output, and measured
+        // against it, while somebody can use it: the chain's window is open
+        // (a comparison switched on a moment later is already at the right
+        // loudness), it is being compared, or a comparison is fading out.
+        // Otherwise none of it runs.
+        let measured = running && (self.compare.sounding() || shared.compare_wanted());
+        if measured {
+            if !self.held {
+                self.compare.arm();
+            }
+            self.compare.hold(stereo, latency);
+        }
+        self.held = measured;
         let tap = self.tap.as_deref().filter(|_| crate::tap::on());
         if let Some(name) = tap {
             crate::tap::record(&format!("1-{name}-in"), stereo, self.sample_rate);
@@ -978,6 +1165,12 @@ impl ChainState {
                 }
             }
         }
+        // Compared, the input takes the output's place here, where the chain
+        // sits: whatever this chain's output goes on to (every cable of a
+        // source, the effects after it) gets it as it would the output.
+        if measured {
+            self.compare.finish(stereo, shared.is_comparing());
+        }
         // Sounds that join after every effect.
         for unit in self.units.iter_mut().filter(|unit| unit.enabled) {
             unit.processor.mix_after(stereo);
@@ -1004,6 +1197,7 @@ impl ChainState {
         for unit in &mut self.units {
             unit.processor.clear();
         }
+        self.compare.forget();
     }
 
     /// Delay the chain adds right now, in frames.
@@ -1244,6 +1438,164 @@ mod tests {
         assert!(shared.take_spectrum(1, &mut bands));
     }
 
+    /// Something like a voice for the comparison: a low tone, a middle
+    /// one and noise, swelling and falling silent every two seconds.
+    fn phrases(seconds: f32) -> Vec<f32> {
+        let mut seed = 0x9e37_79b9u32;
+        (0..(48_000.0 * seconds) as usize)
+            .flat_map(|n| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let t = n as f32 / 48_000.0;
+                let on = if t % 2.0 < 1.5 { 1.0 } else { 0.0 };
+                let noise = seed as f32 / u32::MAX as f32 - 0.5;
+                let v = on * (0.2 * (std::f32::consts::TAU * 110.0 * t).sin() + 0.1 * (std::f32::consts::TAU * 900.0 * t).sin() + 0.05 * noise);
+                [v, 0.9 * v]
+            })
+            .collect()
+    }
+
+    /// The chain of `effects` over `input` in blocks of 10 ms, compared
+    /// (`on`) or not.
+    fn compared(effects: Vec<Effect>, input: &[f32], on: bool) -> Vec<f32> {
+        let shared = ChainShared::new();
+        shared.set(&ChainSpec::from_slots(effects.into_iter().zip(1..).map(|(effect, id)| slot(id, effect)).collect()));
+        shared.set_comparing(on);
+        let mut state = ChainState::new(48_000);
+        state.prepare(&shared);
+        let mut audio = input.to_vec();
+        for block in audio.chunks_mut(960) {
+            // The chain's window is open the whole time.
+            shared.watch_compare();
+            state.process(&shared, block);
+        }
+        audio
+    }
+
+    #[test]
+    fn a_comparison_whose_window_is_gone_fades_back_to_the_chains_own_output() {
+        let input = phrases(3.0);
+        let lift = Effect::Eq(EqSpec { enabled: true, preamp_db: 6.0, ..EqSpec::default() });
+        let own = compared(vec![lift.clone()], &input, false);
+        let shared = ChainShared::new();
+        shared.set(&ChainSpec::from_slots(vec![slot(1, lift)]));
+        shared.set_comparing(true);
+        let mut state = ChainState::new(48_000);
+        state.prepare(&shared);
+        let mut audio = input.clone();
+        for (index, block) in audio.chunks_mut(960).enumerate() {
+            if index < 100 {
+                shared.watch_compare();
+            } else if index == 100 {
+                // The window stopped drawing a second ago: its lease is out.
+                shared.compare_watched_until.store(1, Ordering::Relaxed);
+            }
+            state.process(&shared, block);
+        }
+        // Compared while the window was there: the input, not the output.
+        assert_ne!(audio[..100 * 960], own[..100 * 960]);
+        // The fade back takes 20 ms (two blocks); after it, the chain's own
+        // output, bit for bit.
+        assert_eq!(audio[103 * 960..], own[103 * 960..]);
+        assert!(!shared.is_comparing());
+        // The window opened again finds it off.
+        shared.watch_compare();
+        assert!(!shared.is_comparing());
+    }
+
+    /// K-weighted loudness of the last `seconds` of `audio`, LUFS.
+    fn loudness_of_end(audio: &[f32], seconds: f32) -> f32 {
+        let mut weights = [k_weight::KWeight::new(48_000.0); 2];
+        let from = audio.len() - (48_000.0 * seconds) as usize * 2;
+        let mut sum = 0.0f64;
+        for (at, frame) in audio.chunks_exact(2).enumerate() {
+            let (left, right) = (f64::from(weights[0].tick(frame[0])), f64::from(weights[1].tick(frame[1])));
+            if at * 2 >= from {
+                sum += left * left + right * right;
+            }
+        }
+        k_weight::LUFS_OFFSET_DB + 10.0 * (sum / (48_000.0 * f64::from(seconds))).log10() as f32
+    }
+
+    #[test]
+    fn compared_a_chain_6_db_up_plays_its_input_6_db_up() {
+        let input = phrases(8.0);
+        let lift = Effect::Eq(EqSpec { enabled: true, preamp_db: 6.0, ..EqSpec::default() });
+        let out = compared(vec![lift], &input, true);
+        // Once the estimate has settled, what plays is the input, 6 dB up.
+        let from = 48_000 * 2 * 5;
+        let power = |audio: &[f32]| audio[from..].iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+        let db = 10.0 * (power(&out) / power(&input)).log10();
+        assert!((db - 6.0).abs() < 0.3, "{db:.2} dB");
+        // And it is the input, not the effect: the same wave, scaled.
+        let scale = 10f32.powf(db as f32 / 20.0);
+        let most = out[from..].iter().zip(&input[from..]).map(|(o, i)| (o - i * scale).abs()).fold(0.0f32, f32::max);
+        assert!(most < 0.01, "{most}");
+    }
+
+    #[test]
+    fn compared_a_chain_that_cuts_bass_is_as_loud_with_and_without_its_effects() {
+        let input = phrases(10.0);
+        let cut = Effect::Eq(EqSpec { enabled: true, bands: vec![Band::new(BandKind::LowShelf, 250.0, -12.0, 0.7)], ..EqSpec::default() });
+        let effects = compared(vec![cut.clone()], &input, false);
+        let without = compared(vec![cut], &input, true);
+        let (with, plain) = (loudness_of_end(&effects, 4.0), loudness_of_end(&without, 4.0));
+        assert!((with - plain).abs() < 0.3, "with the effects {with:.2} LUFS, without {plain:.2}");
+        // Turned down to match: plainly the input's own loudness was more.
+        assert!(loudness_of_end(&input, 4.0) > plain + 1.0);
+    }
+
+    #[test]
+    fn nothing_is_measured_for_a_comparison_until_the_window_opens_and_then_it_settles_in_half_a_second() {
+        // Steady speech-like sound: a low tone and noise, swelling four
+        // times a second as syllables do.
+        let mut seed = 0x2545_f491u32;
+        let input: Vec<f32> = (0..48_000 * 12)
+            .flat_map(|n| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let t = n as f32 / 48_000.0;
+                let syllable = 0.6 + 0.4 * (std::f32::consts::TAU * 4.0 * t).sin();
+                let v = syllable * (0.2 * (std::f32::consts::TAU * 120.0 * t).sin() + 0.1 * (seed as f32 / u32::MAX as f32 - 0.5));
+                [v, v]
+            })
+            .collect();
+        let cut = Effect::Eq(EqSpec { enabled: true, preamp_db: 3.0, bands: vec![Band::new(BandKind::LowShelf, 250.0, -12.0, 0.7)], ..EqSpec::default() });
+        let shared = ChainShared::new();
+        shared.set(&ChainSpec::from_slots(vec![slot(1, cut)]));
+        let mut state = ChainState::new(48_000);
+        state.prepare(&shared);
+        let mut audio = input.clone();
+        let mut blocks = audio.chunks_mut(960);
+        // Two seconds with nobody watching: nothing measured, no estimate.
+        for block in blocks.by_ref().take(100) {
+            state.process(&shared, block);
+        }
+        assert!(!state.held);
+        assert_eq!(state.compare.gain_db(), 0.0);
+        // The window opens: half a second later the estimate is near where
+        // ten seconds take it.
+        let mut early = None;
+        for (index, block) in blocks.enumerate() {
+            shared.watch_compare();
+            state.process(&shared, block);
+            if index + 1 == 25 {
+                early = Some(state.compare.gain_db());
+            }
+        }
+        let (early, settled) = (early.unwrap(), state.compare.gain_db());
+        assert!(settled < -1.0, "the cut makes it quieter: {settled:.2} dB");
+        assert!((early - settled).abs() < 0.5, "after half a second {early:.2} dB, settled {settled:.2} dB");
+    }
+
+    #[test]
+    fn compared_a_chain_that_changes_nothing_changes_nothing() {
+        let input = phrases(3.0);
+        assert_eq!(compared(vec![Effect::Meter(MeterSpec {})], &input, true), input);
+    }
+
     #[test]
     fn a_cleared_chain_forgets_what_it_heard() {
         let shared = ChainShared::new();
@@ -1302,7 +1654,7 @@ mod tests {
 
     #[test]
     fn an_effect_needs_nothing_but_its_name() {
-        for name in ["eq", "gate", "compressor", "multiband", "leveller", "echo", "delay", "limiter", "denoise", "declick", "stereo", "spectral", "convolve", "script"] {
+        for name in ["eq", "gate", "compressor", "multiband", "leveller", "echo", "delay", "limiter", "denoise", "declick", "stereo", "spectral", "convolve", "script", "tape", "meter"] {
             let text = format!(r#"{{"slots":[{{"id":1,"effect":{{"type":"{name}"}}}}]}}"#);
             let chain: ChainSpec = serde_json::from_str(&text).unwrap();
             assert_eq!(chain.slots.len(), 1, "{name}");

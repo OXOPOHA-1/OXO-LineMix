@@ -229,75 +229,251 @@ pub fn peak(samples: &[f32]) -> f32 {
 
 /// Where the guard holds sound: just below full scale (-0.3 dBFS), so that
 /// what comes between samples on the way to the speaker does not clip either.
-const GUARD_CEILING: f32 = 0.966;
-/// How long the guard holds back after a peak before letting go.
-const GUARD_HOLD_SECONDS: f32 = 0.005;
-/// How fast it lets go: the time to cover two thirds of the way back.
-const GUARD_RELEASE_SECONDS: f32 = 0.08;
+pub const GUARD_CEILING: f32 = 0.966;
+
+/// How far ahead the guard looks, s: the gain glides down over this time
+/// before a peak instead of cutting it. Weighed on speech through a chain of
+/// effects at +2, +6 and +11 dB of overload (`examples/guard_lab.rs`) and in a
+/// blind listening check: 1 ms took away the rasp of 1.0.5's guard (rasp
+/// above 3 kHz -44 / -27 / -24 dB against -21 / -14 / -11), 2 ms was heard
+/// no better, and no guard without look-ahead came near: the first peak of
+/// each syllable has to be cut.
+pub const GUARD_AHEAD_SECONDS: f32 = 0.001;
+/// How long, at least, the gain stays down after a peak, s: longer than
+/// one period of a low voice (110 Hz: 9 ms; 80 Hz: 12.5 ms), so
+/// that it does not creep up between two pitch peaks, ripple at the pitch
+/// and rasp. At most it stays a quarter longer. Not longer than that: a
+/// syllable's first peak is often its loudest (the compressor before lets
+/// it through), and a long hold keeps the rest of the vowel down with it,
+/// heard as a dip and then a swell (20 ms: swell 2.7 dB against 2.5).
+const GUARD_HOLD_SECONDS: f32 = 0.013;
+/// How fast the quick part comes back once the hold is over: the time to
+/// cover two thirds of the way. Quick, so that a syllable's loud start
+/// does not take the rest of it down (with 60 ms its first 100 ms came out
+/// 1.3 dB softer than its body at +6 dB, with 15 ms 0.8 dB; 1.0.5: 1.2).
+const GUARD_RELEASE_SECONDS: f32 = 0.015;
+/// The slow part: how fast it takes on an overload that goes on for two
+/// hold times in a row (a syllable does, a click does not), and how fast
+/// it lets go, s. It keeps the level of a loud phrase steady from syllable
+/// to syllable and brings it back over a few hundred ms (a 0.5 s loud
+/// phrase: back within 0.5 dB in 450 ms) instead of at once. The one
+/// heard as moving the level settled over 0.2 s and let go over 1 s: the
+/// voice stayed up to 0.5 dB lower on average and came back after 1.3 s.
+const GUARD_SETTLE_SECONDS: f32 = 0.1;
+const GUARD_RECOVER_SECONDS: f32 = 0.3;
+/// The hold is kept as the loudest need in each of this many stretches.
+const GUARD_STRETCHES: usize = 5;
+
+/// A moving average of a fixed length that is exactly 0 when all it holds
+/// is 0.
+#[derive(Clone, Debug)]
+struct Average {
+    values: Vec<f64>,
+    at: usize,
+    sum: f64,
+    busy: usize,
+}
+
+impl Average {
+    fn new(length: usize) -> Self {
+        Self { values: vec![0.0; length.max(1)], at: 0, sum: 0.0, busy: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, value: f64) -> f64 {
+        let old = self.values[self.at];
+        self.busy = self.busy + usize::from(value != 0.0) - usize::from(old != 0.0);
+        self.sum += value - old;
+        self.values[self.at] = value;
+        self.at = (self.at + 1) % self.values.len();
+        if self.busy == 0 {
+            self.sum = 0.0;
+        }
+        self.sum / self.values.len() as f64
+    }
+
+    fn clear(&mut self) {
+        self.values.fill(0.0);
+        (self.at, self.sum, self.busy) = (0, 0.0, 0);
+    }
+}
 
 /// The last thing sound passes before it leaves for a device or a cable.
 /// Past full scale a sample can only be cut off, and a voice cut off at
 /// every loud syllable crackles (an equaliser that lifts, a compressor's
-/// make-up, several sources mixed). The guard turns the sound down by just
-/// as much as its loudest moment needs, at once, and lets go smoothly: no
-/// crackle, nothing added to the delay. Below the ceiling it does nothing
-/// at all, bit for bit. It never allocates.
-#[derive(Clone, Copy, Debug)]
+/// make-up, several sources mixed). The guard delays the sound by
+/// [`GUARD_AHEAD_SECONDS`] and, before a peak gets out, turns it down along
+/// a smooth S-curve that arrives at what the peak needs as it gets out; it
+/// keeps that for longer than a pitch period and lets go smoothly. Below
+/// the ceiling the sound comes out as it went in, bit for bit, only later.
+/// It allocates only when made.
+#[derive(Clone, Debug)]
 pub struct Guard {
-    /// How far below 1 the gain is. Kept as a depth, not as the gain, so
-    /// that letting go shrinks a small number: the gain itself, so near 1,
-    /// would stop moving short of it for want of precision.
-    depth: f32,
-    hold: u32,
-    hold_frames: u32,
-    /// Kept from the gain's distance to where it heads, per frame.
+    ahead: usize,
+    /// The delayed sound, interleaved, `ahead` frames round.
+    delayed: Vec<f32>,
+    delayed_at: usize,
+    /// The deepest need over the last `ahead + 1` frames or a little more,
+    /// kept as two stretches of that length.
+    ahead_now: f32,
+    ahead_before: f32,
+    ahead_left: usize,
+    /// The deepest need in each stretch of the hold, the one at
+    /// `stretch_at` running now.
+    stretches: [f32; GUARD_STRETCHES],
+    stretch_at: usize,
+    stretch_left: usize,
+    stretch_frames: usize,
+    /// The deepest need in the hold-long window running now and in the
+    /// two before it: an overload in both of those lasts.
+    windows: [f32; 3],
+    window_left: usize,
+    window_frames: usize,
+    /// How far below 1 the gain heads, before the glide, as the quick and
+    /// the slow part. Kept as depths, not as the gain, so that letting go
+    /// shrinks a small number: the gain itself, so near 1, would stop
+    /// moving short of it.
+    quick: f32,
+    slow: f32,
+    /// Per frame: what the quick part keeps of its way back, what the slow
+    /// part takes of its way down and keeps of its way back.
     release_keep: f32,
+    settle_take: f32,
+    recover_keep: f32,
+    /// Two moving averages of the depth, half the look-ahead each: the
+    /// glide, an S-curve that reaches each peak's depth in time (every
+    /// depth it averages was taken over a span reaching that peak).
+    glide: [Average; 2],
 }
 
 impl Guard {
     pub fn new(sample_rate: u32) -> Self {
-        Self::with_times(sample_rate, GUARD_HOLD_SECONDS, GUARD_RELEASE_SECONDS)
-    }
-
-    /// With its own hold and release, in seconds: for trying them out.
-    pub fn with_times(sample_rate: u32, hold_seconds: f32, release_seconds: f32) -> Self {
         let rate = sample_rate.max(1) as f32;
+        let ahead = ((rate * GUARD_AHEAD_SECONDS) as usize).max(1);
+        let keep = |seconds: f32| (-1.0 / (rate * seconds).max(1.0)).exp();
+        let stretch_frames = ((rate * GUARD_HOLD_SECONDS / (GUARD_STRETCHES - 1) as f32) as usize).max(1);
+        let window_frames = stretch_frames * (GUARD_STRETCHES - 1);
         Self {
-            depth: 0.0,
-            hold: 0,
-            hold_frames: (rate * hold_seconds) as u32,
-            release_keep: (-1.0 / (rate * release_seconds)).exp(),
+            ahead,
+            delayed: vec![0.0; ahead * CHANNELS],
+            delayed_at: 0,
+            ahead_now: 0.0,
+            ahead_before: 0.0,
+            ahead_left: ahead + 1,
+            stretches: [0.0; GUARD_STRETCHES],
+            stretch_at: 0,
+            stretch_left: stretch_frames,
+            stretch_frames,
+            windows: [0.0; 3],
+            window_left: window_frames,
+            window_frames,
+            quick: 0.0,
+            slow: 0.0,
+            release_keep: keep(GUARD_RELEASE_SECONDS),
+            settle_take: 1.0 - keep(GUARD_SETTLE_SECONDS),
+            recover_keep: keep(GUARD_RECOVER_SECONDS),
+            // Lengths `a` and `b` with `a + b - 1 = ahead`.
+            glide: [Average::new(ahead / 2 + 1), Average::new(ahead - ahead / 2)],
         }
     }
 
-    /// Hold interleaved stereo below full scale, in place. Gives the
-    /// loudest sample as it came in, so that a caller can tell the user
-    /// that the sound before it went past full scale (above 1.0).
+    /// How late the sound comes out, in frames.
+    pub fn delay_frames(&self) -> usize {
+        self.ahead
+    }
+
+    /// Forget all sound held, as when an output starts again.
+    pub fn clear(&mut self) {
+        self.delayed.fill(0.0);
+        self.delayed_at = 0;
+        (self.ahead_now, self.ahead_before, self.ahead_left) = (0.0, 0.0, self.ahead + 1);
+        self.stretches = [0.0; GUARD_STRETCHES];
+        (self.stretch_at, self.stretch_left) = (0, self.stretch_frames);
+        (self.windows, self.window_left) = ([0.0; 3], self.window_frames);
+        (self.quick, self.slow) = (0.0, 0.0);
+        self.glide.iter_mut().for_each(Average::clear);
+    }
+
+    /// Hold interleaved stereo below full scale, in place, `delay_frames`
+    /// late. Gives the loudest sample as it came in, so that a caller can
+    /// tell the user that the sound before it went past full scale.
     pub fn run(&mut self, stereo: &mut [f32]) -> f32 {
         let mut loudest = 0.0f32;
         for frame in stereo.chunks_exact_mut(CHANNELS) {
             let peak = frame[0].abs().max(frame[1].abs());
             loudest = loudest.max(peak);
-            if self.depth == 0.0 && peak <= GUARD_CEILING {
-                continue;
+            let need = if peak > GUARD_CEILING { 1.0 - GUARD_CEILING / peak } else { 0.0 };
+            self.ahead_now = self.ahead_now.max(need);
+            self.ahead_left -= 1;
+            if self.ahead_left == 0 {
+                self.ahead_before = self.ahead_now;
+                self.ahead_now = 0.0;
+                self.ahead_left = self.ahead + 1;
             }
-            let needed = if peak > GUARD_CEILING { 1.0 - GUARD_CEILING / peak } else { 0.0 };
-            if needed >= self.depth {
-                self.depth = needed;
-                self.hold = self.hold_frames;
-            } else if self.hold > 0 {
-                self.hold -= 1;
+            // What the next `ahead + 1` frames to get out ask for at most.
+            let ahead = self.ahead_now.max(self.ahead_before);
+            let depth = if self.quick == 0.0 && self.slow == 0.0 && ahead == 0.0 { 0.0 } else { self.hold(ahead) };
+            let [first, second] = &mut self.glide;
+            let glided = second.push(first.push(f64::from(depth)));
+            let slot = self.delayed_at * CHANNELS;
+            let (left, right) = (self.delayed[slot], self.delayed[slot + 1]);
+            self.delayed[slot] = frame[0];
+            self.delayed[slot + 1] = frame[1];
+            self.delayed_at = (self.delayed_at + 1) % self.ahead;
+            if self.glide[1].busy == 0 {
+                frame[0] = left;
+                frame[1] = right;
             } else {
-                self.depth = needed + (self.depth - needed) * self.release_keep;
-                if self.depth < 1e-6 {
-                    self.depth = 0.0;
+                let mut gain = 1.0 - glided as f32;
+                // Far past full scale (+60 dB and more) the depth, so near 1,
+                // keeps too few digits to land on the ceiling by itself.
+                let top = left.abs().max(right.abs());
+                if top * gain > GUARD_CEILING {
+                    gain = GUARD_CEILING / top;
                 }
+                frame[0] = left * gain;
+                frame[1] = right * gain;
             }
-            let gain = 1.0 - self.depth;
-            frame[0] *= gain;
-            frame[1] *= gain;
         }
         loudest
+    }
+
+    /// The depth for a frame whose look-ahead asks for `need`: at once down
+    /// to it, held, then let go.
+    #[inline]
+    fn hold(&mut self, need: f32) -> f32 {
+        let here = &mut self.stretches[self.stretch_at];
+        *here = here.max(need);
+        self.stretch_left -= 1;
+        self.windows[0] = self.windows[0].max(need);
+        self.window_left -= 1;
+        if self.window_left == 0 {
+            self.windows = [0.0, self.windows[0], self.windows[1]];
+            self.window_left = self.window_frames;
+        }
+        let lasting = self.windows[1].min(self.windows[2]);
+        if self.stretch_left == 0 {
+            self.stretch_at = (self.stretch_at + 1) % GUARD_STRETCHES;
+            self.stretches[self.stretch_at] = 0.0;
+            self.stretch_left = self.stretch_frames;
+        }
+        let held = self.stretches.iter().fold(0.0f32, |most, v| most.max(*v));
+        self.quick = if held >= self.quick { held } else { held + (self.quick - held) * self.release_keep };
+        if lasting > self.slow {
+            self.slow += (lasting - self.slow) * self.settle_take;
+        } else {
+            self.slow = lasting + (self.slow - lasting) * self.recover_keep;
+        }
+        let depth = self.quick.max(self.slow);
+        // Back at exactly 1 once the rest is a step of 0.0001 dB, far below
+        // hearing.
+        if depth < 1e-5 && need == 0.0 {
+            (self.quick, self.slow) = (0.0, 0.0);
+            self.stretches = [0.0; GUARD_STRETCHES];
+            self.windows = [0.0; 3];
+            return 0.0;
+        }
+        depth
     }
 }
 
@@ -593,22 +769,178 @@ mod tests {
         assert_eq!(ramp.value(), 0.5);
     }
 
+    const RATES: [u32; 7] = [8_000, 22_050, 44_100, 48_000, 96_000, 192_000, 384_000];
+
+    /// Stereo through a guard in blocks of `block` frames.
+    fn guarded(guard: &mut Guard, stereo: &[f32], block: usize) -> Vec<f32> {
+        let mut out = stereo.to_vec();
+        for chunk in out.chunks_mut(block * CHANNELS) {
+            guard.run(chunk);
+        }
+        out
+    }
+
+    /// A voice-like tone: a fundamental and seven harmonics falling off,
+    /// the same on both sides, peaking at `peak`.
+    fn voiced(rate: u32, hz: f32, seconds: f32, peak: f32) -> Vec<f32> {
+        let frames = (rate as f32 * seconds) as usize;
+        let wave = |n: usize| (1..=8).map(|k| (std::f32::consts::TAU * hz * k as f32 * n as f32 / rate as f32).sin() / k as f32).sum::<f32>();
+        let top = (0..rate as usize).map(|n| wave(n).abs()).fold(0.0f32, f32::max);
+        (0..frames).flat_map(|n| [wave(n) * peak / top, wave(n) * peak / top]).collect()
+    }
+
+    /// Pseudo-random numbers in [-1, 1), the same every run.
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+    }
+
+    /// The guard's gain on each frame of the input, in dB, where the sound
+    /// is loud enough to tell (the output is `delay` frames late).
+    fn gain_db(input: &[f32], output: &[f32], delay: usize) -> Vec<Option<f32>> {
+        input
+            .chunks_exact(CHANNELS)
+            .zip(output[delay * CHANNELS..].chunks_exact(CHANNELS))
+            .map(|(i, o)| (i[0].abs() > 0.05).then(|| 20.0 * (o[0] / i[0]).log10()))
+            .collect()
+    }
+
     #[test]
-    fn the_guard_leaves_sound_below_full_scale_alone_and_holds_the_rest_below_it() {
-        let mut guard = Guard::new(48_000);
-        let quiet: Vec<f32> = (0..9600).map(|n| 0.9 * (n as f32 * 0.05).sin()).collect();
-        let mut passed = quiet.clone();
-        assert!(guard.run(&mut passed) < 1.0);
-        assert_eq!(passed, quiet);
-        // Twice past full scale: held below it, and back to nothing done
-        // once the sound is quiet again.
-        let mut loud: Vec<f32> = (0..9600).map(|n| 2.0 * (n as f32 * 0.05).sin()).collect();
-        assert!(guard.run(&mut loud) > 1.9);
-        assert!(loud.iter().all(|v| v.abs() <= GUARD_CEILING + 1e-6));
-        let mut after = vec![0.0f32; 4 * 48_000];
-        guard.run(&mut after);
-        let mut quiet_again = quiet.clone();
-        guard.run(&mut quiet_again);
-        assert_eq!(quiet_again, quiet);
+    fn the_guard_delays_sound_up_to_the_ceiling_by_what_it_reports_and_leaves_it_alone() {
+        for rate in RATES {
+            let mut guard = Guard::new(rate);
+            let delay = guard.delay_frames();
+            assert_eq!(delay, ((rate as f32 * GUARD_AHEAD_SECONDS) as usize).max(1), "{rate} Hz");
+            // A lone sample comes out exactly `delay` frames later.
+            let mut click = vec![0.0f32; 4 * delay * CHANNELS + 2];
+            click[0] = 0.5;
+            click[1] = -0.25;
+            let out = guarded(&mut guard, &click, 7);
+            assert_eq!(out.iter().position(|v| *v != 0.0), Some(delay * CHANNELS), "{rate} Hz");
+            assert_eq!((out[delay * CHANNELS], out[delay * CHANNELS + 1]), (0.5, -0.25));
+            // Noise and a tone reaching the ceiling exactly, never past it:
+            // what comes out is what went in, bit for bit, `delay` later.
+            let mut guard = Guard::new(rate);
+            let mut seed = 7;
+            let mut quiet: Vec<f32> = (0..rate as usize).flat_map(|_| [GUARD_CEILING * noise(&mut seed), 0.5 * noise(&mut seed)]).collect();
+            quiet.extend(voiced(rate, 100.0, 0.5, GUARD_CEILING).iter().map(|v| v.clamp(-GUARD_CEILING, GUARD_CEILING)));
+            quiet.extend([GUARD_CEILING, -GUARD_CEILING, GUARD_CEILING, GUARD_CEILING]);
+            let tail = vec![0.0f32; delay * CHANNELS];
+            let out = guarded(&mut guard, &[quiet.clone(), tail.clone()].concat(), 480);
+            assert_eq!(out[delay * CHANNELS..], quiet[..], "{rate} Hz");
+            // Twice past full scale: held below it, and back to nothing
+            // done once the sound has been quiet for a few seconds (the slow
+            // part comes back from 6 dB to 0.0001 dB in 3.2 s).
+            let mut loud = voiced(rate, 100.0, 1.0, 2.0);
+            assert!(guard.run(&mut loud) > 1.9);
+            assert!(loud.iter().all(|v| v.abs() <= GUARD_CEILING * (1.0 + 1e-6)), "{rate} Hz");
+            guarded(&mut guard, &vec![0.0; 4 * rate as usize * CHANNELS], 480);
+            let out = guarded(&mut guard, &[quiet.clone(), tail].concat(), 333);
+            assert_eq!(out[delay * CHANNELS..], quiet[..], "{rate} Hz, after an overload");
+        }
+    }
+
+    #[test]
+    fn nothing_leaves_the_guard_above_the_ceiling() {
+        for rate in RATES {
+            let frames = rate as usize / 2;
+            let mut seed = 99;
+            let cases: Vec<Vec<f32>> = vec![
+                // Noise with rare spikes of +80 dB, one side only.
+                (0..frames)
+                    .flat_map(|n| {
+                        let spike = if n % 997 == 0 { 1e4 } else { 1.0 };
+                        [noise(&mut seed) * 3.0 * spike, noise(&mut seed) * 0.1]
+                    })
+                    .collect(),
+                // A ramp that grows on every frame: a new peak each time.
+                (0..frames).flat_map(|n| [n as f32 * 1e-3, -(n as f32) * 1e-3]).collect(),
+                // Full-size steps of alternating sign.
+                (0..frames).flat_map(|n| if n % 2 == 0 { [50.0, -50.0] } else { [-50.0, 50.0] }).collect(),
+                // A voiced tone growing to +40 dB, then a click on top.
+                voiced(rate, 100.0, 0.5, 1.0)
+                    .chunks_exact(CHANNELS)
+                    .enumerate()
+                    .flat_map(|(n, f)| {
+                        let grow = 1.0 + 99.0 * n as f32 / frames as f32;
+                        let click = if n == frames / 2 { 1e4 } else { 0.0 };
+                        [f[0] * grow + click, f[1] * grow]
+                    })
+                    .collect(),
+            ];
+            for (case, input) in cases.iter().enumerate() {
+                for block in [1, 64, 480] {
+                    let out = guarded(&mut Guard::new(rate), input, block);
+                    let top = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    assert!(top <= GUARD_CEILING * (1.0 + 1e-6), "{rate} Hz, case {case}, block {block}: {top}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_overloaded_voice_is_held_down_without_rippling_at_its_pitch() {
+        // 1.0.5's guard held a peak for 5 ms only: on a voice of 100 Hz the
+        // gain crept back up between two pitch peaks and the next one was
+        // cut again, every period. Now, once down, the gain stays put
+        // across pitch periods, down to 80 Hz.
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            for hz in [80.0, 100.0, 150.0] {
+                let input = voiced(rate, hz, 1.5, 2.0);
+                let mut guard = Guard::new(rate);
+                let delay = guard.delay_frames();
+                let out = guarded(&mut guard, &[input.clone(), vec![0.0; delay * CHANNELS]].concat(), 480);
+                let settled = rate as usize / 2;
+                let gains: Vec<f32> = gain_db(&input, &out, delay)[settled..].iter().flatten().copied().collect();
+                let (low, high) = gains.iter().fold((f32::MAX, f32::MIN), |(l, h), g| (l.min(*g), h.max(*g)));
+                assert!(high - low < 0.01, "{rate} Hz, {hz} Hz voice: the gain moves by {} dB", high - low);
+                // Down by what the peaks need and no more.
+                assert!((high + 20.0 * (2.0 / GUARD_CEILING).log10()).abs() < 0.05, "{rate} Hz, {hz} Hz voice: {high} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_click_lets_the_voice_back_at_once_and_a_loud_phrase_smoothly() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let ms = |n: f32| (rate as f32 * n / 1000.0) as usize;
+            // A voice below the ceiling with a 1 ms click 6 dB past it.
+            let mut input = voiced(rate, 110.0, 1.0, 0.5);
+            for n in ms(200.0)..ms(201.0) {
+                input[n * CHANNELS] += 1.5;
+            }
+            let mut guard = Guard::new(rate);
+            let delay = guard.delay_frames();
+            let out = guarded(&mut guard, &[input.clone(), vec![0.0; delay * CHANNELS]].concat(), 480);
+            let gains = gain_db(&input, &out, delay);
+            let worst_after = |from: usize| gains[from..].iter().flatten().fold(0.0f32, |m, g| m.min(*g));
+            // Back within 0.5 dB 100 ms after it, and all the way within
+            // 300 ms: nothing of the click lingers.
+            assert!(worst_after(ms(300.0)) > -0.5, "{rate} Hz: {} dB 100 ms after a click", worst_after(ms(300.0)));
+            assert!(worst_after(ms(500.0)) > -0.01, "{rate} Hz: {} dB 300 ms after a click", worst_after(ms(500.0)));
+
+            // Half a second of voice 6 dB past the ceiling, then 6 dB below.
+            let input: Vec<f32> = voiced(rate, 110.0, 2.0, 1.0)
+                .chunks_exact(CHANNELS)
+                .enumerate()
+                .flat_map(|(n, f)| if n < ms(500.0) { [f[0] * 2.0, f[1] * 2.0] } else { [f[0] * 0.5, f[1] * 0.5] })
+                .collect();
+            let mut guard = Guard::new(rate);
+            let out = guarded(&mut guard, &[input.clone(), vec![0.0; delay * CHANNELS]].concat(), 480);
+            let level = |at: usize| {
+                let (a, b) = (at..at + ms(20.0)).fold((0.0f64, 0.0f64), |(a, b), n| {
+                    (a + f64::from(out[(n + delay) * CHANNELS]).powi(2), b + f64::from(input[n * CHANNELS]).powi(2))
+                });
+                (10.0 * (a / b).log10()) as f32
+            };
+            // The level does not jump back the moment the phrase ends...
+            assert!(level(ms(550.0)) < -1.0, "{rate} Hz: {} dB 50 ms after a loud phrase", level(ms(550.0)));
+            // ...it comes back smoothly, no faster than 1.5 dB in 20 ms...
+            let steps: Vec<f32> = (0..40).map(|k| level(ms(500.0 + 20.0 * (k + 1) as f32)) - level(ms(500.0 + 20.0 * k as f32))).collect();
+            assert!(steps.iter().all(|s| s.abs() < 1.5), "{rate} Hz: {steps:?}");
+            // ...back within 0.5 dB in 700 ms and within 0.1 dB in 1.3 s.
+            assert!(level(ms(1200.0)) > -0.5, "{rate} Hz: {} dB 700 ms after a loud phrase", level(ms(1200.0)));
+            assert!(level(ms(1800.0)) > -0.1, "{rate} Hz: {} dB 1.3 s after a loud phrase", level(ms(1800.0)));
+        }
     }
 }
