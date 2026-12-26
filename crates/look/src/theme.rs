@@ -251,12 +251,30 @@ pub fn icons(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("icons".into()))
 }
 
+/// The pictures of Windows' emoji font, in one colour. It is large, and is
+/// read when first asked for: the pictures come with the next frame.
+pub fn emoji(ctx: &egui::Context, size: f32) -> FontId {
+    static READ: std::sync::Once = std::sync::Once::new();
+    READ.call_once(|| {
+        if let Ok(bytes) = std::fs::read(fonts_dir().join("seguiemj.ttf")) {
+            let families = vec![egui::epaint::text::InsertFontFamily { family: FontFamily::Name("emoji".into()), priority: egui::epaint::text::FontPriority::Highest }];
+            ctx.add_font(egui::epaint::text::FontInsert::new("ui-emoji", FontData::from_owned(bytes), families));
+            ctx.request_repaint();
+        }
+    });
+    FontId::new(size, FontFamily::Name("emoji".into()))
+}
+
+fn fonts_dir() -> std::path::PathBuf {
+    let windows = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    windows.join("Fonts")
+}
+
 /// Use the fonts Windows ships with, so the interface looks native and
 /// covers every script, falling back to egui's built-in font.
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
-    let dir = dir.join("Fonts");
+    let dir = fonts_dir();
     let mut load = |name: &str, files: &[&str]| -> bool {
         for file in files {
             if let Ok(bytes) = std::fs::read(dir.join(file)) {
@@ -278,6 +296,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     let strong = if has_strong { Some("ui-strong") } else { has_regular.then_some("ui") };
     fonts.families.insert(FontFamily::Name("strong".into()), family(strong));
     fonts.families.insert(FontFamily::Name("icons".into()), family(has_icons.then_some("ui-icons")));
+    // Until its own font is read (see `emoji`).
+    fonts.families.insert(FontFamily::Name("emoji".into()), family(None));
     ctx.set_fonts(fonts);
 }
 

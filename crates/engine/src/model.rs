@@ -233,6 +233,8 @@ pub enum NodeStatus {
     Idle,
     /// The stream is open and audio is flowing (or ready to flow).
     Active,
+    /// The device is there and open, but gives no sound at all: it hangs.
+    Silent,
     /// The device is unplugged/disabled, or the application is not running.
     Missing,
     /// The stream could not be opened.

@@ -501,9 +501,23 @@ impl Config {
             }))
     }
 
+    /// Which hotkeys `combo` works, now that it went down. A key that acts
+    /// once needs its exact combination. One held to talk (or to mute)
+    /// works whatever else is held with it: with Shift down in a game, or a
+    /// capital letter just being typed, the voice would otherwise not go out
+    /// at all, and nothing would say so. Unless that very combination, or
+    /// one closer to it, is a hotkey of its own.
+    pub fn answering(&self, combo: Combo) -> impl Fn(&Hotkey) -> bool + use<> {
+        let held = |h: &Hotkey| h.mode != HotkeyMode::Toggle && h.combo.is_within(&combo);
+        // (The key that saves the last minutes is nobody's while none are kept.)
+        let exact = self.bindings().any(|(id, h)| h.combo == combo && (id != REWIND_KEY || self.saves_last_minutes(combo)));
+        let closest = self.bindings().filter(|(_, h)| held(h)).map(|(_, h)| h.combo.modifiers()).max();
+        move |h| h.combo == combo || !exact && h.mode != HotkeyMode::Toggle && h.combo.is_within(&combo) && Some(h.combo.modifiers()) == closest
+    }
+
     /// The effect chains that are running, with the id each goes by: those
     /// of the live profile and those of the virtual cables.
-    fn live_chains(&self) -> impl Iterator<Item = (Id, &ChainSpec)> {
+    pub fn live_chains(&self) -> impl Iterator<Item = (Id, &ChainSpec)> {
         self.sources
             .iter()
             .map(|s| (s.id, &s.fx))

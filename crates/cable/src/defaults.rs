@@ -272,7 +272,7 @@ unsafe fn describe(device: &IMMDevice, id: String) -> (Endpoint, bool) {
         None => Kind::Device,
     };
     let whole = !hardware.is_empty() && kind != Kind::CableNotYet;
-    (Endpoint { id, name, kind }, whole)
+    (Endpoint { id, name, kind, hardware }, whole)
 }
 
 /// How things stand now: who holds each default role, and every live

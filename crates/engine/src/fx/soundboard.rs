@@ -19,8 +19,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Weak};
+use std::time::Duration;
 
-use crossbeam_channel::{Sender, bounded, select, unbounded};
+use crossbeam_channel::{Sender, after, bounded, never, select, unbounded};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +103,9 @@ pub struct Pad {
     /// the application's palette. Only for the eye.
     #[serde(skip_serializing_if = "is_zero")]
     pub color: u8,
+    /// The picture on its tile, an emoji; none if empty. Only for the eye.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -110,7 +114,7 @@ fn is_zero(value: &u8) -> bool {
 
 impl Default for Pad {
     fn default() -> Self {
-        Self { id: 0, name: String::new(), path: String::new(), volume_db: 0.0, mode: PadMode::default(), looped: false, key: None, color: 0 }
+        Self { id: 0, name: String::new(), path: String::new(), volume_db: 0.0, mode: PadMode::default(), looped: false, key: None, color: 0, icon: String::new() }
     }
 }
 
@@ -119,10 +123,41 @@ impl Pad {
     pub const MAX_VOLUME_DB: f32 = 12.0;
 }
 
+/// Who hears the sounds of a pad. The user hears them on the listening
+/// device, and only them: not the line they are mixed into (see
+/// `crate::win::pads`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadHearers {
+    /// Whoever the line goes to, and the user.
+    Everyone,
+    /// Whoever the line goes to.
+    Others,
+    /// The user alone: nothing goes into the line.
+    Me,
+}
+
+impl PadHearers {
+    /// What a pad saved before there was a choice did.
+    fn before_the_choice() -> Self {
+        PadHearers::Others
+    }
+
+    pub fn others(self) -> bool {
+        self != PadHearers::Me
+    }
+
+    pub fn me(self) -> bool {
+        self != PadHearers::Others
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SoundboardSpec {
     pub pads: Vec<Pad>,
+    #[serde(default = "PadHearers::before_the_choice")]
+    pub hearers: PadHearers,
     /// Volume of every sound, dB.
     pub volume_db: f32,
     /// The sounds join the line at the pad's place in the chain, and the
@@ -132,7 +167,7 @@ pub struct SoundboardSpec {
 
 impl Default for SoundboardSpec {
     fn default() -> Self {
-        Self { pads: Vec::new(), volume_db: 0.0, through_effects: false }
+        Self { pads: Vec::new(), hearers: PadHearers::Everyone, volume_db: 0.0, through_effects: false }
     }
 }
 
@@ -148,6 +183,15 @@ pub enum PadAction {
     Press,
     /// Its key came up.
     Release,
+    /// Play it from the beginning, whatever its way.
+    Start,
+    /// Play it from this far through (in parts of 65535), faded in: where it
+    /// is playing already elsewhere.
+    StartAt(u16),
+    /// Rest where it is, whatever its way.
+    Pause,
+    /// Go on from where it rests.
+    Resume,
     /// Stop it, whatever its way.
     Stop,
     /// Stop every sound on the pad.
@@ -183,6 +227,50 @@ pub fn sound_status(path: &str) -> Option<SoundStatus> {
     STATUS.lock().get(path).cloned()
 }
 
+/// How many parts the shape of a sound is told in.
+pub const SOUND_SHAPE: usize = 48;
+
+/// How loud a sound is along its length, each part 0 to 1 of the loudest.
+pub type SoundShape = [f32; SOUND_SHAPE];
+
+static SHAPES: LazyLock<Mutex<HashMap<String, SoundShape>>> = LazyLock::new(Default::default);
+
+/// The shape of the sound in the file at `path`, once it has been read.
+pub fn sound_shape(path: &str) -> Option<SoundShape> {
+    SHAPES.lock().get(path).copied()
+}
+
+/// Read the file at `path` for its length and shape, unless some pad has
+/// asked for it already: a board whose line goes nowhere reads nothing, and
+/// its window shows its sounds all the same.
+pub fn look_at_sound(path: &str) {
+    let mut status = STATUS.lock();
+    if !status.contains_key(path) {
+        status.insert(path.to_owned(), SoundStatus::Loading);
+        let _ = LOADER.looks.send(path.to_owned());
+    }
+}
+
+/// The shape of interleaved stereo `samples`.
+fn shape_of(samples: &[f32]) -> SoundShape {
+    let mut shape = [0.0f32; SOUND_SHAPE];
+    let frames = samples.len() / 2;
+    for (part, level) in shape.iter_mut().enumerate() {
+        let from = part * frames / SOUND_SHAPE;
+        let to = ((part + 1) * frames / SOUND_SHAPE).max(from + 1).min(frames);
+        let heard = samples.get(from * 2..to * 2).unwrap_or_default();
+        let power: f64 = heard.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+        *level = (power / heard.len().max(1) as f64).sqrt() as f32;
+    }
+    let loudest = shape.iter().copied().fold(0.0, f32::max);
+    if loudest > 0.0 && loudest.is_finite() {
+        shape.iter_mut().for_each(|level| *level /= loudest);
+    } else {
+        shape = [0.0; SOUND_SHAPE];
+    }
+    shape
+}
+
 /// A sound ready to play: interleaved stereo at the rate it was asked for.
 pub(crate) struct Sound {
     samples: Vec<f32>,
@@ -211,25 +299,67 @@ static CACHE: LazyLock<Mutex<HashMap<SoundKey, Weak<Sound>>>> = LazyLock::new(De
 /// The loading thread, and the way to it.
 struct Loader {
     requests: Sender<Request>,
+    /// Files read only to be shown (see [`look_at_sound`]).
+    looks: Sender<String>,
     /// Sounds taken off a pad, to be freed there: one can be hundreds of
     /// megabytes, which is no thing to give back on the audio thread. Room
     /// is made once, so that sending does not allocate.
     graveyard: Sender<Vec<Loaded>>,
 }
 
+/// A sound whose file is not there, on a drive that is not in yet for one.
+/// Whoever asked for it does not wait: it is put in its place if it comes.
+struct Lost {
+    path: String,
+    rate: u32,
+    mailbox: Weak<Mutex<Option<Arc<Sound>>>>,
+}
+
+/// How often it is looked whether such a file has come.
+const LOOKED_FOR_AGAIN: Duration = Duration::from_secs(3);
+
+/// Serve those whose file is there now, and let go of those nobody wants
+/// any more.
+fn look_again(lost: &mut Vec<Lost>) {
+    for one in std::mem::take(lost) {
+        let Some(mailbox) = one.mailbox.upgrade() else { continue };
+        if is_there(&one.path) {
+            lost.extend(serve(Request { path: one.path, rate: one.rate, mailbox }));
+        } else {
+            lost.push(one);
+        }
+    }
+}
+
+fn is_there(path: &str) -> bool {
+    is_local_file(path) && std::path::Path::new(path).is_file()
+}
+
 static LOADER: LazyLock<Loader> = LazyLock::new(|| {
     let (requests, wanted) = unbounded::<Request>();
+    let (looks, looked) = unbounded::<String>();
     let (graveyard, buried) = bounded::<Vec<Loaded>>(16);
     let _ = std::thread::Builder::new().name("linemix-sounds".into()).spawn(move || {
         let _media = media::Session::start();
+        let mut lost: Vec<Lost> = Vec::new();
         loop {
+            let again = if lost.is_empty() { never() } else { after(LOOKED_FOR_AGAIN) };
             select! {
+                recv(again) -> _ => look_again(&mut lost),
                 recv(wanted) -> request => {
                     let Ok(request) = request else { return };
                     // What was given up goes first: it may hold the last
                     // one waiting for this request.
                     while buried.try_recv().is_ok() {}
-                    serve(request);
+                    lost.extend(serve(request));
+                }
+                recv(looked) -> path => {
+                    let Ok(path) = path else { return };
+                    // One that somebody waits to hear goes before it.
+                    while let Ok(request) = wanted.try_recv() {
+                        lost.extend(serve(request));
+                    }
+                    look(path);
                 }
                 // Only to be dropped, here.
                 recv(buried) -> pads => {
@@ -240,25 +370,52 @@ static LOADER: LazyLock<Loader> = LazyLock::new(|| {
             }
         }
     });
-    Loader { requests, graveyard }
+    Loader { requests, looks, graveyard }
 });
 
+/// Read the file at `path` for its length and shape only.
+fn look(path: String) {
+    /// Any rate would do.
+    const RATE: u32 = 48_000;
+    // Read to be played in the meantime.
+    if !matches!(sound_status(&path), Some(SoundStatus::Loading)) {
+        return;
+    }
+    let status = match load(&path, RATE) {
+        Ok(sound) => {
+            SHAPES.lock().insert(path.clone(), shape_of(&sound.samples));
+            SoundStatus::Ready { seconds: sound.frames() as f32 / RATE as f32 }
+        }
+        Err(reason) => {
+            log::warn!("sound {path} is unusable: {reason}");
+            if !is_there(&path) {
+                // Asked for anew once it is.
+                STATUS.lock().remove(&path);
+                return;
+            }
+            SoundStatus::Failed(reason)
+        }
+    };
+    STATUS.lock().insert(path, status);
+}
+
 /// Read the sound a request asks for (or find it read already) and leave it
-/// in its mailbox.
-fn serve(request: Request) {
+/// in its mailbox. Given back if its file is not there.
+fn serve(request: Request) -> Option<Lost> {
     // Nobody waits for this one any more.
     if Arc::strong_count(&request.mailbox) == 1 {
-        return;
+        return None;
     }
     let key = (request.path.clone(), request.rate);
     if let Some(sound) = CACHE.lock().get(&key).and_then(Weak::upgrade) {
         *request.mailbox.lock() = Some(sound);
-        return;
+        return None;
     }
     STATUS.lock().entry(request.path.clone()).or_insert(SoundStatus::Loading);
     let status = match load(&request.path, request.rate) {
         Ok(sound) => {
             let seconds = sound.frames() as f32 / request.rate as f32;
+            SHAPES.lock().insert(request.path.clone(), shape_of(&sound.samples));
             let sound = Arc::new(sound);
             CACHE.lock().insert(key, Arc::downgrade(&sound));
             *request.mailbox.lock() = Some(sound);
@@ -266,11 +423,16 @@ fn serve(request: Request) {
         }
         Err(reason) => {
             log::warn!("sound {} is unusable: {reason}", request.path);
+            if !is_there(&request.path) {
+                STATUS.lock().remove(&request.path);
+                return Some(Lost { path: request.path, rate: request.rate, mailbox: Arc::downgrade(&request.mailbox) });
+            }
             SoundStatus::Failed(reason)
         }
     };
     STATUS.lock().insert(request.path, status);
     CACHE.lock().retain(|_, sound| sound.strong_count() > 0);
+    None
 }
 
 /// Give sounds up without freeing them on this thread. If the way to the
@@ -483,6 +645,14 @@ struct Loaded {
     sound: Option<Arc<Sound>>,
 }
 
+impl Loaded {
+    /// Whether its sound is still to come: the request for it is waiting, or
+    /// has been served and its answer not yet taken.
+    fn awaited(&self) -> bool {
+        self.sound.is_none() && (Arc::strong_count(&self.mailbox) > 1 || self.mailbox.try_lock().is_none_or(|mailbox| mailbox.is_some()))
+    }
+}
+
 /// One sound being heard.
 struct Voice {
     pad: u64,
@@ -494,16 +664,33 @@ struct Voice {
     /// It is to rest at silence, keeping its place, rather than end.
     pausing: bool,
     paused: bool,
+    /// Some of it has been heard: before that there is nothing to fade.
+    begun: bool,
+    /// How far through it is to begin, once its sound is there.
+    from: Option<u16>,
+    /// Its pad was taken off, or given another file: it fades, played from
+    /// what was given up (`SoundboardUnit::given_up`).
+    old: bool,
 }
+
+/// A board not run for this long is in a line at rest.
+const AT_REST_MS: u64 = 250;
 
 pub(crate) struct SoundboardUnit {
     rate: u32,
     spec: SoundboardSpec,
     pads: Vec<Loaded>,
+    /// Sounds no longer on the pad that are still fading.
+    given_up: Vec<Loaded>,
     voices: Vec<Voice>,
     master: f32,
     /// Loudness change per frame while fading.
     step: f32,
+    /// Only the user hears it: this one, in the line, plays nothing.
+    kept_out: bool,
+    /// When it last ran (`clock_ms`): in a line at rest nothing is heard,
+    /// and nothing moves.
+    ran: u64,
     /// What is playing, for the window; and whether it changed since told.
     playing: Vec<PadPlaying>,
     told_quiet: bool,
@@ -519,9 +706,12 @@ impl SoundboardUnit {
             rate: sample_rate,
             spec: SoundboardSpec::default(),
             pads: Vec::new(),
+            given_up: Vec::new(),
             voices: Vec::with_capacity(MAX_VOICES),
             master: 1.0,
             step: 1.0 / (FADE_MS / 1000.0 * sample_rate as f32).max(1.0),
+            kept_out: false,
+            ran: 0,
             playing: Vec::with_capacity(MAX_VOICES),
             told_quiet: true,
         }
@@ -559,12 +749,26 @@ impl SoundboardUnit {
             };
             self.pads.push(loaded);
         }
-        // Sounds taken off the pad, or given another file: they may be the
-        // last hold on a long one, which is freed elsewhere.
-        bury(old);
-        // A sound taken off the pad, or given another file, stops.
-        let pads = &self.pads;
-        self.voices.retain(|voice| pads.iter().any(|pad| pad.id == voice.pad && pad.sound.is_some()));
+        // A sound taken off the pad, or given another file, fades out; in a
+        // line at rest it could not, and would be kept for as long.
+        let heard = super::clock_ms().saturating_sub(self.ran) < AT_REST_MS;
+        self.voices.retain_mut(|voice| {
+            if voice.old && !heard {
+                return false;
+            }
+            if !voice.old && old.iter().any(|loaded| loaded.id == voice.pad) {
+                (voice.old, voice.target, voice.pausing) = (true, 0.0, false);
+                return heard && voice.begun && !voice.paused;
+            }
+            true
+        });
+        // They may be the last hold on a long one, which is freed elsewhere.
+        self.given_up.append(&mut old);
+        self.bury_given_up();
+        self.kept_out = !spec.hearers.others();
+        if self.kept_out {
+            self.stop(None);
+        }
         self.master = db_to_gain(spec.volume_db.clamp(SoundboardSpec::MIN_VOLUME_DB, SoundboardSpec::MAX_VOLUME_DB));
         self.spec.clone_from(spec);
     }
@@ -575,17 +779,25 @@ impl SoundboardUnit {
             self.voices.remove(0);
         }
         // Begun at full loudness: its own first sample is where it starts.
-        self.voices.push(Voice { pad, position: 0, level: 1.0, target: 1.0, pausing: false, paused: false });
+        self.voices.push(Voice { pad, position: 0, level: 1.0, target: 1.0, pausing: false, paused: false, begun: false, from: None, old: false });
     }
 
-    /// Fade out every voice of pad `pad` (or of every pad).
+    /// Fade out every voice of pad `pad` (or of every pad); one that is
+    /// silent, resting or not begun yet, is gone at once.
     fn stop(&mut self, pad: Option<u64>) {
-        for voice in self.voices.iter_mut().filter(|voice| pad.is_none_or(|pad| voice.pad == pad)) {
-            voice.target = 0.0;
-            voice.pausing = false;
-            if voice.paused {
-                voice.level = 0.0;
+        self.voices.retain_mut(|voice| {
+            if pad.is_some_and(|pad| voice.pad != pad) {
+                return true;
             }
+            (voice.target, voice.pausing) = (0.0, false);
+            voice.begun && !voice.paused
+        });
+    }
+
+    /// Let go of the sounds no longer on the pad, once none of them fades.
+    fn bury_given_up(&mut self) {
+        if !self.given_up.is_empty() && !self.voices.iter().any(|voice| voice.old) {
+            bury(std::mem::take(&mut self.given_up));
         }
     }
 
@@ -595,9 +807,20 @@ impl SoundboardUnit {
     }
 
     /// Whether anything is being heard (not just waiting, paused).
-    #[cfg(test)]
-    fn makes_sound(&self) -> bool {
+    pub(crate) fn makes_sound(&self) -> bool {
         self.voices.iter().any(|voice| !voice.paused)
+    }
+
+    /// Take the sounds read since last time.
+    fn collect(&mut self) {
+        self.ran = super::clock_ms();
+        for pad in &mut self.pads {
+            if pad.sound.is_none()
+                && let Some(mut mailbox) = pad.mailbox.try_lock()
+            {
+                pad.sound = mailbox.take();
+            }
+        }
     }
 
     /// Add every voice into `stereo`.
@@ -611,14 +834,27 @@ impl SoundboardUnit {
             if voice.paused {
                 continue;
             }
-            let Some(pad) = self.pads.iter().find(|pad| pad.id == voice.pad) else {
+            let on = if voice.old { &self.given_up } else { &self.pads };
+            let Some(pad) = on.iter().rev().find(|pad| pad.id == voice.pad) else {
                 voice.level = 0.0;
                 voice.target = 0.0;
                 continue;
             };
-            let Some(sound) = &pad.sound else { continue };
+            let Some(sound) = &pad.sound else {
+                // Asked for before its file was read: it begins when it is,
+                // and is forgotten if the file turns out to be unusable.
+                if !pad.awaited() {
+                    voice.level = 0.0;
+                    voice.target = 0.0;
+                }
+                continue;
+            };
             let frames = sound.frames();
             let gain = pad.gain * master;
+            voice.begun = true;
+            if let Some(from) = voice.from.take() {
+                voice.position = (frames as u64 * u64::from(from) / u64::from(u16::MAX)) as usize;
+            }
             for out in stereo.chunks_exact_mut(2) {
                 if voice.position >= frames {
                     if pad.looped && frames > 0 {
@@ -647,6 +883,7 @@ impl SoundboardUnit {
             }
         }
         self.voices.retain(|voice| voice.paused || voice.level > 0.0 || voice.target > 0.0);
+        self.bury_given_up();
     }
 }
 
@@ -654,6 +891,7 @@ impl Drop for SoundboardUnit {
     fn drop(&mut self) {
         // The pad taken out of its chain, on the audio thread.
         bury(std::mem::take(&mut self.pads));
+        bury(std::mem::take(&mut self.given_up));
     }
 }
 
@@ -667,13 +905,7 @@ impl Processor for SoundboardUnit {
     }
 
     fn run(&mut self, stereo: &mut [f32]) {
-        for pad in &mut self.pads {
-            if pad.sound.is_none()
-                && let Some(mut mailbox) = pad.mailbox.try_lock()
-            {
-                pad.sound = mailbox.take();
-            }
-        }
+        self.collect();
         if self.spec.through_effects {
             self.mix(stereo);
         }
@@ -688,9 +920,13 @@ impl Processor for SoundboardUnit {
     fn clear(&mut self) {
         // Switched back on after a while: nothing goes on where it was.
         self.voices.clear();
+        self.bury_given_up();
     }
 
     fn event(&mut self, pad: u64, action: PadAction) {
+        if self.kept_out {
+            return;
+        }
         let Some(index) = self.pads.iter().position(|loaded| loaded.id == pad) else {
             if action == PadAction::StopAll {
                 self.stop(None);
@@ -702,23 +938,59 @@ impl Processor for SoundboardUnit {
             PadAction::StopAll => self.stop(None),
             PadAction::Stop => self.stop(Some(pad)),
             PadAction::StartOver => {}
+            PadAction::Start => {
+                self.stop(Some(pad));
+                if ready || self.pads[index].awaited() {
+                    self.start(pad);
+                }
+            }
+            PadAction::StartAt(from) => {
+                self.stop(Some(pad));
+                if ready || self.pads[index].awaited() {
+                    self.start(pad);
+                    if let Some(voice) = self.voices.last_mut() {
+                        (voice.from, voice.level) = (Some(from), 0.0);
+                    }
+                }
+            }
+            PadAction::Pause => {
+                for voice in self.voices.iter_mut().filter(|voice| voice.pad == pad && voice.target > 0.0) {
+                    voice.target = 0.0;
+                    // Not begun yet, there is nothing to fade: it rests.
+                    voice.pausing = voice.begun;
+                    voice.paused = !voice.begun;
+                    if voice.paused {
+                        voice.level = 0.0;
+                    }
+                }
+            }
+            PadAction::Resume => {
+                for voice in self.voices.iter_mut().filter(|voice| voice.pad == pad && (voice.paused || voice.pausing)) {
+                    voice.paused = false;
+                    voice.pausing = false;
+                    voice.target = 1.0;
+                }
+            }
             PadAction::Release => {
                 if mode == PadMode::Hold {
                     self.stop(Some(pad));
                 }
             }
-            PadAction::Press if !ready => {}
+            // Nothing to play, and nothing to come.
+            PadAction::Press if !ready && !self.pads[index].awaited() => {}
             PadAction::Press => match mode {
-                PadMode::Restart | PadMode::Hold => {
-                    self.stop(Some(pad));
-                    self.start(pad);
-                }
-                PadMode::Overlap => {
+                PadMode::Overlap if ready => {
                     if self.sounding(pad).count() >= MAX_OVERLAP
                         && let Some(oldest) = self.voices.iter_mut().find(|voice| voice.pad == pad && voice.target > 0.0)
                     {
                         oldest.target = 0.0;
                     }
+                    self.start(pad);
+                }
+                // Pressed again and again while its file is read, it is
+                // heard once when it is.
+                PadMode::Restart | PadMode::Hold | PadMode::Overlap => {
+                    self.stop(Some(pad));
                     self.start(pad);
                 }
                 PadMode::Toggle => {
@@ -757,9 +1029,11 @@ impl Processor for SoundboardUnit {
         }
         self.told_quiet = self.voices.is_empty();
         self.playing.clear();
-        for voice in &self.voices {
+        // One fading away has been stopped: it is not told of any more.
+        for voice in self.voices.iter().filter(|voice| voice.target > 0.0 || voice.pausing || voice.paused) {
             let frames = self.pads.iter().find(|pad| pad.id == voice.pad).and_then(|pad| pad.sound.as_ref()).map_or(1, |sound| sound.frames().max(1));
-            self.playing.push(PadPlaying { slot, pad: voice.pad, progress: voice.position as f32 / frames as f32, paused: voice.paused });
+            let progress = voice.from.map_or(voice.position as f32 / frames as f32, |from| f32::from(from) / f32::from(u16::MAX));
+            self.playing.push(PadPlaying { slot, pad: voice.pad, progress, paused: voice.paused || voice.pausing });
         }
         Some(&self.playing)
     }
@@ -790,6 +1064,72 @@ mod tests {
     }
 
     #[test]
+    fn the_shape_of_a_sound_follows_how_loud_it_is() {
+        // Silence, then a quiet half as loud as the end.
+        let samples: Vec<f32> = (0..48_000).flat_map(|n| [[0.0, 0.2, 0.4][n / 16_000]; 2]).collect();
+        let shape = shape_of(&samples);
+        assert!(shape[..16].iter().all(|v| *v == 0.0) && shape[16..32].iter().all(|v| (v - 0.5).abs() < 0.01) && shape[32..].iter().all(|v| (v - 1.0).abs() < 0.01));
+        // Shorter than its parts, empty, silent, broken: no trouble.
+        assert!(shape_of(&[0.5; 6]).iter().all(|v| (v - 1.0).abs() < 1e-6));
+        assert_eq!([shape_of(&[]), shape_of(&[0.0; 900]), shape_of(&[f32::NAN; 900])], [[0.0; SOUND_SHAPE]; 3]);
+    }
+
+    /// A second of one level, as a file.
+    fn second_of_sound() -> Vec<u8> {
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(96_000u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(96_000u32.to_le_bytes());
+        (0..48_000).for_each(|_| wav.extend(9_000i16.to_le_bytes()));
+        wav
+    }
+
+    /// The drive with the sounds is not in yet as the program starts.
+    #[test]
+    fn a_file_that_comes_later_is_heard_from_then_on() {
+        let path = std::env::temp_dir().join(format!("linemix-later-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let name = path.to_string_lossy().into_owned();
+        let mut unit = SoundboardUnit::new(48_000);
+        unit.configure(&SoundboardSpec { pads: vec![Pad { id: 7, path: name.clone(), ..Pad::default() }], ..SoundboardSpec::default() });
+        let begun = std::time::Instant::now();
+        while unit.pads[0].awaited() && begun.elapsed().as_secs() < 20 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Not there: a press now is forgotten, it does not sound later.
+        assert_eq!(sound_status(&name), None);
+        unit.event(7, PadAction::Press);
+        assert!(block(&mut unit, 64).iter().all(|s| *s == 0.0) && !unit.makes_sound());
+        std::fs::write(&path, second_of_sound()).unwrap();
+        while unit.pads[0].sound.is_none() && begun.elapsed().as_secs() < 40 {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(block(&mut unit, 64).iter().all(|s| *s == 0.0));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(sound_status(&name), Some(SoundStatus::Ready { seconds: 1.0 }));
+        unit.event(7, PadAction::Press);
+        assert!(block(&mut unit, 64).iter().any(|s| *s > 0.1));
+    }
+
+    #[test]
+    fn a_file_no_line_plays_is_read_to_be_shown() {
+        let path = std::env::temp_dir().join(format!("linemix-look-{}.wav", std::process::id()));
+        std::fs::write(&path, second_of_sound()).unwrap();
+        let name = path.to_string_lossy().into_owned();
+        assert_eq!((sound_status(&name), sound_shape(&name)), (None, None));
+        look_at_sound(&name);
+        let begun = std::time::Instant::now();
+        while matches!(sound_status(&name), Some(SoundStatus::Loading)) && begun.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(sound_status(&name), Some(SoundStatus::Ready { seconds: 1.0 }));
+        assert!(sound_shape(&name).is_some_and(|shape| shape.iter().all(|v| (v - 1.0).abs() < 0.01)));
+    }
+
+    #[test]
     fn a_press_plays_the_sound_once_into_the_line() {
         let mut unit = unit_with(ones(100), PadMode::Restart, false);
         assert!(block(&mut unit, 64).iter().all(|s| *s == 0.0));
@@ -801,6 +1141,97 @@ mod tests {
         assert!(second[..72].iter().all(|s| (*s - 0.5).abs() < 1e-6));
         assert!(second[72..].iter().all(|s| *s == 0.0));
         assert!(!unit.makes_sound());
+    }
+
+    /// Takes the sound of the unit's pad away, as while its file is read;
+    /// put back into the mailbox returned, it is there.
+    fn unread(unit: &mut SoundboardUnit) -> (Mailbox, Option<Arc<Sound>>) {
+        (unit.pads[0].mailbox.clone(), unit.pads[0].sound.take())
+    }
+
+    #[test]
+    fn a_sound_called_off_before_its_file_is_read_is_never_heard() {
+        for action in [PadAction::Stop, PadAction::StopAll] {
+            let mut unit = unit_with(ones(1000), PadMode::Restart, false);
+            let (mailbox, sound) = unread(&mut unit);
+            unit.event(7, PadAction::Start);
+            block(&mut unit, 10);
+            unit.event(7, action);
+            *mailbox.lock() = sound;
+            assert!(block(&mut unit, 500).iter().all(|s| *s == 0.0));
+            assert!(unit.voices.is_empty());
+        }
+        // Paused before it began, it begins when it is let go on.
+        let mut unit = unit_with(ones(5000), PadMode::Restart, false);
+        let (mailbox, sound) = unread(&mut unit);
+        unit.event(7, PadAction::Start);
+        unit.event(7, PadAction::Pause);
+        *mailbox.lock() = sound;
+        assert!(block(&mut unit, 500).iter().all(|s| *s == 0.0));
+        assert!(unit.playing(3).unwrap()[0].paused);
+        unit.event(7, PadAction::Resume);
+        block(&mut unit, 1000);
+        assert_eq!(unit.voices[0].position, 1000);
+    }
+
+    #[test]
+    fn a_key_pressed_before_its_file_is_read_plays_the_sound_once() {
+        for mode in [PadMode::Restart, PadMode::Overlap, PadMode::Hold] {
+            let mut unit = unit_with(ones(1000), mode, false);
+            let (mailbox, sound) = unread(&mut unit);
+            (0..5).for_each(|_| unit.event(7, PadAction::Press));
+            block(&mut unit, 10);
+            *mailbox.lock() = sound;
+            assert!((block(&mut unit, 10)[0] - 0.5).abs() < 1e-6, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_sound_joined_on_its_way_fades_in_where_it_is() {
+        let mut unit = unit_with((0..200_000).map(|i| (i / 2) as f32 * 1e-5).collect(), PadMode::Toggle, false);
+        unit.event(7, PadAction::StartAt(u16::MAX / 2));
+        assert!((unit.playing(3).unwrap()[0].progress - 0.5).abs() < 1e-3);
+        let audio = block(&mut unit, 2000);
+        assert!(audio[0] < 0.01);
+        assert!((audio[3998] - 0.5199).abs() < 1e-3, "{}", audio[3998]);
+        assert_eq!(unit.voices.len(), 1);
+    }
+
+    #[test]
+    fn a_sound_taken_off_the_pad_or_given_another_file_fades_and_does_not_go_on() {
+        for removed in [true, false] {
+            let mut unit = unit_with(ones(100_000), PadMode::Toggle, true);
+            unit.event(7, PadAction::Press);
+            block(&mut unit, 1000);
+            let mut spec = unit.spec.clone();
+            if removed { spec.pads.clear() } else { spec.pads[0].path = r"C:\no such file.wav".into() }
+            unit.apply(&Effect::Soundboard(spec));
+            assert!(unit.playing(3).unwrap().is_empty());
+            // The new file is there at once: it is not played by itself.
+            if let Some(pad) = unit.pads.first_mut() {
+                pad.sound = Some(Arc::new(Sound { samples: vec![-0.9; 200_000] }));
+            }
+            let mut last = 0.5;
+            for frame in block(&mut unit, 2000).chunks_exact(2) {
+                assert!(frame[0] <= last && last - frame[0] < 0.01, "a step from {last} to {}", frame[0]);
+                last = frame[0];
+            }
+            assert_eq!(last, 0.0);
+            assert!(unit.voices.is_empty() && unit.given_up.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_sound_taken_off_the_pad_of_a_line_at_rest_is_let_go_of() {
+        let mut unit = unit_with(ones(100_000), PadMode::Toggle, true);
+        unit.event(7, PadAction::Press);
+        block(&mut unit, 1000);
+        unit.ran = 0;
+        std::thread::sleep(std::time::Duration::from_millis(AT_REST_MS + 20));
+        let mut spec = unit.spec.clone();
+        spec.pads.clear();
+        unit.apply(&Effect::Soundboard(spec));
+        assert!(unit.voices.is_empty() && unit.given_up.is_empty());
     }
 
     #[test]
@@ -859,6 +1290,100 @@ mod tests {
         block(&mut unit, 100);
         assert_eq!(unit.voices[0].position, at + 100);
         assert!(!unit.makes_sound() || unit.voices[0].level > 0.0);
+    }
+
+    #[test]
+    fn a_click_starts_pauses_and_stops_a_sound_of_any_way() {
+        for mode in [PadMode::Restart, PadMode::Overlap, PadMode::Toggle, PadMode::Pause, PadMode::Hold] {
+            let mut unit = unit_with(ones(100_000), mode, false);
+            unit.event(7, PadAction::Start);
+            block(&mut unit, 1000);
+            assert_eq!(unit.playing(3).unwrap().len(), 1, "{mode:?}");
+            unit.event(7, PadAction::Pause);
+            assert!(unit.playing(3).unwrap()[0].paused, "told at once, not when it has faded");
+            block(&mut unit, 1000);
+            let at = unit.voices[0].position;
+            assert!(block(&mut unit, 100).iter().all(|s| *s == 0.0));
+            // Paused twice stays paused; it goes on from where it was.
+            unit.event(7, PadAction::Pause);
+            block(&mut unit, 100);
+            unit.event(7, PadAction::Resume);
+            block(&mut unit, 100);
+            assert_eq!(unit.voices[0].position, at + 100);
+            unit.event(7, PadAction::Stop);
+            assert!(unit.playing(3).unwrap().is_empty(), "a sound stopped is not told of while it fades");
+            block(&mut unit, 1000);
+            assert!(unit.voices.is_empty());
+            // Stopped while it rests, it is gone too.
+            unit.event(7, PadAction::Start);
+            block(&mut unit, 10);
+            unit.event(7, PadAction::Pause);
+            block(&mut unit, 1000);
+            unit.event(7, PadAction::Stop);
+            assert!(unit.playing(3).unwrap().is_empty());
+            assert!(block(&mut unit, 10).iter().all(|s| *s == 0.0));
+            assert!(unit.voices.is_empty());
+            // Nothing to pause or go on with.
+            unit.event(7, PadAction::Pause);
+            unit.event(7, PadAction::Resume);
+            assert!(block(&mut unit, 10).iter().all(|s| *s == 0.0));
+        }
+    }
+
+    #[test]
+    fn sounds_for_the_user_alone_stay_out_of_the_line() {
+        let mut unit = unit_with(ones(100_000), PadMode::Restart, false);
+        unit.event(7, PadAction::Press);
+        assert!(block(&mut unit, 10)[0] > 0.0);
+        let mut spec = unit.spec.clone();
+        spec.hearers = PadHearers::Me;
+        unit.apply(&Effect::Soundboard(spec.clone()));
+        block(&mut unit, 1000);
+        for action in [PadAction::Press, PadAction::Start] {
+            unit.event(7, action);
+            assert!(block(&mut unit, 10).iter().all(|s| *s == 0.0));
+        }
+        spec.hearers = PadHearers::Everyone;
+        unit.apply(&Effect::Soundboard(spec));
+        unit.event(7, PadAction::Press);
+        assert!(block(&mut unit, 10)[0] > 0.0);
+    }
+
+    #[test]
+    fn a_sound_asked_for_too_early_begins_when_its_file_is_read_and_not_if_it_cannot_be() {
+        let mut unit = unit_with(ones(1000), PadMode::Toggle, false);
+        let sound = unit.pads[0].sound.take();
+        // Held by the loader, as while the file is being read.
+        let request = unit.pads[0].mailbox.clone();
+        unit.event(7, PadAction::Start);
+        assert!(block(&mut unit, 10).iter().all(|s| *s == 0.0));
+        assert_eq!(unit.playing(3).unwrap().len(), 1);
+        *request.lock() = sound;
+        drop(request);
+        assert!(block(&mut unit, 10)[0] > 0.0);
+        // A file that cannot be read: nothing ever comes, and nothing waits.
+        let mut unit = unit_with(ones(1000), PadMode::Toggle, false);
+        unit.pads[0].sound = None;
+        let request = unit.pads[0].mailbox.clone();
+        unit.event(7, PadAction::Start);
+        block(&mut unit, 10);
+        drop(request);
+        block(&mut unit, 10);
+        assert!(unit.voices.is_empty());
+        unit.event(7, PadAction::Start);
+        assert!(unit.voices.is_empty());
+    }
+
+    #[test]
+    fn a_pad_saved_before_the_choice_goes_on_as_it_was_and_a_new_one_is_heard_by_all() {
+        let old: SoundboardSpec = serde_json::from_str(r#"{"pads": [], "volume_db": -3.0}"#).unwrap();
+        assert_eq!(old.hearers, PadHearers::Others);
+        let new = SoundboardSpec::default();
+        assert_eq!(new.hearers, PadHearers::Everyone);
+        for hearers in [PadHearers::Everyone, PadHearers::Others, PadHearers::Me] {
+            let spec = SoundboardSpec { hearers, ..SoundboardSpec::default() };
+            assert_eq!(serde_json::from_str::<SoundboardSpec>(&serde_json::to_string(&spec).unwrap()).unwrap(), spec);
+        }
     }
 
     #[test]

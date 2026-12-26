@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
+use linemix_cable::comeback::Comebacks;
 use linemix_cable::roles::{Event, Keeper, ROLE_NAMES, Snapshot, roles_in_words};
 use linemix_cable::{CableHost, CableSpec, Insert, InsertFactory, Quality, RecordingWatch, attach, defaults};
 use linemix_engine::dsp::{CHANNELS, GUARD_AHEAD_SECONDS, Guard, OverloadNote, RAMP_SECONDS};
@@ -79,6 +80,8 @@ impl CableFx {
     fn new(shared: Arc<ChainShared>, rate: u32, place: String) -> Self {
         let mut state = ChainState::new(rate);
         state.prepare(&shared);
+        // The cable's sound does not wait for an effect added later.
+        state.build_aside();
         Self {
             shared,
             state,
@@ -349,6 +352,8 @@ struct Worker {
 #[derive(Default)]
 struct Roles {
     keeper: Keeper,
+    /// The devices that come and go (see `linemix_cable::comeback`).
+    comebacks: Comebacks,
     /// Each watched cable's name, by serial, for the log.
     names: HashMap<String, String>,
     /// Cables whose endpoints came after `attach::plug` returned, by
@@ -402,10 +407,24 @@ impl Roles {
     /// Look at Windows and see to the roles as the keeper decides. Returns
     /// how many were given back.
     fn tend(&mut self) -> usize {
+        let Some(mut now) = defaults::look() else { return 0 };
+        let keeper = &self.keeper;
+        let chosen = |serial: &str, slot: usize| keeper.keep_of(serial).is_some_and(|keep| keep & (1 << slot) != 0);
+        for take in self.comebacks.step(&now, Instant::now(), chosen) {
+            let to = &take.back_to;
+            match defaults::give_role(&to.id, take.slot) {
+                Ok(()) => {
+                    log::info!("\u{ab}{}\u{bb} was made the {} by Windows, or stood in for another, as devices came and went: given back to {}", take.by, ROLE_NAMES[take.slot], now.describe(&to.id));
+                    self.comebacks.given(&take);
+                    // Nothing has happened, as far as the cables go.
+                    now.holders[take.slot] = Some(take.back_to);
+                }
+                Err(error) => log::warn!("could not give the {} back to {}: {error}", ROLE_NAMES[take.slot], now.describe(&to.id)),
+            }
+        }
         if self.keeper.is_empty() {
             return 0;
         }
-        let Some(now) = defaults::look() else { return 0 };
         let events = self.keeper.step(now.clone(), Instant::now());
         let mut given = 0;
         for event in events {

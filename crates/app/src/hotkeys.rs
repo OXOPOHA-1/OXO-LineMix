@@ -103,10 +103,11 @@ impl Hotkeys {
     /// whether what changed is worth saving (holding a key is not). The keys
     /// of profiles are not worked here: switching is `Core::switch_profile`.
     pub fn press(&mut self, config: &mut Config, combo: Combo) -> Option<bool> {
+        let answers = config.answering(combo);
         let hits: Vec<(Id, HotkeyMode)> = config
             .bindings()
             // Sounds are played by `Core`, profiles switched there too.
-            .filter(|(id, h)| h.combo == combo && !config.is_profile(*id) && !config.is_pad(*id) && *id != crate::config::REWIND_KEY)
+            .filter(|(id, h)| answers(h) && !config.is_profile(*id) && !config.is_pad(*id) && *id != crate::config::REWIND_KEY)
             .map(|(id, h)| (id, h.mode))
             .collect();
         if hits.is_empty() {
@@ -273,16 +274,31 @@ pub fn refusal(combo: &Combo) -> Option<Refusal> {
     }
 }
 
+/// Alt+F4: not taken from the user along with a plain F4 held to talk.
+fn closes_windows(combo: &Combo) -> bool {
+    combo.key == 0x73 && combo.alt
+}
+
 /// The combinations to swallow: those with "intercept" set that may be.
 /// Not the key that saves the last minutes while none are kept: it does
 /// nothing then, and was held back from every other program all the same.
+/// A key held to talk is LineMix's with any modifiers it works with (see
+/// `Config::answering`): the program in front would act on it otherwise
+/// while the user talks.
 pub fn intercepted(config: &Config) -> Vec<Combo> {
-    let mut combos: Vec<Combo> = config
-        .bindings()
-        .filter(|(_, h)| h.block && refusal(&h.combo).is_none())
-        .filter(|(id, h)| *id != crate::config::REWIND_KEY || config.saves_last_minutes(h.combo))
-        .map(|(_, h)| h.combo)
-        .collect();
+    let mut combos: Vec<Combo> = Vec::new();
+    for (id, h) in config.bindings().filter(|(_, h)| h.block && refusal(&h.combo).is_none()) {
+        if id == crate::config::REWIND_KEY && !config.saves_last_minutes(h.combo) {
+            continue;
+        }
+        combos.push(h.combo);
+        if h.mode != HotkeyMode::Toggle {
+            combos.extend(h.combo.with_more_modifiers().filter(|more| {
+                let answers = config.answering(*more);
+                refusal(more).is_none() && !closes_windows(more) && config.bindings().any(|(_, h)| h.block && answers(&h))
+            }));
+        }
+    }
     combos.sort_by_key(|c| c.pack());
     combos.dedup();
     combos
@@ -616,6 +632,41 @@ mod tests {
     }
 
     #[test]
+    fn a_key_held_to_talk_works_whatever_else_is_held() {
+        let (mut config, _) = switch();
+        config.links[0].hotkey = bind(0x75, HotkeyMode::Toggle);
+        config.sources[0].hotkey = bind(0x76, HotkeyMode::HoldOn);
+        let source = config.sources[0].clone();
+        let silent = |keys: &Hotkeys| keys.muted(source.id, source.muted, &source.hotkey);
+        let mut keys = Hotkeys::default();
+        for held in [
+            Combo { shift: true, ..key(0x76) },
+            Combo { ctrl: true, ..key(0x76) },
+            Combo { alt: true, win: true, ..key(0x76) },
+        ] {
+            assert_eq!(keys.press(&mut config, held), Some(false), "{held:?}");
+            assert!(!silent(&keys));
+            assert!(keys.release(&mut config, 0x76));
+            assert!(silent(&keys));
+        }
+        // One that switches needs its very combination, as before.
+        assert_eq!(keys.press(&mut config, Combo { shift: true, ..key(0x75) }), None);
+        assert!(!config.links[0].muted);
+        // A hotkey of its own on the combination: that one, and only it.
+        config.links[0].hotkey = Some(Hotkey { combo: Combo { shift: true, ..key(0x76) }, ..bind(0x76, HotkeyMode::Toggle).unwrap() });
+        assert_eq!(keys.press(&mut config, Combo { shift: true, ..key(0x76) }), Some(true));
+        assert!(config.links[0].muted && silent(&keys));
+        // Two held ones on the key: the one closest to what is held.
+        config.links[0].hotkey = Some(Hotkey { combo: Combo { ctrl: true, ..key(0x76) }, ..bind(0x76, HotkeyMode::HoldOn).unwrap() });
+        let link = config.links[0].clone();
+        keys.press(&mut config, Combo { ctrl: true, shift: true, ..key(0x76) });
+        assert!(silent(&keys) && !keys.muted(link.id, link.muted, &link.hotkey));
+        // And another key is another key.
+        keys.release_all(&mut config);
+        assert_eq!(keys.press(&mut config, Combo { shift: true, ..key(0x79) }), None);
+    }
+
+    #[test]
     fn a_member_is_bypassed_only_by_its_own_switch_on_the_card() {
         let (mut config, _) = switch();
         let mut keys = Hotkeys::default();
@@ -889,6 +940,33 @@ mod tests {
         config.links[1].hotkey = block(F13);
         config.links[2].hotkey = bind(F14, HotkeyMode::Toggle);
         config.links[3].hotkey = block(0x14);
+        assert_eq!(intercepted(&config), [key(F13)]);
+    }
+
+    #[test]
+    fn a_key_held_to_talk_is_kept_with_whatever_is_held_besides() {
+        let (mut config, _) = switch();
+        let held = |combo| Some(Hotkey { combo, mode: HotkeyMode::HoldOn, block: true, cue: false });
+        config.links[0].hotkey = held(key(F13));
+        let kept = intercepted(&config);
+        assert_eq!(kept.len(), 16);
+        let shift = Combo { shift: true, ..key(F13) };
+        assert!(kept.contains(&key(F13)) && kept.contains(&shift));
+        // A hotkey of its own on one of them, not kept: that one passes.
+        config.links[1].hotkey = Some(Hotkey { combo: shift, ..bind(F13, HotkeyMode::Toggle).unwrap() });
+        assert!(!intercepted(&config).contains(&shift));
+        // Only with more than its own modifiers, never fewer.
+        config.links[1].hotkey = None;
+        config.links[0].hotkey = held(shift);
+        let kept = intercepted(&config);
+        assert!(kept.len() == 8 && kept.iter().all(|combo| combo.shift));
+        // What Windows keeps, and Alt+F4, stay as they are.
+        config.links[0].hotkey = held(key(0x09));
+        assert!(intercepted(&config).iter().all(|combo| !combo.alt));
+        config.links[0].hotkey = held(key(0x73));
+        assert!(intercepted(&config).iter().all(|combo| !combo.alt));
+        // One that switches is kept in its very combination only.
+        config.links[0].hotkey = Some(Hotkey { combo: key(F13), mode: HotkeyMode::Toggle, block: true, cue: false });
         assert_eq!(intercepted(&config), [key(F13)]);
     }
 

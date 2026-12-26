@@ -21,7 +21,7 @@ An audio router for Windows: microphones, programs and devices into any outputs 
 - **Virtual cables.** Up to 16, up to 192 kHz and 24 bits. Other programs see them as an ordinary mic and speakers. A cable nothing uses puts no load on the system. Cables can stay in Windows after the program is closed.
 - **Effects.** Noise suppression, EQ, Equaliser+ (EQ, gate, compressor and noise reduction on the spectrum in one), compressor, limiter, de-esser, gate, echo, reverb, voice and pitch changes (by a neural network too), autotune, a channel strip for the voice, a guitar amp, modulation, a synth (played by voice, guitar or a MIDI keyboard) and more, plus VST2/VST3 plugins.
 - **Processing.** Sound is processed once and goes to several places at the same time. Switch between different versions of the processing with a key.
-- **Soundboard.** Sounds on keys straight into a line, five ways of playing.
+- **Soundboard.** Sounds on pads and keys straight into a line, five ways of playing. You choose who hears them: everyone and you, everyone but you, or only you.
 - **Hotkeys.** For everything, including side mouse buttons. A key can be made LineMix-only: other programs will not receive it.
 - **Last minutes.** A key saves what has just played on a chosen output to a file: 1 to 10 minutes.
 - **Devices are not lost.** After a Windows or driver update, microphones and outputs are found again by themselves; two microphones of one model are not mixed up.
@@ -38,7 +38,7 @@ An audio router for Windows: microphones, programs and devices into any outputs 
 
 Windows 10 (2004 or newer) or 11, 64-bit.
 
-1. Download **`OXO-LineMix-Setup-1.0.6.exe`** from the [latest release](../../releases/latest) and run it.
+1. Download **`OXO-LineMix-Setup-1.0.7.exe`** from the [latest release](../../releases/latest) and run it.
 2. Pick a folder. *Program Files* by default.
 3. Install the cable driver now, or later from the **Cables** window.
 
@@ -51,7 +51,7 @@ Windows 10 (2004 or newer) or 11, 64-bit.
 > [!NOTE]
 > Once a day the program asks GitHub whether a newer version is out: one request with no personal data. It can be switched off in the settings, on the About page. An update downloaded from the program is checked against the SHA-256 that GitHub keeps for the file: the file arrived whole and is the one on GitHub. This is not an author's signature.
 
-Without installing: `OXO-LineMix-1.0.6-portable.zip` from the same release. To remove: *Settings → Apps → OXO LineMix*.
+Without installing: `OXO-LineMix-1.0.7-portable.zip` from the same release. To remove: *Settings → Apps → OXO LineMix*.
 
 ## ⌁ Getting started
 

@@ -17,6 +17,7 @@
 
 pub mod attach;
 pub mod choosing;
+pub mod comeback;
 pub mod defaults;
 mod host;
 pub mod levels;

@@ -179,6 +179,8 @@ fn run(
     let mut gain = Ramp::new(stream.format.rate, shared.gain.get());
     let mut chain = ChainState::new(stream.format.rate);
     chain.prepare(&shared.chain);
+    // From here on sound runs: an effect added is built on another thread.
+    chain.build_aside();
     let mut guard = Guard::new(stream.format.rate);
     let mut overload = OverloadNote::new(format!("output {endpoint}"));
     let mut tap: Option<FeedTx> = None;
@@ -214,7 +216,10 @@ fn run(
         }
         while let Ok(command) = commands.try_recv() {
             match command {
-                RenderCmd::AddFeed(feed) => feeds.push(*feed),
+                RenderCmd::AddFeed(mut feed) => {
+                    feed.build_aside();
+                    feeds.push(*feed);
+                }
                 RenderCmd::RemoveFeed(id) => feeds.retain(|feed| feed.id != id),
                 RenderCmd::SetTap(feed) => tap = feed,
             }
@@ -250,6 +255,7 @@ fn run(
                 for feed in &mut feeds {
                     feed.restart();
                 }
+                chain.prepare(&shared.chain);
                 chain.clear();
                 guard.clear();
                 let woken = match unsafe { open(endpoint) } {

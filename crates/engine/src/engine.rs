@@ -111,6 +111,7 @@ struct Plan {
 enum Message {
     Apply(Box<Plan>),
     DevicesChanged,
+    /// A stream ended, or a device fell silent or gives sound again.
     StreamEnded,
     Shutdown,
 }
@@ -168,11 +169,13 @@ impl Engine {
 
         for source in &graph.sources {
             let shared = registry.sources.entry(source.id).or_default();
+            // The effects before the volume, here and below: a line switched on
+            // together with a new effect finds it on order.
+            shared.chain.set(&source.fx);
             shared.gain.set(effective_gain(source.gain, source.muted));
             shared.volume.set(effective_gain(source.gain, false));
             shared.set_channel_mode(source.channels);
             shared.set_pair(source.pair);
-            shared.chain.set(&source.fx);
             shared.stay_awake.store(graph.sources_stay_awake, std::sync::atomic::Ordering::Release);
             for branch in &source.branches {
                 registry.branches.entry(branch.id).or_default().chain.set(&branch.fx);
@@ -182,17 +185,17 @@ impl Engine {
         for sink in &graph.sinks {
             let recorded = sink.sleeps_with.is_some_and(|cable| registry.recorded.contains(&cable));
             let shared = registry.sinks.entry(sink.id).or_default();
+            shared.chain.set(&sink.fx);
             shared.gain.set(effective_gain(sink.gain, sink.muted));
             shared.volume.set(effective_gain(sink.gain, false));
-            shared.chain.set(&sink.fx);
             shared.demand.set(sink.sleeps_with.is_some(), recorded);
             shared.prompt.store(sink.prompt, std::sync::atomic::Ordering::Relaxed);
         }
         for link in &graph.links {
             let shared = registry.links.entry(link.id).or_default();
+            shared.chain.set(&link.fx);
             shared.gain.set(effective_gain(link.gain, link.muted));
             shared.volume.set(effective_gain(link.gain, false));
-            shared.chain.set(&link.fx);
         }
         if let Some(listen) = &graph.listen {
             registry.listen.gain.set(effective_gain(listen.gain, false));
@@ -237,6 +240,14 @@ impl Engine {
     pub fn cable_watch(&self) -> Arc<dyn Fn(u32, bool) + Send + Sync> {
         let shared = self.shared.clone();
         Arc::new(move |cable, recording| shared.cable_recording(cable, recording))
+    }
+
+    /// The outputs that sleep now, and the LineMix cables some program
+    /// records from: sound sent into the others is heard by nobody.
+    pub fn sleepers(&self) -> (HashSet<Id>, HashSet<u32>) {
+        let registry = self.shared.registry.lock();
+        let asleep = registry.sinks.iter().filter(|(_, sink)| sink.demand.is_asleep()).map(|(id, _)| *id).collect();
+        (asleep, registry.recorded.iter().copied().collect())
     }
 
     /// Whether listening in is working, and if not, why.
@@ -789,7 +800,10 @@ impl Control {
         }
         for (id, _) in &structure.sources {
             let state = if self.captures.keys().any(|key| key.source == *id) {
-                NodeStatus::Active
+                match self.plan.sources.get(id).is_some_and(|shared| shared.silent.load(std::sync::atomic::Ordering::Acquire)) {
+                    true => NodeStatus::Silent,
+                    false => NodeStatus::Active,
+                }
             } else if absent_sources.contains(id) {
                 NodeStatus::Missing
             } else if !links.iter().any(|(_, source, _)| source == id) && listen_source != Some(*id) {

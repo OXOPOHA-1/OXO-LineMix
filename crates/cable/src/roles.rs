@@ -99,6 +99,9 @@ pub struct Endpoint {
     pub id: String,
     pub name: String,
     pub kind: Kind,
+    /// The instance id of the hardware it is part of, as far as Windows
+    /// tells: the same for the playback and the recording side of a device.
+    pub hardware: String,
 }
 
 impl Endpoint {
@@ -645,11 +648,11 @@ mod tests {
     const B: &str = "LMXBBBBBBBBBBBB";
 
     fn device(id: &str) -> Endpoint {
-        Endpoint { id: id.into(), name: id.into(), kind: Kind::Device }
+        Endpoint { id: id.into(), name: id.into(), kind: Kind::Device, hardware: String::new() }
     }
 
     fn cable(id: &str, serial: &str) -> Endpoint {
-        Endpoint { id: id.into(), name: id.into(), kind: Kind::Cable(serial.into()) }
+        Endpoint { id: id.into(), name: id.into(), kind: Kind::Cable(serial.into()), hardware: String::new() }
     }
 
     /// A computer with speakers and a microphone, and whichever of the
@@ -1074,7 +1077,7 @@ mod tests {
         let t0 = Instant::now();
         let mut keeper = Keeper::default();
         keeper.plugging(A, 0, &Pc::new().snap(), t0);
-        let unnamed = Endpoint { id: "new-play".into(), name: "new".into(), kind: Kind::CableNotYet };
+        let unnamed = Endpoint { id: "new-play".into(), name: "new".into(), kind: Kind::CableNotYet, hardware: String::new() };
         let events = keeper.step(Pc::new().with(unnamed).role(0, "new-play").snap(), t0 + Duration::from_millis(300));
         assert_eq!(gives(&events), [(0, "speakers")]);
     }

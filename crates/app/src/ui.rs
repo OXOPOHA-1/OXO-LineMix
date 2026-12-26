@@ -448,8 +448,8 @@ pub struct App {
     adopt_due: bool,
     /// Whether a newer LineMix is out, and getting it.
     updates: crate::update::Updates,
-    /// A file dialog for sounds of a soundboard, while it is open.
-    pad_dialog: Option<soundboard::PadDialog>,
+    /// File dialogs for sounds of soundboards that are open, one for a board.
+    pad_dialogs: Vec<soundboard::PadDialog>,
     /// A file named when the program was started, to be opened once it is up.
     open_at_start: Option<std::path::PathBuf>,
     /// The windows of their own that are open, oldest first.
@@ -634,7 +634,7 @@ impl App {
             transfer_problem: None,
             adopt_due: true,
             updates,
-            pad_dialog: None,
+            pad_dialogs: Vec::new(),
             // `linemix.exe Something.linemix`, or the file dropped on the program.
             open_at_start: std::env::args_os().skip(1).map(std::path::PathBuf::from).find(|path| path.is_file()),
             windows: Vec::new(),
@@ -1689,6 +1689,7 @@ impl App {
             return Some((format!("{} {name}", strings.fallback_now), theme::col().warning));
         }
         match self.status.get(&id) {
+            Some(NodeStatus::Silent) => Some((strings.status_silent_device.to_owned(), theme::col().danger)),
             Some(NodeStatus::Missing) => Some((
                 if is_app { strings.status_missing_app } else { strings.status_missing_device }.to_owned(),
                 theme::col().warning,
@@ -2633,6 +2634,8 @@ impl App {
                 if widgets::radio_row(ui, label, active).on_hover_text(hints[index]).clicked() && !active {
                     hotkey.mode = modes[index];
                     core.set_hotkey(id, Some(hotkey));
+                    // What is kept from other programs goes by the mode.
+                    self.shared.hotkeys_changed();
                 }
             }
             // Wrapped: some of these say a little more than fits on a line.

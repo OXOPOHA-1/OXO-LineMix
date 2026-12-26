@@ -77,6 +77,16 @@ pub struct Core {
     moved: crate::own_output::Moved,
     /// Plays the sounds that answer keys, and the pair it has ready.
     cues: linemix_engine::CuePlayer,
+    /// The soundboards of the running lines: how each stands, and the
+    /// user's own hearing of them (see `crate::boards`).
+    boards: HashMap<linemix_engine::BoardId, crate::boards::Standing>,
+    pads: linemix_engine::PadMonitor,
+    /// What `lines_now` said when the soundboards were last followed.
+    lines_seen: crate::boards::LinesState,
+    sounds_feed_back: bool,
+    /// When a sound of theirs was last asked anything of: what came of it is
+    /// told a moment later.
+    pads_asked: std::cell::Cell<Option<Instant>>,
     cue_sounds: Option<(CueKey, [Arc<linemix_engine::CueSound>; 2])>,
     /// Writes the config on a thread of its own.
     saver: Saver,
@@ -420,6 +430,11 @@ impl Core {
             // own output, or died) is given back at the first look round.
             moved: crate::own_output::Moved::load(),
             cues: linemix_engine::CuePlayer::new(),
+            boards: HashMap::new(),
+            pads: linemix_engine::PadMonitor::new(),
+            lines_seen: Default::default(),
+            sounds_feed_back: false,
+            pads_asked: std::cell::Cell::new(None),
             cue_sounds: None,
             saver: Saver::default(),
         };
@@ -653,6 +668,8 @@ impl Core {
             self.rewind = None;
             self.rewind_of = None;
             self.engine.set_rewind(None, None);
+            self.boards.clear();
+            self.pads.set(None, 0.0, Vec::new());
             return;
         }
         let mut graph = graph_spec(&self.config, &self.keys, self.listen);
@@ -673,8 +690,80 @@ impl Core {
                 sink.sleeps_with = present.cables.get(endpoint).copied();
             }
         }
+        let to_line = self.follow_boards(&graph);
         self.engine.apply(&graph);
+        for ((owner, slot), playing) in to_line {
+            crate::boards::join(&playing, |pad, action| self.line_action(owner, slot, pad, action));
+        }
         self.keep_rewind();
+    }
+
+    /// Whom the soundboards reach in `graph`, and those among them the user
+    /// is to hear apart from their lines. Returned is what the user was
+    /// hearing of those whose lines are to go on with it, once they have
+    /// `graph`: sound, how far through, paused.
+    fn follow_boards(&mut self, graph: &GraphSpec) -> Vec<(linemix_engine::BoardId, crate::boards::Playing)> {
+        use crate::boards::{Lines, feeds_back, heard_apart, moves, standings};
+        // Nowhere is an empty endpoint: nothing opens it.
+        let hearing = self.hearing_device().unwrap_or_else(|| Some(String::new()));
+        self.lines_seen = self.lines_now();
+        let none = HashMap::new();
+        let lines = Lines {
+            graph,
+            hearing: hearing.as_deref().filter(|endpoint| !endpoint.is_empty()),
+            cables: self.present.as_ref().map_or(&none, |present| &present.cables),
+            state: &self.lines_seen,
+        };
+        let boards = standings(&self.config, &self.keys, &lines);
+        self.sounds_feed_back = feeds_back(&lines);
+        let heard = if self.sounds_feed_back { Vec::new() } else { heard_apart(&self.config, &boards) };
+        let was_heard = boards.keys().filter(|board| self.pads.hears(**board)).copied().collect();
+        let (to_user, to_line) = moves(&self.boards, &boards, &was_heard, &heard.iter().map(|(board, _)| *board).collect());
+        self.boards = boards;
+        let to_user: Vec<_> = to_user.into_iter().map(|board| (board, self.line_playing(board.0, board.1))).collect();
+        let to_line = to_line.into_iter().map(|board| (board, self.pads.playing(board))).collect();
+        self.pads.set(hearing.as_deref(), self.config.settings.listen_gain, heard);
+        for (board, playing) in to_user {
+            crate::boards::join(&playing, |pad, action| self.pads.act(board, pad, action));
+        }
+        to_line
+    }
+
+    /// The microphones that are there but give no sound at all, with their
+    /// names.
+    pub fn silent_microphones(&self) -> Vec<(Id, String)> {
+        let status = self.engine.status();
+        let hangs = |id: &Id| status.get(id) == Some(&linemix_engine::NodeStatus::Silent);
+        self.config.sources.iter().filter(|source| hangs(&source.id)).map(|source| (source.id, source.name.clone())).collect()
+    }
+
+    /// How the lines run now, as far as the soundboards go by it.
+    fn lines_now(&self) -> crate::boards::LinesState {
+        use linemix_engine::{ListenStatus, NodeStatus};
+        let not_listening = self.listen.is_some() && matches!(self.engine.listen_status(), ListenStatus::Waiting | ListenStatus::NoDevice | ListenStatus::Feedback);
+        let gone = self.engine.status().into_iter().filter(|(_, status)| matches!(status, NodeStatus::Missing | NodeStatus::Error(_))).map(|(id, _)| id).collect();
+        let (mut asleep, recorded) = self.engine.sleepers();
+        asleep.extend(self.config.cables.iter().filter(|cable| !recorded.contains(&cable.id)).map(|cable| CABLE_FX + Id::from(cable.id)));
+        crate::boards::LinesState { gone, asleep, not_listening }
+    }
+
+    /// Look at how the running lines stand, for the soundboards on them.
+    fn look_at_lines(&mut self) {
+        if !self.resting && !self.boards.is_empty() && self.lines_now() != self.lines_seen {
+            self.push_to_engine();
+        }
+    }
+
+    /// Whether what the user's listening device plays is taken into a line,
+    /// so that the sounds are not played to the user (see `boards::feeds_back`).
+    pub fn sounds_feed_back(&self) -> bool {
+        self.sounds_feed_back
+    }
+
+    /// How the soundboard in slot `slot` of the chain of `owner` stands in
+    /// the running lines; `None` if there is none there.
+    pub fn board_standing(&self, owner: Id, slot: u64) -> Option<crate::boards::Standing> {
+        self.boards.get(&(owner, slot)).copied()
     }
 
     /// Keep the last minutes of the output the settings name, in a ring of
@@ -737,6 +826,7 @@ impl Core {
         if self.look_at_own_outputs() {
             self.push_to_engine();
         }
+        self.look_at_lines();
     }
 
     /// Save the last minutes kept as a WAV file in the folder for them, on a
@@ -1348,6 +1438,7 @@ impl Core {
             }
             self.listen_status_said = status;
         }
+        self.look_at_lines();
     }
 
     /// How to listen in on a cable, source or output.
@@ -1767,21 +1858,20 @@ impl Core {
         if let Some(profile) = self.config.profile_for_key(combo) {
             return self.switch_profile(profile);
         }
-        // Sounds on this key play.
-        let pads: Vec<(Id, u64, u64)> = self
+        // Sounds on this key play, once whatever else it works has been done:
+        // it may choose the very block they are on.
+        let mut pads: Vec<(Id, u64, u64, linemix_engine::fx::PadMode)> = self
             .config
             .live_pads()
             .filter(|(_, _, pad)| pad.key.is_some_and(|key| crate::config::pad_hotkey(key).combo == combo))
-            .map(|(owner, slot, pad)| (owner, slot, pad.id))
+            .map(|(owner, slot, pad)| (owner, slot, pad.id, pad.mode))
             .collect();
-        for (owner, slot, pad) in &pads {
-            self.pad_action(*owner, *slot, *pad, linemix_engine::fx::PadAction::Press);
-        }
         // Keys that answer with a sound, and what they work.
+        let answers = self.config.answering(combo);
         let cued: Vec<(Id, HotkeyMode)> = self
             .config
             .bindings()
-            .filter(|(id, h)| h.cue && h.combo == combo && !self.config.is_pad(*id))
+            .filter(|(id, h)| h.cue && answers(h) && !self.config.is_pad(*id))
             .map(|(id, h)| (id, h.mode))
             .collect();
         let worked = match self.keys.press(&mut self.config, combo) {
@@ -1792,6 +1882,11 @@ impl Core {
                 true
             }
         };
+        pads.retain(|(owner, slot, _, _)| self.boards.get(&(*owner, *slot)).is_none_or(|standing| !standing.waits));
+        for (owner, slot, pad, mode) in &pads {
+            let now = crate::boards::Now::of(&self.pad_playing(*owner, *slot), *pad);
+            self.pad_action(*owner, *slot, *pad, crate::boards::key_asks(*mode, now));
+        }
         if let Some((id, mode)) = cued.first().copied() {
             let back = id >= crate::config::SWITCH_BACK;
             let on = if back || self.config.switches.iter().any(|g| g.id == id) || self.config.switch_of(id).is_some() {
@@ -1845,13 +1940,33 @@ impl Core {
     }
 
     /// Ask the soundboard in slot `slot` of the chain of `owner` to do
-    /// `action` with its sound `pad`.
+    /// `action` with its sound `pad`: in the line, and where the user hears
+    /// it apart from the line.
     pub fn pad_action(&self, owner: Id, slot: u64, pad: u64, action: linemix_engine::fx::PadAction) {
+        self.line_action(owner, slot, pad, action);
+        self.pads.act((owner, slot), pad, action);
+        self.pads_asked.set(Some(Instant::now()));
+    }
+
+    /// The same in the line only.
+    fn line_action(&self, owner: Id, slot: u64, pad: u64, action: linemix_engine::fx::PadAction) {
         if (CABLE_FX..SILENCE).contains(&owner) {
             self.cables.chain((owner - CABLE_FX) as u32).pad(slot, pad, action);
         } else {
             self.engine.with_chain(owner, |chain| chain.pad(slot, pad, action));
         }
+    }
+
+    /// Whether some sound was started or stopped just now, by a click or a
+    /// key: a window that shows them looks again until it has settled.
+    pub fn pads_settling(&self) -> bool {
+        self.pads_asked.get().is_some_and(|at| at.elapsed() < Duration::from_millis(500))
+    }
+
+    /// A click on sound `pad`: it plays, or stops, or goes on.
+    pub fn pad_click(&self, owner: Id, slot: u64, pad: u64) {
+        let now = crate::boards::Now::of(&self.pad_playing(owner, slot), pad);
+        self.pad_action(owner, slot, pad, crate::boards::click_asks(now));
     }
 
     /// Start what the effect in slot `slot` of the chain of `owner` measures
@@ -1894,9 +2009,14 @@ impl Core {
         }
     }
 
-    /// What the soundboard in slot `slot` of the chain of `owner` is playing:
-    /// sound, how far through, paused.
+    /// What the soundboard in slot `slot` of the chain of `owner` is playing,
+    /// in the line or to the user: sound, how far through, paused.
     pub fn pad_playing(&self, owner: Id, slot: u64) -> Vec<(u64, f32, bool)> {
+        crate::boards::together(self.line_playing(owner, slot), self.pads.playing((owner, slot)))
+    }
+
+    /// What of it plays in the line.
+    fn line_playing(&self, owner: Id, slot: u64) -> Vec<(u64, f32, bool)> {
         if (CABLE_FX..SILENCE).contains(&owner) {
             self.cables.chain((owner - CABLE_FX) as u32).pad_playing(slot)
         } else {
@@ -2219,6 +2339,141 @@ mod tests {
             form: linemix_engine::FormFactor::Speakers,
             is_default: default,
         }
+    }
+
+    /// The soundboard on running lines, without a window: what the settings
+    /// file named in LINEMIX_BOARD_CFG asks for is run on real (test)
+    /// cables, the steps in LINEMIX_BOARD_STEPS are done one after another,
+    /// and what plays is written out. What was heard has to be recorded
+    /// beside it. APPDATA has to be a scratch folder.
+    ///
+    /// Steps, `;` between them: `wait 500`, `click <sound>`,
+    /// `hear everyone|others|me`, `mute <line>`, `off <line>`, `listen <line>`
+    /// (these three turn over what is there), `pause <sound>`,
+    /// `resume <sound>`, `stop`, `hearing <name of a cable>`.
+    #[test]
+    #[ignore = "plugs in cables and plays into them"]
+    fn a_soundboard_on_running_lines() {
+        use linemix_engine::fx::{PadAction, PadHearers};
+        let Some(path) = std::env::var_os("LINEMIX_BOARD_CFG") else { return };
+        let scratch = std::env::var("APPDATA").unwrap_or_default();
+        assert!(scratch.contains("target"), "not with the user's own settings folder");
+        struct Said(Instant);
+        impl log::Log for Said {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                println!("{:7.2}  [{}] {}: {}", self.0.elapsed().as_secs_f32(), record.level(), record.target(), record.args());
+            }
+            fn flush(&self) {}
+        }
+        if log::set_boxed_logger(Box::new(Said(Instant::now()))).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+        let steps = std::env::var("LINEMIX_BOARD_STEPS").unwrap_or_default();
+        let config = Config::parse(&std::fs::read(path).unwrap()).unwrap();
+        let find = |config: &Config| {
+            config.blocks.iter().find_map(|block| {
+                let slot = block.fx.slots.iter().find(|slot| matches!(slot.effect, Effect::Soundboard(_)))?;
+                Some((block.id, slot.id))
+            })
+        };
+        let (owner, slot) = find(&config).expect("a block with a soundboard");
+        let signals = Arc::new(crate::platform::Signals::default());
+        let engine = Engine::new({
+            let signals = signals.clone();
+            move |event| {
+                if event == linemix_engine::EngineEvent::DevicesChanged {
+                    signals.devices_dirty.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        });
+        let watch = engine.cable_watch();
+        let mut core = Core::new(config, engine, Cables::new(signals.clone(), watch));
+        let started = Instant::now();
+        let mut said = String::new();
+        // What the window and the listener's timer do, for as long as asked.
+        let mut run = |core: &mut Core, ms: u64| {
+            let until = Instant::now() + Duration::from_millis(ms);
+            let mut looked = Instant::now();
+            while Instant::now() < until {
+                if signals.devices_dirty.swap(false, std::sync::atomic::Ordering::AcqRel) || core.devices_unknown() {
+                    let devices = linemix_engine::list_devices().unwrap_or_default();
+                    core.cables.refresh();
+                    core.adopt_awaited(&devices);
+                    core.set_devices(&devices);
+                }
+                core.check_cables_if_due();
+                core.note_listen_status();
+                if looked.elapsed() > Duration::from_secs(2) {
+                    looked = Instant::now();
+                    core.look_around();
+                }
+                let playing: Vec<_> = core.pad_playing(owner, slot).iter().map(|(pad, _, paused)| (*pad, *paused)).collect();
+                let line: Vec<_> = core.line_playing(owner, slot).iter().map(|(pad, at, _)| (*pad, (at * 100.0).round())).collect();
+                let user: Vec<_> = core.pads.playing((owner, slot)).iter().map(|(pad, at, _)| (*pad, (at * 100.0).round())).collect();
+                let what = |list: &[(u64, f32)]| list.iter().map(|(pad, _)| *pad).collect::<Vec<_>>();
+                let now = format!("shown {playing:?} line {:?} user {:?} standing {:?}", what(&line), what(&user), core.board_standing(owner, slot));
+                if now != said {
+                    println!("{:7.2}  {now}  at line {line:?} user {user:?}", started.elapsed().as_secs_f32());
+                    said = now;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        };
+        // Windows sets a cable up anew some seconds after it has come.
+        run(&mut core, 18000);
+        println!("{:7.2}  ready", started.elapsed().as_secs_f32());
+        for step in steps.split(';').map(str::trim).filter(|step| !step.is_empty()) {
+            let (what, with) = step.split_once(' ').unwrap_or((step, ""));
+            println!("{:7.2}  > {step}", started.elapsed().as_secs_f32());
+            let id = with.parse::<u64>().unwrap_or(0);
+            match what {
+                "wait" => run(&mut core, id),
+                "click" => core.pad_click(owner, slot, id),
+                "pause" => core.pad_action(owner, slot, id, PadAction::Pause),
+                "resume" => core.pad_action(owner, slot, id, PadAction::Resume),
+                "stop" => core.pad_action(owner, slot, 0, PadAction::StopAll),
+                "hear" => {
+                    let hearers = match with {
+                        "everyone" => PadHearers::Everyone,
+                        "others" => PadHearers::Others,
+                        _ => PadHearers::Me,
+                    };
+                    for slot in &mut core.fx_mut(owner).unwrap().slots {
+                        if let Effect::Soundboard(spec) = &mut slot.effect {
+                            spec.hearers = hearers;
+                        }
+                    }
+                    core.commit();
+                }
+                "mute" => {
+                    core.config.links.iter_mut().filter(|link| link.id == id).for_each(|link| link.muted = !link.muted);
+                    core.config.sinks.iter_mut().filter(|sink| sink.id == id).for_each(|sink| sink.muted = !sink.muted);
+                    core.config.sources.iter_mut().filter(|source| source.id == id).for_each(|source| source.muted = !source.muted);
+                    core.commit();
+                }
+                "off" => {
+                    core.config.blocks.iter_mut().filter(|block| block.id == id).for_each(|block| block.enabled = !block.enabled);
+                    core.commit();
+                }
+                // The user listens on the cable of this name from now on.
+                "hearing" => {
+                    let devices = linemix_engine::list_devices().unwrap_or_default();
+                    let device = devices.iter().find(|device| device.flow == linemix_engine::Flow::Render && device.adapter.ends_with(with));
+                    core.config.settings.listen_device = device.map(|device| device.id.clone());
+                    assert!(core.config.settings.listen_device.is_some(), "no such device: {with}");
+                    core.commit();
+                }
+                "listen" => {
+                    let id = Some(id).filter(|id| core.listening_to() != Some(*id));
+                    core.set_listen(id, "a live check");
+                }
+                other => panic!("no such step: {other}"),
+            }
+        }
+        core.give_programs_back();
     }
 
     #[test]

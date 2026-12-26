@@ -30,6 +30,31 @@ pub struct Combo {
     pub numpad: bool,
 }
 
+impl Combo {
+    /// Whether everything this asks for is held in `held`: the same key, and
+    /// at least the modifiers of this one.
+    pub fn is_within(&self, held: &Combo) -> bool {
+        self.key == held.key
+            && self.numpad == held.numpad
+            && (!self.ctrl || held.ctrl)
+            && (!self.shift || held.shift)
+            && (!self.alt || held.alt)
+            && (!self.win || held.win)
+    }
+
+    /// The same key with one or more modifiers besides its own.
+    pub fn with_more_modifiers(self) -> impl Iterator<Item = Combo> {
+        (1..16u8)
+            .map(move |more| Combo { ctrl: more & 1 != 0, shift: more & 2 != 0, alt: more & 4 != 0, win: more & 8 != 0, ..self })
+            .filter(move |more| *more != self && self.is_within(more))
+    }
+
+    /// How many modifiers go with the key.
+    pub fn modifiers(&self) -> usize {
+        [self.ctrl, self.shift, self.alt, self.win].into_iter().filter(|held| *held).count()
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }

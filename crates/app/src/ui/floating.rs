@@ -85,8 +85,8 @@ impl Window {
             Window::Effect(id, slot) => match core.fx(id).and_then(|chain| chain.slots.iter().find(|s| s.id == slot)) {
                 // Equaliser+ shows its four sections side by side over a curve.
                 Some(slot) if matches!(slot.effect, Effect::Eq(_) | Effect::Spectral(_)) => 580.0,
-                // Four tiles a row.
-                Some(slot) if matches!(slot.effect, Effect::Soundboard(_)) => 620.0,
+                // Four sounds a row; its drawer is beside them.
+                Some(slot) if matches!(slot.effect, Effect::Soundboard(_)) => 820.0,
                 // A compressor has a curve to show and many knobs: two columns.
                 Some(slot) if matches!(slot.effect, Effect::Compressor(_)) => 820.0,
                 _ => 500.0,
@@ -135,9 +135,24 @@ pub(super) struct Pane {
     /// The file of a plugin from a settings file that the user is being
     /// asked to allow to run.
     pub(super) allow_plugin: Option<String>,
-    /// The sound of a soundboard being set up, and what its search holds.
-    pub(super) pad_selected: Option<u64>,
+    /// What the drawer of a soundboard shows, and what its search holds.
+    pub(super) pad_drawer: Option<super::soundboard::Drawer>,
     pub(super) pad_search: String,
+    /// The icons to choose from are unfolded in the settings of a sound.
+    pub(super) pad_icons: bool,
+    /// The sound to be brought into view: just added, or picked.
+    pub(super) pad_reveal: Option<u64>,
+    /// The sound last taken away, and where it was, to be put back.
+    pub(super) pad_removed: Option<(usize, linemix_engine::fx::Pad)>,
+    /// The sounds of the board on screen as the last frame left them: others
+    /// there now were put there from elsewhere (a preset, an undo).
+    pub(super) pad_ids: Vec<u64>,
+    /// How tall what the drawer holds is, as last drawn.
+    pub(super) drawer_tall: f32,
+    /// How much wider than usual the window is, for a drawer at its side.
+    pub(super) drawer: f32,
+    /// How tall the content may be before the window has to scroll.
+    pub(super) room: f32,
     /// The sound whose tile is being dragged, and where on the tile it was
     /// picked up.
     pub(super) pad_drag: Option<(u64, egui::Vec2)>,
@@ -715,6 +730,8 @@ impl App {
                     {
                         target.enabled = on;
                         core.commit();
+                        // The keys of a soundboard work while it is on.
+                        self.shared.hotkeys_changed();
                     }
                     right = switch.left() - 10.0;
                 }
@@ -754,11 +771,13 @@ impl App {
 
         // The content, as tall as it needs, but never more than most of the
         // screen: a long list scrolls inside a window that fits.
-        let width = key.width(core);
+        let screen_wide = native::work_width(hwnd, ctx.pixels_per_point()).unwrap_or(f32::INFINITY);
+        let width = (key.width(core) + self.pane.drawer).min((screen_wide - 2.0 * MARGIN - 8.0).max(320.0));
         let screen = native::work_height(hwnd, ctx.pixels_per_point())
             .unwrap_or_else(|| ctx.input(|i| i.viewport().monitor_size.map_or(900.0, |size| size.y - 60.0)));
         let tallest = (screen * TALLEST_SHARE).max(320.0).min(screen - 16.0);
         let body_max = (tallest - BAR - 2.0 * MARGIN).max(140.0);
+        self.pane.room = body_max;
         let body = Rect::from_min_size(pos2(full.left() + MARGIN, bar.bottom() + MARGIN), vec2(width, body_max));
         let shown = ui
             .scope_builder(UiBuilder::new().max_rect(body), |ui| {
@@ -779,12 +798,21 @@ impl App {
 
         let wanted = vec2(width + 2.0 * MARGIN, BAR + 2.0 * MARGIN + content).round();
         let size = full.size();
+        // Moved to a smaller screen it gets smaller, and has to stay so in
+        // the hand that moves it.
+        let moving = hwnd.is_some_and(native::is_moving);
+        if let Some(hwnd) = hwnd.filter(|_| moving) {
+            let pixels = wanted * ctx.pixels_per_point();
+            native::hold_size(hwnd, [pixels.x.round() as i32, pixels.y.round() as i32]);
+        }
         if (wanted - size).abs().max_elem() >= 1.0 {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(wanted));
-            // Grown past the bottom of the screen: up it goes, whole on screen.
-            if let Some(hwnd) = hwnd
-                && let Some([x, y, pixels_wide, _]) = native::rect(hwnd)
+            // Grown past the bottom of the screen, or its side: back it goes,
+            // whole on screen. Not while it is moved: it is where the hand has it.
+            if let Some(hwnd) = hwnd.filter(|_| !moving)
+                && let Some([x, y, _, _]) = native::rect(hwnd)
             {
+                let pixels_wide = (wanted.x * ctx.pixels_per_point()).round() as i32;
                 let pixels_tall = (wanted.y * ctx.pixels_per_point()).round() as i32;
                 let area = native::work_area([x, y, pixels_wide, pixels_tall]);
                 let [fit_x, fit_y] = fit([x, y, pixels_wide, pixels_tall], area);
@@ -914,12 +942,12 @@ mod native {
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumThreadWindows, GWLP_HWNDPARENT, GetCursorPos, GetWindowRect, GetWindowTextW, IsIconic, IsWindowVisible, SWP_NOACTIVATE,
-        HTCAPTION, PostMessageW, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_EXITSIZEMOVE, WM_LBUTTONUP,
+        GetClientRect, HTCAPTION, PostMessageW, SWP_NOSIZE, WINDOWPOS, WM_DPICHANGED, WM_WINDOWPOSCHANGING, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WM_EXITSIZEMOVE, WM_LBUTTONUP,
         WM_MOUSEMOVE, WM_NCLBUTTONDOWN,
     };
     use windows::core::BOOL;
@@ -962,6 +990,8 @@ mod native {
     struct Moving {
         hwnd: isize,
         from: [i32; 2],
+        /// The size it is to have meanwhile, if it was given one on the way.
+        size: Option<[i32; 2]>,
     }
 
     static MOVING: Mutex<Option<Moving>> = Mutex::new(None);
@@ -993,10 +1023,26 @@ mod native {
         if !unsafe { SetWindowSubclass(handle(hwnd), Some(watch), MOVER, 0) }.as_bool() {
             return;
         }
-        *MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Moving { hwnd, from: [x, y] });
+        *MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Moving { hwnd, from: [x, y], size: None });
         unsafe {
             let _ = ReleaseCapture();
             let _ = PostMessageW(Some(handle(hwnd)), WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), packed(at.x, at.y));
+        }
+    }
+
+    /// Keep `hwnd` at an inner size of `inner` pixels while it is moved.
+    ///
+    /// Windows moves a window with the size it had when the move began: with
+    /// every movement of the mouse it puts that size back. A window that
+    /// becomes smaller on the way, on a smaller screen, was then given the
+    /// one size and the other in turn, and shook for as long as it was held.
+    pub(super) fn hold_size(hwnd: isize, inner: [i32; 2]) {
+        let mut client = RECT::default();
+        let (Some([_, _, width, height]), Ok(())) = (rect(hwnd), unsafe { GetClientRect(handle(hwnd), &mut client) }) else { return };
+        let frame = [width - (client.right - client.left), height - (client.bottom - client.top)];
+        let mut moving = MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(moving) = moving.as_mut().filter(|moving| moving.hwnd == hwnd) {
+            moving.size = Some([inner[0] + frame[0], inner[1] + frame[1]]);
         }
     }
 
@@ -1021,6 +1067,27 @@ mod native {
         // while it does, it keeps that to itself.
         if message == WM_LBUTTONUP {
             MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take_if(|moving| moving.hwnd == hwnd.0 as isize);
+        }
+        // The size it was given on the way, in place of the one Windows puts
+        // back (see `hold_size`).
+        if message == WM_WINDOWPOSCHANGING {
+            let size = {
+                let moving = MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                moving.as_ref().filter(|moving| moving.hwnd == hwnd.0 as isize).and_then(|moving| moving.size)
+            };
+            let asked = lparam.0 as *mut WINDOWPOS;
+            if let Some([width, height]) = size
+                && !asked.is_null()
+                && !unsafe { (*asked).flags }.contains(SWP_NOSIZE)
+            {
+                unsafe { ((*asked).cx, (*asked).cy) = (width, height) };
+            }
+        }
+        // On a screen of another scale it takes that scale's size first.
+        if message == WM_DPICHANGED
+            && let Some(moving) = MOVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut().filter(|moving| moving.hwnd == hwnd.0 as isize)
+        {
+            moving.size = None;
         }
         if message == WM_EXITSIZEMOVE {
             let ended = {
@@ -1083,12 +1150,68 @@ mod native {
         [work.left, work.top, work.right - work.left, work.bottom - work.top]
     }
 
-    /// Height of the work area of the screen a window is on, in points.
+    /// The work area of the screen a window is on, `[width, height]` in
+    /// points. The beginning of its title bar says which: by the whole of it
+    /// a window across two screens could belong to the larger one only as
+    /// long as it is large, and be made smaller and larger again for ever.
+    fn work_size(hwnd: isize, pixels_per_point: f32) -> Option<[f32; 2]> {
+        /// Less than any window is wide, in points.
+        const BEGINNING: f32 = 240.0;
+        let [x, y, _, _] = rect(hwnd)?;
+        let [_, _, across, down] = work_area([x, y, (BEGINNING * pixels_per_point) as i32, (super::BAR * pixels_per_point) as i32]);
+        Some([across as f32 / pixels_per_point, down as f32 / pixels_per_point])
+    }
+
     pub(super) fn work_height(hwnd: Option<isize>, pixels_per_point: f32) -> Option<f32> {
-        let hwnd = hwnd?;
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let found = unsafe { GetMonitorInfoW(MonitorFromWindow(handle(hwnd), MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool();
-        found.then(|| (info.rcWork.bottom - info.rcWork.top) as f32 / pixels_per_point)
+        work_size(hwnd?, pixels_per_point).map(|[_, height]| height)
+    }
+
+    pub(super) fn work_width(hwnd: Option<isize>, pixels_per_point: f32) -> Option<f32> {
+        work_size(hwnd?, pixels_per_point).map(|[width, _]| width)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+        use windows::core::w;
+
+        #[test]
+        fn a_window_given_a_size_while_it_is_moved_keeps_it() {
+            let window = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("moved"), WS_POPUP, 10, 20, 640, 800, None, None, None, None) }.unwrap();
+            let hwnd = window.0 as isize;
+            assert!(unsafe { SetWindowSubclass(window, Some(watch), MOVER, 0) }.as_bool());
+            // As Windows does it with every movement of the mouse: to the new
+            // place, with the size the window had when the move began.
+            let windows_moves = |x: i32, y: i32| unsafe { SetWindowPos(window, None, x, y, 640, 800, SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+            let resized = |width: i32, height: i32| {
+                let [x, y, _, _] = rect(hwnd).unwrap();
+                unsafe { SetWindowPos(window, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+            };
+            // Not being moved, any size asked for is taken.
+            hold_size(hwnd, [640, 500]);
+            windows_moves(30, 40);
+            assert_eq!(rect(hwnd), Some([30, 40, 640, 800]));
+            *MOVING.lock().unwrap() = Some(Moving { hwnd, from: [30, 40], size: None });
+            windows_moves(50, 60);
+            assert_eq!(rect(hwnd), Some([50, 60, 640, 800]));
+            // On the smaller screen: made smaller, and moved on.
+            hold_size(hwnd, [640, 500]);
+            resized(640, 500);
+            for step in 0..20 {
+                windows_moves(60 + step, 70);
+                assert_eq!(rect(hwnd), Some([60 + step, 70, 640, 500]));
+            }
+            // Back on the larger one.
+            hold_size(hwnd, [640, 780]);
+            windows_moves(50, 60);
+            assert_eq!(rect(hwnd), Some([50, 60, 640, 780]));
+            // Let go: it is free again.
+            MOVING.lock().unwrap().take();
+            windows_moves(70, 80);
+            assert_eq!(rect(hwnd), Some([70, 80, 640, 800]));
+            unsafe { DestroyWindow(window) }.unwrap();
+        }
     }
 }
 

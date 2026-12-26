@@ -34,11 +34,12 @@ use windows::Win32::UI::Input::{
     RIM_TYPEKEYBOARD, RIM_TYPEMOUSE, RegisterRawInputDevices,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageTime, GetMessageW, GetSystemMetrics, HICON, ICON_BIG, ICON_SMALL, ICONINFO,
     IsIconic, IsWindowVisible, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG,
     SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, SetTimer, ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD,
@@ -77,6 +78,35 @@ impl Signals {
         self.changes.fetch_add(1, Ordering::AcqRel);
         if let Some(ctx) = self.ctx.get() {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
+/// Writes down a key kept to LineMix that acted so long after it was pressed
+/// or let go of that it was heard: the start of a word is lost by then.
+struct LateKey {
+    down: bool,
+    /// How long the key waited to be looked at, and since when it is.
+    waited: std::time::Duration,
+    since: std::time::Instant,
+}
+
+impl LateKey {
+    const HEARD: std::time::Duration = std::time::Duration::from_millis(50);
+
+    /// For the message being handled, which was sent as the key moved.
+    fn watch(down: bool) -> Self {
+        let waited = unsafe { GetTickCount().wrapping_sub(GetMessageTime() as u32) };
+        Self { down, waited: std::time::Duration::from_millis(waited.into()), since: std::time::Instant::now() }
+    }
+}
+
+impl Drop for LateKey {
+    fn drop(&mut self) {
+        let acting = self.since.elapsed();
+        if self.waited + acting > Self::HEARD {
+            let what = if self.down { "pressed" } else { "let go of" };
+            log::warn!("a key {what} acted late: {} ms on its way, {} ms acting", self.waited.as_millis(), acting.as_millis());
         }
     }
 }
@@ -338,6 +368,8 @@ struct Listener {
     hooked: (bool, bool),
     /// Broadcast by Explorer when the taskbar is (re)created.
     taskbar_created: u32,
+    /// The microphones that hang and were told of (see `tell_of_silent`).
+    told_silent: HashSet<Id>,
 }
 
 thread_local! {
@@ -394,6 +426,7 @@ unsafe fn run(shared: Arc<Shared>) {
             hook: None,
             hooked: (false, false),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            told_silent: HashSet::new(),
         };
         // Not when started as quit with the cables kept (see `main`).
         if !listener.shared.resting.load(Ordering::Acquire) {
@@ -512,11 +545,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 // Not while quit with the cables kept: nothing runs then.
                 if !listener.shared.resting.load(Ordering::Acquire) {
                     listener.shared.core.lock().look_around();
+                    listener.tell_of_silent();
                 }
                 true
             }
             MSG_INTERCEPTED => {
                 let combo = Combo::unpack(wparam.0);
+                let _late = LateKey::watch(lparam.0 == 1);
                 if lparam.0 == 1 {
                     if combo.alt || combo.win {
                         intercept::mask_modifier();
@@ -624,6 +659,23 @@ unsafe fn tray_menu(shared: &Arc<Shared>, owner: HWND) {
     }
 }
 
+/// Write `text` into a field of fixed length that ends with a zero; what
+/// does not fit is left out, never half a letter.
+fn put(field: &mut [u16], text: &str) {
+    field.fill(0);
+    let room = field.len().saturating_sub(1);
+    let mut at = 0;
+    for letter in text.chars() {
+        let mut units = [0; 2];
+        let units = letter.encode_utf16(&mut units);
+        if at + units.len() > room {
+            break;
+        }
+        field[at..at + units.len()].copy_from_slice(units);
+        at += units.len();
+    }
+}
+
 impl Listener {
     fn tray_data(&self) -> NOTIFYICONDATAW {
         let mut data = NOTIFYICONDATAW {
@@ -635,9 +687,7 @@ impl Listener {
             hIcon: self.icon,
             ..Default::default()
         };
-        for (slot, unit) in data.szTip.iter_mut().zip("OXO LineMix".encode_utf16()) {
-            *slot = unit;
-        }
+        put(&mut data.szTip, "OXO LineMix");
         data
     }
 
@@ -695,6 +745,30 @@ impl Listener {
     fn add_tray_icon(&self) {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &self.tray_data());
+        }
+    }
+
+    /// A microphone hangs: said in a Windows notification, once for each
+    /// time it does. The window is mostly in the tray, and nobody hears the
+    /// one who speaks.
+    fn tell_of_silent(&mut self) {
+        let (silent, text) = {
+            let core = self.shared.core.lock();
+            (core.silent_microphones(), i18n::strings(core.config.settings.language).silent_notice)
+        };
+        self.told_silent.retain(|told| silent.iter().any(|(id, _)| id == told));
+        // One at a time: Windows shows one notification of a tray icon, and
+        // the next look, two seconds later, tells of the next.
+        if let Some((id, name)) = silent.iter().find(|(id, _)| !self.told_silent.contains(id)) {
+            self.told_silent.insert(*id);
+            let mut data = self.tray_data();
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = NIIF_WARNING;
+            put(&mut data.szInfoTitle, name);
+            put(&mut data.szInfo, text);
+            if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+                log::info!("a notification of a microphone that hangs was not taken by Windows");
+            }
         }
     }
 
@@ -913,7 +987,7 @@ fn make_icon(size: usize, accent: [u8; 3]) -> HICON {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, HotkeyMode};
+    use crate::config::{Config, HotkeyMode, Language};
     use crate::hotkeys::Hotkeys;
 
     #[test]
@@ -934,6 +1008,22 @@ mod tests {
         // Pause (E1) and Print Screen (E0) are themselves.
         assert_eq!(raw_key(0x13, 4, 0, false), Some((0x13, false, true)));
         assert_eq!(raw_key(0x2C, 3, 0, false), Some((0x2C, false, false)));
+    }
+
+    /// Text for Windows ends with a zero whatever its length, and is cut
+    /// between letters.
+    #[test]
+    fn text_too_long_for_a_field_is_cut_between_letters() {
+        let mut field = [7u16; 6];
+        put(&mut field, "мик");
+        assert_eq!(String::from_utf16(&field).unwrap(), "мик\0\0\0");
+        put(&mut field, "abcd\u{1F3A4}");
+        assert_eq!(String::from_utf16(&field).unwrap(), "abcd\0\0");
+        // Every language's words fit where Windows has 255 letters for them.
+        for language in [Language::Ru, Language::En, Language::Uk] {
+            assert!(i18n::strings(Some(language)).silent_notice.encode_utf16().count() <= 255);
+        }
+        put(&mut [], "a");
     }
 
     #[test]

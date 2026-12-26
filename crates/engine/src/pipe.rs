@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::conceal::Conceal;
 use crate::dsp::{CHANNELS, Ramp, Resampler, peak};
 use crate::fx::{ChainShared, ChainState};
 use crate::model::ChannelMode;
@@ -138,6 +139,9 @@ pub struct SourceShared {
     pub stay_awake: AtomicBool,
     /// When its sound stops on purpose, where the source can tell.
     pub pauses: Pauses,
+    /// The device is open and there, but gives nothing, not even silence,
+    /// and opening it again did not help: it hangs.
+    pub silent: AtomicBool,
 }
 
 /// A source that says when its sound stops on purpose (a program stopped
@@ -192,6 +196,7 @@ impl SourceShared {
             device_channels: AtomicU8::new(0),
             health: Health::default(),
             stay_awake: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             pauses: Pauses::default(),
         }
     }
@@ -448,6 +453,10 @@ fn build(
         target: target as f64,
         base_target: target as f64,
         calm: 0.0,
+        needed: [0.0; 2],
+        looked: 0.0,
+        near: None,
+        conceal: Conceal::new(dst_rate),
         fill: target as f64,
         running: false,
         parked: false,
@@ -556,11 +565,19 @@ pub struct FanOut {
     branches: Vec<BranchRun>,
     /// Wakes the stream's thread when a sink it feeds falls asleep or wakes.
     waker: Option<Waker>,
+    /// New effects of running branches are built on another thread.
+    aside: bool,
 }
 
 impl FanOut {
     pub fn new(sample_rate: u32, capacity: usize) -> Self {
-        Self { sample_rate, capacity, feeds: Vec::with_capacity(16), branches: Vec::with_capacity(4), waker: None }
+        Self { sample_rate, capacity, feeds: Vec::with_capacity(16), branches: Vec::with_capacity(4), waker: None, aside: false }
+    }
+
+    /// Have new effects of its branches built away from the thread that
+    /// runs them (see [`ChainState::build_aside`]).
+    pub fn build_aside(&mut self) {
+        self.aside = true;
     }
 
     /// Have `waker` called whenever a sink fed from here sleeps or wakes.
@@ -593,6 +610,9 @@ impl FanOut {
         {
             let mut chain = ChainState::new(self.sample_rate);
             chain.prepare(&branch.chain);
+            if self.aside {
+                chain.build_aside();
+            }
             if crate::tap::on() {
                 chain.tap_as(format!("block{}", self.branches.len() + 1));
             }
@@ -626,6 +646,14 @@ impl FanOut {
         self.branches.retain(|run| feeds.iter().any(|feed| feed.is_on(&run.shared)));
     }
 
+    /// Take up the settings of every branch, new effects and all, before
+    /// the stream sounds again after a sleep.
+    pub fn prepare(&mut self) {
+        for run in &mut self.branches {
+            run.chain.prepare(&run.shared.chain);
+        }
+    }
+
     /// Whether a branch has an effect that makes sound of its own (a sound
     /// pad): the stream has to keep moving even when nothing comes in.
     pub fn has_generator(&mut self) -> bool {
@@ -653,6 +681,9 @@ impl FanOut {
         }
         for run in &mut self.branches {
             let heard = self.feeds.iter().any(|feed| feed.is_on(&run.shared) && !feed.is_idle());
+            // At rest, it takes up its settings all the same, and is not
+            // heard again before the effects added meanwhile are there.
+            let heard = (!run.resting || run.chain.update(&run.shared.chain)) && heard;
             run.fade.set(if heard { 1.0 } else { 0.0 });
             run.buffer.clear();
             if heard || !run.fade.is_settled() {
@@ -675,6 +706,17 @@ impl FanOut {
     }
 }
 
+/// A call that found little in the ring.
+#[derive(Clone, Copy)]
+struct Near {
+    /// The cushion that would have been needed.
+    needed: f64,
+    /// How many times the source had stopped by then (see [`Pauses`]).
+    stops: u32,
+    /// What was left in the ring after it.
+    left: f64,
+}
+
 /// Reading half of a feed, owned by a render thread.
 pub struct FeedRx {
     pub id: u64,
@@ -688,14 +730,26 @@ pub struct FeedRx {
     nominal: f64,
     src_rate: f64,
     /// Fill level (in source frames) the controller steers towards: the
-    /// cushion. It starts at the delay the user set (`base_target`) and grows
-    /// a little each time the line runs dry, up to a limit, so that a system
-    /// that is late now and then stops being heard; after a long calm it
-    /// goes back down, slowly enough not to be heard either.
+    /// cushion. It starts at the delay the user set (`base_target`) and
+    /// grows, up to a limit, when the line has come close to running dry,
+    /// before it does, and by a little more each time it does. After a long
+    /// calm it goes back down, slowly enough not to be heard, but no lower
+    /// than what the calm itself has shown to be needed.
     target: f64,
     base_target: f64,
-    /// Seconds of sound played since the line last ran dry.
+    /// Seconds of sound played since the cushion last grew.
     calm: f64,
+    /// The largest cushion that was needed, in the present half of the time
+    /// looked back over and in the half before.
+    needed: [f64; 2],
+    /// Seconds of sound in the present half.
+    looked: f64,
+    /// The line came close to running dry on the last call, or did run dry.
+    /// Taken for lateness only when sound goes on coming: a source about to
+    /// stop on purpose looks just the same.
+    near: Option<Near>,
+    /// Bridges what is missing when the line runs dry all the same.
+    conceal: Conceal,
     /// Smoothed fill level.
     fill: f64,
     /// False while (re)building the cushion after a start or an underrun.
@@ -723,12 +777,23 @@ const FILL_SMOOTHING: f64 = 0.02;
 /// at most beyond the delay set, in seconds.
 const CUSHION_STEP_SECONDS: f64 = 0.005;
 const CUSHION_EXTRA_SECONDS: f64 = 0.03;
-/// After this long without running dry the cushion shrinks back towards the
-/// delay set, by this much per second of sound.
-const CALM_SECONDS: f64 = 60.0;
+/// What has to be left in the ring after a call beyond what the call took,
+/// in seconds: less, and the cushion grows.
+const SPARE_SECONDS: f64 = 0.0025;
+/// After this long without growing the cushion shrinks back towards the
+/// delay set, by this much per second of sound. A computer that holds
+/// everything up does so every few minutes, not every second: a minute of
+/// calm says nothing.
+const CALM_SECONDS: f64 = 300.0;
 const CUSHION_RELAX_PER_SECOND: f64 = 0.0005;
 
 impl FeedRx {
+    /// Have new effects of this line built away from the thread that plays
+    /// it (see [`ChainState::build_aside`]).
+    pub fn build_aside(&mut self) {
+        self.chain.build_aside();
+    }
+
     /// The writing half is gone and everything it wrote has been played.
     pub fn is_finished(&self) -> bool {
         self.consumer.is_abandoned() && self.consumer.slots() < CHANNELS
@@ -753,7 +818,11 @@ impl FeedRx {
         self.resampler.reset();
         self.running = false;
         self.dry = None;
+        self.near = None;
+        self.conceal.reset();
         self.fill = self.target;
+        // Effects added while it slept are there before it is heard.
+        self.chain.prepare(&self.link.chain);
         self.chain.clear();
         self.gain.jump(0.0);
     }
@@ -761,10 +830,42 @@ impl FeedRx {
     /// The line ran dry because sound came late: a little more cushion from
     /// now on.
     fn late(&mut self) {
-        self.target = (self.target + self.src_rate * CUSHION_STEP_SECONDS).min(self.base_target + self.src_rate * CUSHION_EXTRA_SECONDS);
-        self.calm = 0.0;
+        self.grow_to(self.target + self.src_rate * CUSHION_STEP_SECONDS);
         if self.listen.is_none() {
             self.link.health.glitch("a cable ran dry: its source did not deliver in time");
+        }
+    }
+
+    /// Keep a cushion of `frames` from now on, or as much of it as is let.
+    fn grow_to(&mut self, frames: f64) {
+        self.target = self.target.max(frames.min(self.base_target + self.src_rate * CUSHION_EXTRA_SECONDS));
+        self.needed[0] = self.needed[0].max(self.target);
+        self.calm = 0.0;
+    }
+
+    /// The source has not stopped, by its own word, since it had stopped
+    /// `stops` times.
+    fn went_on(&self, stops: u32) -> bool {
+        self.source.pauses.count() == stops && !self.source.pauses.is_stopped()
+    }
+
+    /// What the call that is about to take `taken` frames out of `available`
+    /// says about the cushion: how large it has to be for a call that finds
+    /// this much less than usual to have something to spare. (One that finds
+    /// more, because the output was late and the sound was not, needs less.)
+    fn watch(&mut self, taken: f64, available: f64) {
+        // The call before came close, and sound has gone on coming since.
+        if let Some(near) = self.near.take()
+            && available > near.left + 1.0
+            && self.went_on(near.stops)
+        {
+            self.grow_to(near.needed);
+        }
+        let needed = taken + self.src_rate * SPARE_SECONDS + self.fill - available;
+        if needed > self.target {
+            self.near = Some(Near { needed, stops: self.source.pauses.count(), left: (available - taken).max(0.0) + self.resampler.taps() as f64 });
+        } else {
+            self.needed[0] = self.needed[0].max(needed);
         }
     }
 
@@ -780,8 +881,11 @@ impl FeedRx {
         self.gain.set(gain);
 
         // Fully muted (and faded out): stay in sync by throwing input away
-        // instead of resampling audio nobody will hear.
-        if gain == 0.0 && self.gain.is_settled() {
+        // instead of resampling audio nobody will hear. Switched on again, it
+        // waits for effects that were added meanwhile: the sound must not
+        // get out past one that is still being made.
+        let muted = gain == 0.0 && self.gain.is_settled();
+        if (muted || self.parked) && !self.chain.update(&self.link.chain) || muted {
             if !self.parked {
                 self.parked = true;
                 self.resampler.reset();
@@ -793,6 +897,8 @@ impl FeedRx {
             }
             self.running = false;
             self.dry = None;
+            self.near = None;
+            self.conceal.reset();
             return;
         }
         if self.parked {
@@ -803,13 +909,51 @@ impl FeedRx {
             self.chain.clear();
         }
 
+        // What this call takes, the resampler's own hold included.
+        let frames = acc.len() / CHANNELS;
+        let taken = frames as f64 * self.nominal + self.resampler.taps() as f64;
         if !self.running {
-            if (self.available() as f64) < self.target {
+            let available = self.available() as f64;
+            if self.conceal.is_bridging() {
+                // It ran dry a moment ago. Sound that was late goes on as
+                // soon as there is enough of it, right where it broke off:
+                // the bridge has given the cushion the time it was short of.
+                // Sound that was late comes faster than it is played; from a
+                // source that had stopped, or whose sound is lost, nothing
+                // catches up, and the cushion has to be built anew.
+                let near = self.near;
+                let came = available - near.map_or(available, |near| near.left);
+                let late = near.is_some_and(|near| self.went_on(near.stops)) && came > frames as f64 * self.nominal * 1.25;
+                let enough = available >= taken + self.src_rate * SPARE_SECONDS;
+                if !(enough && (late || available >= self.target)) {
+                    if let Some(near) = &mut self.near {
+                        near.left = available;
+                    }
+                    if self.conceal.is_spent() {
+                        // Not late: gone, for now.
+                        self.near = None;
+                        self.conceal.reset();
+                        self.resampler.reset();
+                    } else {
+                        let out = &mut scratch[..acc.len()];
+                        self.conceal.bridge(out);
+                        self.finish(acc, out);
+                    }
+                    return;
+                }
+                self.fill = available;
+                if let Some(near) = self.near.take()
+                    && late
+                {
+                    self.grow_to(near.needed + self.src_rate * CUSHION_STEP_SECONDS);
+                }
+            } else if available < self.target {
                 // Still building the cushion.
                 return;
+            } else {
+                self.fill = self.target;
             }
             self.running = true;
-            self.fill = self.target;
             // It ran dry before this: late, unless its source has stopped
             // since (the word that it stopped may come after the sound ends).
             if self.dry.take().is_some_and(|stops| self.source.pauses.count() == stops) {
@@ -820,13 +964,20 @@ impl FeedRx {
         // The reader stalled (device hiccup, suspended thread): jump back to
         // the target latency instead of slowly catching up for seconds.
         let available = self.available() as f64;
-        if available > self.target * 3.0 + self.src_rate * 0.05 {
-            self.discard((available - self.target) as usize);
+        let cut = available > self.target * 3.0 + self.src_rate * 0.05;
+        if cut {
+            // What the resampler holds is the oldest: it goes first, so that
+            // the sound breaks where this block begins and is joined there.
+            let drop = (available - self.target) as usize;
+            self.discard(drop.saturating_sub(self.resampler.buffered()));
+            self.resampler.reset();
             self.fill = self.target;
             self.link.health.glitch("a cable held too much and was cut back: its output fell behind");
         }
 
-        self.fill += (self.available() as f64 - self.fill) * FILL_SMOOTHING;
+        let available = self.available() as f64;
+        self.watch(taken, available);
+        self.fill += (available - self.fill) * FILL_SMOOTHING;
         if self.listen.is_none() {
             self.link.health.set_latency((self.fill / self.src_rate * 1000.0) as f32);
             self.link.health.flowing();
@@ -851,14 +1002,19 @@ impl FeedRx {
             }
         });
 
-        let frames = out.len() / CHANNELS;
+        let (sound, missing) = out.split_at_mut(produced * CHANNELS);
+        if cut {
+            self.conceal.joined(sound);
+        } else if produced > 0 {
+            self.conceal.heard(sound);
+        }
         if produced < frames {
-            // Underrun: the source stopped delivering (an application went
-            // quiet, a device was unplugged). Play what we got and rebuild
-            // the cushion before resuming.
-            out[produced * CHANNELS..].fill(0.0);
+            // Underrun: the source is late, or it stopped delivering (an
+            // application went quiet, a device was unplugged). Play what we
+            // got and then its last moment on, dying away, until sound
+            // comes again.
+            self.conceal.bridge(missing);
             self.running = false;
-            self.resampler.reset();
             if !self.source.pauses.told() {
                 self.late();
             } else if !self.source.pauses.is_stopped() {
@@ -866,19 +1022,32 @@ impl FeedRx {
                 // comes again.
                 self.dry = Some(self.source.pauses.count());
             }
+            let left = self.available() as f64;
+            if let Some(near) = &mut self.near {
+                near.left = left;
+            }
         }
         if produced == frames {
             // Played in full: after a long calm, give back the cushion added.
             let seconds = frames as f64 * self.nominal / self.src_rate;
             self.calm += seconds;
-            if self.calm > CALM_SECONDS && self.target > self.base_target {
-                self.target = (self.target - self.src_rate * CUSHION_RELAX_PER_SECOND * seconds).max(self.base_target);
+            self.looked += seconds;
+            if self.looked > CALM_SECONDS / 2.0 {
+                self.looked = 0.0;
+                self.needed = [0.0, self.needed[0]];
+            }
+            let floor = self.needed[0].max(self.needed[1]).max(self.base_target);
+            if self.calm > CALM_SECONDS && self.target > floor {
+                self.target = (self.target - self.src_rate * CUSHION_RELAX_PER_SECOND * seconds).max(floor);
             }
         }
-        if produced == 0 {
-            return;
-        }
-        self.chain.process(&self.link.chain, &mut out[..produced * CHANNELS]);
+        let out = &mut scratch[..acc.len()];
+        self.finish(acc, out);
+    }
+
+    /// The line's own effects and gain over `out`, and into the mix.
+    fn finish(&mut self, acc: &mut [f32], out: &mut [f32]) {
+        self.chain.process(&self.link.chain, out);
 
         self.gain.apply(out);
         for (dst, src) in acc.iter_mut().zip(out.iter()) {
@@ -1102,6 +1271,209 @@ mod tests {
         assert_eq!(gaps_late, 0, "still gaps after the cushion grew");
         // The cushion grew by no more than it had to, within its limit.
         assert!(ms <= 20.0 + 30.0 + 1.0, "{ms} ms");
+    }
+
+    /// Twenty minutes of a voice on a computer that every so often holds
+    /// everything up for 8 ms, as his does (measured on 24 Dec 2026: a few
+    /// times a minute, at worst 7.8 ms, now and then two in a row): how many
+    /// gaps were counted, how many of them after the third minute, the
+    /// longest silence heard, ms, the steepest step in the wave against the
+    /// steepest there is in it, and the cushion at the end, ms.
+    fn held_up_now_and_then(latency_ms: u32) -> (u32, u32, f64, f32, f64) {
+        let source = Arc::new(SourceShared::new());
+        let link = Arc::new(LinkShared::new());
+        let (mut tx, mut rx) = feed(1, 48000, 48000, latency_ms, source, link.clone());
+        const PACKET: usize = 480;
+        let step = 130.0 / 48_000.0 * std::f64::consts::TAU;
+        let mut acc = vec![0.0f32; PACKET * CHANNELS];
+        let mut scratch = acc.clone();
+        // When the computer stands: every 47 s, and twice in a row each
+        // third time.
+        let stands: Vec<(f64, f64)> = (1..26)
+            .flat_map(|n| {
+                let at = n as f64 * 47_000.0 + (n * 7 % 10) as f64;
+                std::iter::once((at, 8.0)).chain((n % 3 == 0).then_some((at + 11.0, 8.0)))
+            })
+            .collect();
+        // When a thread that has `work` ms to do from `at` on is done.
+        let done = |at: f64, work: f64| {
+            let mut end = at + work;
+            for (from, long) in &stands {
+                if *from < end && from + long > at {
+                    end = end.max(*from + long + work);
+                }
+            }
+            end
+        };
+        let (mut sent, mut last, mut quiet, mut longest, mut steepest) = (0usize, 0.0f32, 0usize, 0usize, 0.0f32);
+        let mut early = 0;
+        for pull in 0..120_000usize {
+            // The output takes its sound right when the microphone's packet
+            // is about to be ready: the worst the two can stand to each other.
+            let now = done(pull as f64 * 10.0 + 4.6, 0.1);
+            while done(sent as f64 * 10.0, 4.0 + (sent * 13 % 10) as f64 * 0.1) <= now {
+                let block: Vec<f32> =
+                    (sent * PACKET..(sent + 1) * PACKET).flat_map(|n| [(0.3 * (n as f64 * step).sin()) as f32; CHANNELS]).collect();
+                tx.push(&block);
+                sent += 1;
+            }
+            acc.fill(0.0);
+            rx.mix_into(&mut acc, &mut scratch);
+            if pull == 18_000 {
+                early = link.health.read().0;
+            }
+            if pull < 100 {
+                last = acc[acc.len() - CHANNELS];
+                continue;
+            }
+            for frame in acc.chunks_exact(CHANNELS) {
+                steepest = steepest.max((frame[0] - last).abs());
+                last = frame[0];
+                quiet = if frame[0].abs() < 1e-5 { quiet + 1 } else { 0 };
+                longest = longest.max(quiet);
+            }
+        }
+        let gaps = link.health.read().0;
+        (gaps, gaps - early, longest as f64 / 48.0, steepest / (0.3 * step) as f32, rx.target / 48.0)
+    }
+
+    #[test]
+    fn a_computer_that_stands_still_now_and_then_is_not_heard() {
+        for latency_ms in [30, 20, 15, 10] {
+            let (gaps, late, silence, step, cushion) = held_up_now_and_then(latency_ms);
+            eprintln!("{latency_ms} ms: {gaps} gaps, {late} after the third minute, silence {silence:.1} ms, step {step:.1}, cushion {cushion:.1} ms");
+            assert!(gaps <= 3 && late <= 1, "{latency_ms} ms: {gaps} gaps, {late} of them late");
+            assert!(silence < 0.5, "{latency_ms} ms: {silence} ms of silence");
+            assert!(step < 2.0, "{latency_ms} ms: a step {step} times the steepest there is");
+            assert!(cushion < latency_ms as f64 + 25.0, "{latency_ms} ms: the cushion grew to {cushion} ms");
+        }
+    }
+
+    /// An effect added while nobody hears the line (switched off, or its
+    /// output asleep) is there before the line is heard again: what it is
+    /// there to change never gets out unchanged, not for one block.
+    #[test]
+    fn an_effect_added_in_silence_is_there_before_the_sound_is() {
+        use crate::fx::{ChainSpec, Effect, EqSpec, Slot};
+        let soft = ChainSpec::from_slots(vec![Slot {
+            id: 1,
+            enabled: true,
+            effect: Effect::Eq(EqSpec { enabled: true, preamp_db: -24.0, ..EqSpec::default() }),
+            key_id: 0,
+            key: None,
+            key_mode: Default::default(),
+        }]);
+        let input = vec![0.25f32; 480 * CHANNELS];
+        for slept in [false, true] {
+            let source = Arc::new(SourceShared::new());
+            let link = Arc::new(LinkShared::new());
+            let (mut tx, mut rx) = feed(1, 48000, 48000, 20, source, link.clone());
+            rx.build_aside();
+            let mut scratch = input.clone();
+            let mut run = |rx: &mut FeedRx| {
+                tx.push(&input);
+                let mut acc = vec![0.0f32; 480 * CHANNELS];
+                rx.mix_into(&mut acc, &mut scratch);
+                peak(&acc)
+            };
+            for _ in 0..50 {
+                run(&mut rx);
+            }
+            assert!(run(&mut rx) > 0.24);
+            if slept {
+                link.chain.set(&soft);
+                rx.restart();
+            } else {
+                link.gain.set(0.0);
+                for _ in 0..10 {
+                    run(&mut rx);
+                }
+                link.chain.set(&soft);
+                link.gain.set(1.0);
+            }
+            let mut loudest = 0.0f32;
+            for _ in 0..200 {
+                loudest = loudest.max(run(&mut rx));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(loudest > 0.01 && loudest < 0.02, "slept {slept}: {loudest}, {} with the effect", 0.25 * 0.063);
+        }
+    }
+
+    #[test]
+    fn a_late_output_and_a_paused_program_are_not_taken_for_late_sound() {
+        // The output sleeps through a call now and then and takes two blocks
+        // at once: the sound was there, the delay stays what it was.
+        let source = Arc::new(SourceShared::new());
+        let link = Arc::new(LinkShared::new());
+        let (mut tx, mut rx) = feed(1, 48000, 48000, 20, source, link.clone());
+        let input = vec![0.25f32; 480 * CHANNELS];
+        let mut scratch = vec![0.0f32; 960 * CHANNELS];
+        for tick in 0..3000 {
+            tx.push(&input);
+            if tick % 200 == 100 {
+                continue;
+            }
+            let frames = if tick % 200 == 101 { 960 } else { 480 };
+            rx.mix_into(&mut vec![0.0; frames * CHANNELS], &mut scratch);
+        }
+        assert_eq!((rx.target, link.health.read().0), (rx.base_target, 0));
+        // A program that is paused and played again and tells nothing of it:
+        // the one step it always was, no more.
+        for _ in 0..50 {
+            rx.mix_into(&mut vec![0.0; 960], &mut scratch);
+        }
+        for _ in 0..50 {
+            tx.push(&input);
+            rx.mix_into(&mut vec![0.0; 960], &mut scratch);
+        }
+        assert_eq!(rx.target - rx.base_target, 48000.0 * CUSHION_STEP_SECONDS);
+        assert!(rx.running && rx.fill > rx.base_target, "the whole cushion is built after a pause: {}", rx.fill);
+    }
+
+    #[test]
+    fn a_line_cut_back_is_joined_where_it_was_cut() {
+        // The output stands still for 200 ms: the old sound is thrown away,
+        // and the wave does not break where the rest of it begins.
+        let source = Arc::new(SourceShared::new());
+        let link = Arc::new(LinkShared::new());
+        let (mut tx, mut rx) = feed(1, 48000, 48000, 20, source, link.clone());
+        let step = 130.0 / 48_000.0 * std::f64::consts::TAU;
+        let mut scratch = vec![0.0f32; 960];
+        let mut out = Vec::new();
+        for tick in 0..100usize {
+            let block: Vec<f32> = (tick * 480..tick * 480 + 480).flat_map(|n| [(0.3 * (n as f64 * step).sin()) as f32; CHANNELS]).collect();
+            tx.push(&block);
+            if (50..70).contains(&tick) {
+                continue;
+            }
+            let mut acc = vec![0.0; 960];
+            rx.mix_into(&mut acc, &mut scratch);
+            if tick > 10 {
+                out.extend_from_slice(&acc);
+            }
+        }
+        assert_eq!(link.health.read().0, 1);
+        let steepest = out.windows(CHANNELS + 1).step_by(CHANNELS).map(|w| (w[CHANNELS] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(steepest < 0.3 * step as f32 * 2.0, "a step of {steepest}");
+    }
+
+    #[test]
+    fn a_line_that_is_never_late_keeps_the_delay_that_was_set() {
+        // Neither the size of a packet nor the usual unsteadiness of a
+        // millisecond or two makes the cushion larger than it was asked for.
+        let source = Arc::new(SourceShared::new());
+        let link = Arc::new(LinkShared::new());
+        let (mut tx, mut rx) = feed(1, 48000, 44100, 20, source, link.clone());
+        let mut acc = vec![0.0f32; 441 * CHANNELS];
+        let mut scratch = acc.clone();
+        for _ in 0..6000 {
+            tx.push(&[0.25; 480 * CHANNELS]);
+            acc.fill(0.0);
+            rx.mix_into(&mut acc, &mut scratch);
+        }
+        assert_eq!(rx.target, rx.base_target);
+        assert_eq!(link.health.read().0, 0);
     }
 
     #[test]

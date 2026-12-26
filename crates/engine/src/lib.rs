@@ -5,6 +5,7 @@
 //! connected to any number of sinks (speakers, headphones, virtual cables),
 //! each connection with its own gain and mute.
 
+mod conceal;
 pub mod dsp;
 pub mod cue;
 mod engine;
@@ -34,5 +35,6 @@ pub use win::apps::{self, AppInfo};
 pub use win::devices::{DeviceInfo, Flow, FormFactor, list_devices};
 pub use cue::{CueSound, CueStyle, cue_sound, load_cue};
 pub use win::cue::CuePlayer;
+pub use win::pads::{BoardId, PadMonitor};
 pub use win::flush_denormals;
 pub use win::measure::{Measured, Recorded, record_both, round_trip};

@@ -6,6 +6,7 @@ pub mod devices;
 pub mod format;
 pub mod cue;
 pub mod measure;
+pub mod pads;
 pub mod render;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT};

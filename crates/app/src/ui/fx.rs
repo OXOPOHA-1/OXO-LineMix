@@ -949,16 +949,43 @@ fn reset_target(default: f32, (min, max): (f32, f32)) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn param(ui: &mut Ui, accent: Color32, label: &str, value: &mut f32, default: f32, range: (f32, f32), scale: Scale, text: &str) -> bool {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
-    let id = ui.scope_id().with(("param", label));
     let (label_width, slider, field) = row_columns(row);
+    let name = Rect::from_min_size(row.left_top(), vec2(label_width - 10.0, row.height()));
+    param_at(ui, ParamPlace { row, name, slider, field }, accent, label, value, default, range, scale, text)
+}
+
+/// Where the parts of one labelled slider stand.
+pub(super) struct ParamPlace {
+    /// All of it: the arrow keys work while the pointer is here.
+    pub(super) row: Rect,
+    pub(super) name: Rect,
+    pub(super) slider: Rect,
+    pub(super) field: Rect,
+}
+
+/// The same, name above the slider, for a narrow column.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn param_tall(ui: &mut Ui, accent: Color32, label: &str, value: &mut f32, default: f32, range: (f32, f32), scale: Scale, text: &str) -> bool {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_HEIGHT + 24.0), Sense::hover());
+    let top = Rect::from_min_size(row.min, vec2(row.width(), FIELD_HEIGHT));
+    let field = Rect::from_min_max(pos2(top.right() - FIELD_WIDTH, top.top()), top.max);
+    let name = Rect::from_min_max(top.min, pos2(field.left() - 10.0, top.bottom()));
+    let slider = Rect::from_min_max(pos2(row.left(), top.bottom() + 2.0), row.max);
+    param_at(ui, ParamPlace { row, name, slider, field }, accent, label, value, default, range, scale, text)
+}
+
+/// A labelled slider with its parts where `place` says.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn param_at(ui: &mut Ui, place: ParamPlace, accent: Color32, label: &str, value: &mut f32, default: f32, range: (f32, f32), scale: Scale, text: &str) -> bool {
+    let ParamPlace { row, name, slider, field } = place;
+    let id = ui.scope_id().with(("param", label));
     let default = reset_target(default, range);
     let mut changed = false;
 
     // A name too long for its room gives way, and says so when pointed at.
-    let galley = widgets::elided(ui, label, theme::text(13.0), theme::col().text, label_width - 10.0);
+    let galley = widgets::elided(ui, label, theme::text(13.0), theme::col().text, name.width());
     let shortened = galley.size().x < ui.painter().layout_no_wrap(label.to_owned(), theme::text(13.0), theme::col().text).size().x - 0.5;
-    let name = Rect::from_min_size(row.left_top(), vec2(label_width - 10.0, row.height()));
-    ui.painter().galley(pos2(row.left(), row.center().y - galley.size().y / 2.0), galley, theme::col().text);
+    ui.painter().galley(pos2(name.left(), name.center().y - galley.size().y / 2.0), galley, theme::col().text);
     if shortened {
         ui.interact(name, id.with("name"), Sense::hover()).on_hover_text(label);
     }

@@ -59,6 +59,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -80,8 +81,10 @@ pub use reverb::{ReverbPreset, ReverbSpec};
 pub use strip::{FitMode, MAX_AIR_DB, MAX_BODY_DB, MAX_LOW_CUT_HZ, MAX_STRIP_GAIN_DB, MAX_TONE_DB, StripPreset, StripSpec, FIT_BANDS};
 pub use multiband::{MAX_SPLIT_BANDS, MIN_SPLIT_BANDS, MultibandSpec, SplitBand};
 pub use script::{MAX_SLIDERS, ScriptInfo, ScriptSpec, SliderInfo, script_info, script_problem};
+pub(crate) use soundboard::SoundboardUnit;
 pub use soundboard::{
-    MAX_PADS, MAX_SOUND_SECONDS, Pad, PadAction, PadKey, PadMode, PadPlaying, SoundboardSpec, SoundStatus, is_local_file, sound_status,
+    MAX_PADS, MAX_SOUND_SECONDS, Pad, PadAction, PadHearers, PadKey, PadMode, PadPlaying, SOUND_SHAPE, SoundShape, SoundboardSpec, SoundStatus, is_local_file, look_at_sound,
+    sound_shape, sound_status,
 };
 pub use spectral::{CURVE_FROM_HZ, CURVE_TO_HZ, CurvePoint, MAX_CURVE_POINTS, SpectralMode, SpectralSection, SpectralSize, SpectralSpec};
 pub use tape::TapeSpec;
@@ -624,8 +627,13 @@ const COMPARE_LEASE_MS: u64 = 1000;
 
 /// How many pad events are kept for streams to pick up.
 const PAD_EVENTS: usize = 64;
-/// An event older than this is not acted on any more, in milliseconds.
+/// A key or a click older than this starts nothing any more, in
+/// milliseconds: a sound long after it would startle.
 const PAD_EVENT_LIFE_MS: u64 = 400;
+/// Anything else asked of a sound waits this long for its line to run: one
+/// told to go on where the user hears it, as the line wakes, and what was
+/// asked of it since.
+const PAD_FOLLOW_LIFE_MS: u64 = 3000;
 /// What a pad told about its playing is stale after this long.
 const PAD_PLAYING_LIFE_MS: u64 = 300;
 
@@ -869,8 +877,64 @@ struct Unit {
     processor: Box<dyn Processor>,
 }
 
+impl Unit {
+    /// Built and set, and switched off until the chain takes it in.
+    fn new(slot: &Slot, sample_rate: u32) -> Self {
+        let mut processor = build(&slot.effect, sample_rate);
+        processor.apply(&slot.effect);
+        Self {
+            id: slot.id,
+            kind: discriminant(&slot.effect),
+            name: effect_name(&slot.effect),
+            enabled: false,
+            fading: 0,
+            watched: false,
+            processor,
+        }
+    }
+
+    fn is_for(&self, slot: &Slot) -> bool {
+        self.id == slot.id && self.kind == discriminant(&slot.effect)
+    }
+}
+
+/// Work done for running chains on a thread of its own: making an effect (its
+/// memory, its tables, a whole voice) takes longer than the sound can wait,
+/// and so may letting go of one.
+enum Job {
+    Build(Box<Slot>, u32, Sender<Unit>),
+    Drop(Vec<Unit>),
+}
+
+static WORKSHOP: LazyLock<Sender<Job>> = LazyLock::new(|| {
+    let (jobs, inbox) = unbounded::<Job>();
+    // Should it not start, whoever sends work finds nobody there and does it
+    // itself.
+    let _ = std::thread::Builder::new().name("linemix-effects".into()).spawn(move || {
+        for job in inbox {
+            match job {
+                Job::Build(slot, sample_rate, ready) => {
+                    let _ = ready.send(Unit::new(&slot, sample_rate));
+                }
+                Job::Drop(units) => drop(units),
+            }
+        }
+    });
+    jobs
+});
+
+/// What a running chain has on order (see [`ChainState::build_aside`]).
+struct Aside {
+    ready: Sender<Unit>,
+    arrived: Receiver<Unit>,
+    ordered: Vec<(u64, Discriminant<Effect>)>,
+    built: Vec<Unit>,
+}
+
 /// The processors of one chain on one stream.
 pub struct ChainState {
+    /// New effects come from another thread, once sound runs.
+    aside: Option<Aside>,
     sample_rate: u32,
     seen: u64,
     units: Vec<Unit>,
@@ -942,6 +1006,7 @@ impl ChainState {
         // thread never has to ask for memory.
         let before = Vec::with_capacity(sample_rate as usize * crate::dsp::CHANNELS);
         Self {
+            aside: None,
             sample_rate,
             seen: 0,
             units: Vec::new(),
@@ -955,10 +1020,67 @@ impl ChainState {
         }
     }
 
+    /// From here on, have effects that are added built on another thread. The
+    /// chain goes on as it was until all of them are there, a few
+    /// milliseconds later, and then changes at once: never is the sound let
+    /// through past an effect that is still being made.
+    pub fn build_aside(&mut self) {
+        if self.aside.is_none() {
+            // Started now, not at the first change.
+            LazyLock::force(&WORKSHOP);
+            let (ready, arrived) = unbounded();
+            self.aside = Some(Aside { ready, arrived, ordered: Vec::with_capacity(MAX_EFFECTS), built: Vec::with_capacity(MAX_EFFECTS) });
+        }
+    }
+
+    /// Effects that were ordered and are no longer wanted go back to be
+    /// dropped (a plugin would stay loaded).
+    fn let_go(&mut self) {
+        let Some(aside) = &mut self.aside else { return };
+        if !aside.ordered.is_empty() {
+            while let Ok(unit) = aside.arrived.try_recv() {
+                aside.ordered.retain(|(id, kind)| (*id, *kind) != (unit.id, unit.kind));
+                aside.built.push(unit);
+            }
+        }
+        if !aside.built.is_empty() {
+            let _ = WORKSHOP.send(Job::Drop(std::mem::replace(&mut aside.built, Vec::with_capacity(MAX_EFFECTS))));
+        }
+    }
+
+    /// Whether every effect of `slots` is there to be used; what is not has
+    /// been ordered.
+    fn is_ready(&mut self, slots: &[Slot]) -> bool {
+        let Some(aside) = &mut self.aside else { return true };
+        while let Ok(unit) = aside.arrived.try_recv() {
+            aside.ordered.retain(|(id, kind)| (*id, *kind) != (unit.id, unit.kind));
+            aside.built.push(unit);
+        }
+        let mut ready = true;
+        for slot in slots {
+            if self.units.iter().chain(&aside.built).any(|unit| unit.is_for(slot)) {
+                continue;
+            }
+            let order = (slot.id, discriminant(&slot.effect));
+            if !aside.ordered.contains(&order) {
+                if WORKSHOP.send(Job::Build(Box::new(slot.clone()), self.sample_rate, aside.ready.clone())).is_err() {
+                    // Nobody there: built here, below.
+                    continue;
+                }
+                aside.ordered.push(order);
+            }
+            ready = false;
+        }
+        ready
+    }
+
     /// Pick up a changed setting, if any: for a stream that has no audio to
     /// process and wants to know whether it has to keep moving all the same.
-    pub(crate) fn update(&mut self, shared: &ChainShared) {
+    /// Says whether it runs by the setting as it is now: not while an effect
+    /// is still being built, or while the setting is just being written.
+    pub(crate) fn update(&mut self, shared: &ChainShared) -> bool {
         self.refresh(shared);
+        self.seen == shared.version.load(Ordering::Acquire)
     }
 
     /// Whether an effect that makes sound of its own (a soundboard) is
@@ -993,9 +1115,14 @@ impl ChainState {
     fn refresh(&mut self, shared: &ChainShared) {
         let version = shared.version.load(Ordering::Acquire);
         if version == self.seen {
+            self.let_go();
             return;
         }
         let Some(spec) = shared.spec.try_lock() else { return };
+        if !self.is_ready(&spec.slots[..spec.slots.len().min(MAX_EFFECTS)]) {
+            // As it was, until they are; asked again at the next block.
+            return;
+        }
         self.seen = version;
         self.sync(&spec);
     }
@@ -1004,27 +1131,25 @@ impl ChainState {
         let count = spec.slots.len().min(MAX_EFFECTS);
         let slots = &spec.slots[..count];
         let unchanged = self.units.len() == count
-            && self.units.iter().zip(slots).all(|(unit, slot)| unit.id == slot.id && unit.kind == discriminant(&slot.effect));
+            && self.units.iter().zip(slots).all(|(unit, slot)| unit.is_for(slot));
         if !unchanged {
             let mut old = std::mem::take(&mut self.units);
+            if let Some(aside) = &mut self.aside {
+                old.append(&mut aside.built);
+            }
             let mut units = Vec::with_capacity(count);
             for slot in slots {
-                let kind = discriminant(&slot.effect);
-                let unit = match old.iter().position(|unit| unit.id == slot.id && unit.kind == kind) {
+                let unit = match old.iter().position(|unit| unit.is_for(slot)) {
                     Some(index) => old.swap_remove(index),
-                    None => Unit {
-                        id: slot.id,
-                        kind,
-                        name: effect_name(&slot.effect),
-                        enabled: false,
-                        fading: 0,
-                        watched: false,
-                        processor: build(&slot.effect, self.sample_rate),
-                    },
+                    None => Unit::new(slot, self.sample_rate),
                 };
                 units.push(unit);
             }
             self.units = units;
+            // What is no longer needed is let go of elsewhere too.
+            if self.aside.is_some() && !old.is_empty() {
+                let _ = WORKSHOP.send(Job::Drop(old));
+            }
         }
         for (unit, slot) in self.units.iter_mut().zip(slots) {
             unit.processor.apply(&slot.effect);
@@ -1059,7 +1184,8 @@ impl ChainState {
         {
             let now = clock_ms();
             for event in events.iter().filter(|event| event.serial > self.pad_seen) {
-                if now.saturating_sub(event.at) > PAD_EVENT_LIFE_MS {
+                let life = if matches!(event.action, PadAction::Press | PadAction::Start) { PAD_EVENT_LIFE_MS } else { PAD_FOLLOW_LIFE_MS };
+                if now.saturating_sub(event.at) > life {
                     continue;
                 }
                 if let Some(unit) = self.units.iter_mut().find(|unit| unit.id == event.slot && unit.enabled) {
@@ -1176,9 +1302,11 @@ impl ChainState {
             unit.processor.mix_after(stereo);
         }
         // What soundboards are playing, for their windows.
-        for unit in self.units.iter_mut().filter(|unit| unit.enabled) {
+        for unit in &mut self.units {
             let slot = unit.id;
-            if let Some(playing) = unit.processor.playing(slot)
+            // One switched off plays nothing, whatever it was playing then.
+            let enabled = unit.enabled;
+            if let Some(playing) = unit.processor.playing(slot).map(|playing| if enabled { playing } else { &[] })
                 && let Some(mut shared_playing) = shared.pad_playing.try_lock()
             {
                 shared_playing.0.retain(|p| p.slot != slot);
@@ -1196,6 +1324,9 @@ impl ChainState {
     pub fn clear(&mut self) {
         for unit in &mut self.units {
             unit.processor.clear();
+            // Nothing sounds that it could fade in over or out of: the bare
+            // sound would be heard for that moment.
+            unit.fading = 0;
         }
         self.compare.forget();
     }
@@ -1277,6 +1408,59 @@ mod tests {
         assert_eq!(load[1], None);
         shared.take_load(&mut load);
         assert_eq!(load[0], None);
+    }
+
+    #[test]
+    fn an_effect_added_while_sound_runs_is_built_elsewhere_and_comes_whole() {
+        // An equaliser that lifts by 12 dB gives way to one that lifts by
+        // 18, another effect in another slot: until the new one is there the
+        // old one plays, and never does the sound pass bare.
+        let lift = |id, db| slot(id, Effect::Eq(EqSpec { enabled: true, preamp_db: db, ..EqSpec::default() }));
+        let shared = ChainShared::new();
+        shared.set(&ChainSpec::from_slots(vec![lift(1, 12.0)]));
+        let mut state = ChainState::new(48_000);
+        state.prepare(&shared);
+        state.build_aside();
+        let tone = vec![0.01f32; 960];
+        let run = |state: &mut ChainState| {
+            let mut block = tone.clone();
+            state.process(&shared, &mut block);
+            block[959]
+        };
+        for _ in 0..20 {
+            run(&mut state);
+        }
+        assert!((run(&mut state) - 0.0398).abs() < 0.001);
+        shared.set(&ChainSpec::from_slots(vec![lift(1, 12.0), lift(2, 6.0)]));
+        // The very next block never waits for it.
+        assert!((run(&mut state) - 0.0398).abs() < 0.001);
+        let started = Instant::now();
+        while state.units.len() < 2 {
+            assert!(started.elapsed().as_secs() < 20, "it never came");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            assert!(run(&mut state) > 0.038);
+        }
+        for _ in 0..20 {
+            run(&mut state);
+        }
+        assert!((run(&mut state) - 0.0794).abs() < 0.002);
+        // Taken away again before it was ever there, it is not waited for,
+        // nor kept when it comes after all.
+        shared.set(&ChainSpec::from_slots(vec![lift(1, 12.0), lift(3, 6.0)]));
+        run(&mut state);
+        shared.set(&ChainSpec::from_slots(vec![lift(1, 12.0)]));
+        run(&mut state);
+        assert_eq!(state.units.len(), 1);
+        for _ in 0..20 {
+            run(&mut state);
+        }
+        assert!((run(&mut state) - 0.0398).abs() < 0.001);
+        let started = Instant::now();
+        while !state.aside.as_ref().is_some_and(|aside| aside.ordered.is_empty() && aside.built.is_empty()) {
+            assert!(started.elapsed().as_secs() < 20, "it was kept");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            run(&mut state);
+        }
     }
 
     #[test]
