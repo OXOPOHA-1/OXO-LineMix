@@ -24,6 +24,10 @@ pub struct Core {
     pub cables: Cables,
     /// What the hotkeys are holding right now.
     keys: Hotkeys,
+    /// The keys the listener was last told of, and how it is told: it keeps
+    /// them from other programs and reads the mouse only while a key needs it.
+    keys_told: Vec<(Id, Hotkey)>,
+    tell_keys: Option<Box<dyn Fn() + Send>>,
     /// When the configuration last changed without being saved.
     unsaved_since: Option<Instant>,
     /// The id a hotkey is being recorded for, if the user is assigning one.
@@ -405,6 +409,8 @@ impl Core {
             engine,
             cables,
             keys: Hotkeys::default(),
+            keys_told: Vec::new(),
+            tell_keys: None,
             unsaved_since: None,
             recording: None,
             resting: false,
@@ -591,7 +597,25 @@ impl Core {
         let cables = &self.config.cables;
         self.cable_endpoints.retain(|_, id| cables.iter().any(|cable| cable.id == *id));
         self.sync_cables();
+        // Their effects are set there, the keys held right now counted.
+        self.push_to_engine();
+        self.keys_may_have_changed();
         self.unsaved_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Have `tell` called whenever a key is given, taken away or changed, by
+    /// whatever way: in its editor, or together with what it works.
+    pub fn tell_keys_to(&mut self, tell: impl Fn() + Send + 'static) {
+        self.tell_keys = Some(Box::new(tell));
+    }
+
+    fn keys_may_have_changed(&mut self) {
+        if !self.config.bindings().eq(self.keys_told.iter().copied()) {
+            self.keys_told = self.config.bindings().collect();
+            if let Some(tell) = &self.tell_keys {
+                tell();
+            }
+        }
     }
 
     /// Remember which default-device roles the user has given to cables,
@@ -970,6 +994,7 @@ impl Core {
             self.sync_cables();
         }
         self.push_to_engine();
+        self.keys_may_have_changed();
         self.unsaved_since.get_or_insert_with(Instant::now);
     }
 
@@ -1813,6 +1838,7 @@ impl Core {
     pub fn set_hotkey(&mut self, id: Id, hotkey: Option<Hotkey>) {
         if self.config.is_effect_key(id) {
             self.config.set_effect_key(id, hotkey);
+            self.keys.forget(id);
             self.commit();
             return;
         }
@@ -2339,6 +2365,98 @@ mod tests {
             form: linemix_engine::FormFactor::Speakers,
             is_default: default,
         }
+    }
+
+    /// A core with nothing plugged in and no line to run.
+    fn quiet_core(config: &str) -> Core {
+        let engine = Engine::new(|_| {});
+        let watch = engine.cable_watch();
+        let cables = Cables::new(Arc::new(crate::platform::Signals::default()), watch);
+        Core::new(serde_json::from_str(config).unwrap(), engine, cables)
+    }
+
+    /// A cable that is switched off, with an effect on only while F14 is held.
+    const HELD_IN_A_CABLE: &str = r#"{"cables": [{"id": 1, "name": "LM Test K", "enabled": false, "fx": {"slots": [
+        {"id": 7, "enabled": true, "key_id": 9, "key": {"key": 125, "block": true}, "key_mode": "hold_on", "effect": {"type": "gate"}}]}}]}"#;
+
+    #[test]
+    fn an_effect_held_on_in_a_cable_stays_off_when_the_cables_change() {
+        let mut core = quiet_core(HELD_IN_A_CABLE);
+        assert!(!core.cables.chain(1).is_active(), "on with its key up");
+        core.add_cable();
+        assert!(!core.cables.chain(1).is_active(), "another cable was added, and it went on by itself");
+        // As when a settings file is opened.
+        core.commit();
+        core.commit_cables();
+        assert!(!core.cables.chain(1).is_active(), "it went on by itself after a commit");
+        core.key_down(Combo { key: 125, ..Combo::default() });
+        assert!(core.cables.chain(1).is_active(), "its key does not work");
+        core.add_cable();
+        assert!(core.cables.chain(1).is_active(), "it went off under a held key");
+    }
+
+    #[test]
+    fn a_cable_made_anew_under_its_number_starts_without_effects_and_obeys() {
+        let mut core = quiet_core(HELD_IN_A_CABLE);
+        core.config.cables[0].fx.slots[0].key_mode = Default::default();
+        core.commit();
+        let running = core.cables.chain(1);
+        assert!(running.is_active());
+        let effects = core.config.cables.remove(0).fx;
+        core.commit_cables();
+        assert!(!running.is_active(), "the effects of the cable taken away go on");
+        assert_eq!(core.add_cable(), Some(1));
+        core.config.cables[0].fx = effects;
+        core.commit();
+        assert!(running.is_active(), "the plugged-in cable does not hear of the new effects");
+    }
+
+    #[test]
+    fn a_key_changed_while_held_is_let_go_of() {
+        let mut core = quiet_core(HELD_IN_A_CABLE);
+        core.key_down(Combo { key: 125, ..Combo::default() });
+        let hotkey = core.hotkey_of(9);
+        assert!(hotkey.is_some());
+        core.set_hotkey(9, None);
+        core.key_up(125);
+        core.set_hotkey(9, hotkey);
+        assert!(!core.cables.chain(1).is_active(), "on as if its key were down");
+    }
+
+    /// The listener keeps a key from other programs until told otherwise.
+    #[test]
+    fn the_listener_is_told_of_a_key_that_goes_with_its_effect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut core = quiet_core(HELD_IN_A_CABLE);
+        core.commit();
+        let told = Arc::new(AtomicUsize::new(0));
+        core.tell_keys_to({
+            let told = told.clone();
+            move || {
+                told.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut told_by = |change: &mut dyn FnMut(&mut Core)| {
+            change(&mut core);
+            told.swap(0, Ordering::Relaxed)
+        };
+        assert_eq!(told_by(&mut |core| core.commit()), 0, "told of nothing");
+        let mut taken = None;
+        let removed = told_by(&mut |core| {
+            taken = core.config.cables[0].fx.slots.pop();
+            core.commit();
+        });
+        assert_eq!(removed, 1, "an effect was deleted with its key");
+        let back = told_by(&mut |core| {
+            core.config.cables[0].fx.slots.extend(taken.clone());
+            core.commit();
+        });
+        assert_eq!(back, 1, "it was brought back");
+        let gone = told_by(&mut |core| {
+            core.config.cables.clear();
+            core.commit_cables();
+        });
+        assert_eq!(gone, 1, "its cable was taken away");
     }
 
     /// The soundboard on running lines, without a window: what the settings

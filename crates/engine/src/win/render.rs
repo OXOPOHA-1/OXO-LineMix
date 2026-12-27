@@ -34,10 +34,21 @@ pub(crate) struct RenderHandle {
     commands: Sender<RenderCmd>,
     stop: Arc<Event>,
     alive: Arc<AtomicBool>,
+    /// What the thread was opened with, and goes by for as long as it lives.
+    pub shared: Arc<SinkShared>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl RenderHandle {
+    /// An output without a device: whoever holds the other end does what
+    /// the thread would.
+    #[cfg(test)]
+    pub(crate) fn without_device(rate: u32, shared: Arc<SinkShared>) -> (Self, Receiver<RenderCmd>) {
+        let (commands, taken) = unbounded();
+        let stop = Arc::new(Event::new_manual().unwrap());
+        (RenderHandle { rate, commands, stop, alive: Arc::new(AtomicBool::new(true)), shared, thread: None }, taken)
+    }
+
     pub(crate) fn send(&self, command: RenderCmd) {
         let _ = self.commands.send(command);
     }
@@ -74,6 +85,7 @@ pub(crate) fn spawn(
         .spawn({
             let stop = stop.clone();
             let alive = alive.clone();
+            let shared = shared.clone();
             move || {
                 let _com = ComGuard::new();
                 let stopped_by_owner = run(&endpoint, &shared, &command_rx, &stop, ready_tx);
@@ -86,7 +98,7 @@ pub(crate) fn spawn(
         .map_err(|e| OpenError::Failed(e.to_string()))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
-        Ok(Ok(rate)) => Ok(RenderHandle { rate, commands, stop, alive, thread: Some(thread) }),
+        Ok(Ok(rate)) => Ok(RenderHandle { rate, commands, stop, alive, shared, thread: Some(thread) }),
         Ok(Err(error)) => {
             let _ = thread.join();
             Err(error)

@@ -58,6 +58,8 @@ pub(crate) struct CaptureHandle {
     /// Different for every stream ever opened; set by the engine. A feed
     /// remembers the stream it was plugged into by this.
     pub serial: u64,
+    /// What the thread was opened with, and goes by for as long as it lives.
+    pub shared: Arc<SourceShared>,
     commands: Sender<CaptureCmd>,
     stop: Arc<Event>,
     alive: Arc<AtomicBool>,
@@ -143,6 +145,7 @@ pub(crate) fn spawn(
             let stop = stop.clone();
             let alive = alive.clone();
             let asking = asking.clone();
+            let shared = shared.clone();
             move || {
                 let _com = ComGuard::new();
                 let stopped_by_owner = match &target {
@@ -162,7 +165,7 @@ pub(crate) fn spawn(
         .map_err(|e| OpenError::Failed(e.to_string()))?;
 
     match ready_rx.recv_timeout(Duration::from_secs(8)) {
-        Ok(Ok(rate)) => Ok(CaptureHandle { rate, serial: 0, commands, stop, alive, asking, thread: Some(thread) }),
+        Ok(Ok(rate)) => Ok(CaptureHandle { rate, serial: 0, shared, commands, stop, alive, asking, thread: Some(thread) }),
         Ok(Err(error)) => {
             let _ = thread.join();
             Err(error)
@@ -1083,7 +1086,7 @@ mod tests {
                     ended.store(true, Ordering::Release);
                 }
             });
-            let handle = CaptureHandle { rate: 48_000, serial: 0, commands: unbounded().0, stop, alive: Arc::default(), asking, thread: Some(thread) };
+            let handle = CaptureHandle { rate: 48_000, serial: 0, shared: Arc::default(), commands: unbounded().0, stop, alive: Arc::default(), asking, thread: Some(thread) };
             drop(handle);
             assert_eq!(ended.load(Ordering::Acquire), !asked);
         }

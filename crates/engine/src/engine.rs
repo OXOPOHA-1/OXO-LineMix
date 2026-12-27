@@ -99,6 +99,37 @@ impl Structure {
     }
 }
 
+/// What a feed is made of. Its two halves keep these for as long as they
+/// live, so a feed is only right while a new one would be made of the very
+/// same: a cable whose beginning is moved to another block of the same
+/// source keeps its id, its source and its sink, and carries another sound.
+#[derive(Clone)]
+struct Parts {
+    source: Arc<SourceShared>,
+    /// Not there when a source or a block is listened to by itself.
+    link: Option<Arc<LinkShared>>,
+    branch: Option<Arc<BranchShared>>,
+    /// Not there in a feed for listening.
+    sink: Option<Arc<SinkShared>>,
+}
+
+impl PartialEq for Parts {
+    /// The same ones, not alike ones.
+    fn eq(&self, other: &Self) -> bool {
+        fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        Arc::ptr_eq(&self.source, &other.source)
+            && same(&self.link, &other.link)
+            && same(&self.branch, &other.branch)
+            && same(&self.sink, &other.sink)
+    }
+}
+
 struct Plan {
     structure: Structure,
     sources: HashMap<Id, Arc<SourceShared>>,
@@ -106,6 +137,25 @@ struct Plan {
     sinks: HashMap<Id, Arc<SinkShared>>,
     branches: HashMap<Id, Arc<BranchShared>>,
     listen: Arc<SinkShared>,
+}
+
+impl Plan {
+    /// What a feed from `source` is to be made of now. `None` if any of it
+    /// is missing: rather no sound than the sound without its effects.
+    fn parts(&self, source: Id, link: Option<Id>, branch: Option<Id>, sink: Option<Id>) -> Option<Parts> {
+        fn part<T>(all: &HashMap<Id, Arc<T>>, id: Option<Id>) -> Option<Option<Arc<T>>> {
+            match id {
+                Some(id) => all.get(&id).cloned().map(Some),
+                None => Some(None),
+            }
+        }
+        Some(Parts {
+            source: self.sources.get(&source)?.clone(),
+            link: part(&self.links, link)?,
+            branch: part(&self.branches, branch)?,
+            sink: part(&self.sinks, sink)?,
+        })
+    }
 }
 
 enum Message {
@@ -436,11 +486,17 @@ struct Listening {
     endpoint: String,
     latency_ms: u32,
     output: RenderHandle,
-    /// Feeds from the capture streams of the source being listened to, with
-    /// the serial of the stream each was handed to.
-    feeds: HashMap<CaptureKey, (u64, u64)>,
+    /// Feeds from the capture streams of the source being listened to.
+    feeds: HashMap<CaptureKey, ListenFeed>,
     /// Feed from the mix of the sink being listened to: `(feed, sink serial)`.
     tap: Option<(u64, u64)>,
+}
+
+struct ListenFeed {
+    id: u64,
+    /// The stream it was handed to.
+    capture_serial: u64,
+    parts: Parts,
 }
 
 /// What listening needs from the rest of the graph.
@@ -459,6 +515,7 @@ struct Feed {
     /// reopened, its half is gone and the feed has to be built again.
     capture_serial: u64,
     sink_serial: u64,
+    parts: Parts,
 }
 
 /// How long to wait before trying again to open something that failed.
@@ -539,7 +596,7 @@ impl Control {
             let mut shutdown = false;
             for message in first.into_iter().chain(inbox.try_iter()) {
                 match message {
-                    Message::Apply(plan) => self.plan = *plan,
+                    Message::Apply(plan) => self.take(*plan),
                     Message::DevicesChanged => devices_changed = true,
                     Message::StreamEnded => {}
                     Message::Shutdown => shutdown = true,
@@ -562,6 +619,22 @@ impl Control {
         self.captures.clear();
         self.sinks.clear();
         drop(watcher);
+    }
+
+    fn take(&mut self, plan: Plan) {
+        // Another device in the place of one that failed is tried at once,
+        // and does not go by the name of the other's trouble.
+        let (old, new) = (&self.plan.structure, &plan.structure);
+        let mut other: Vec<Id> = Vec::new();
+        other.extend(new.sources.iter().filter(|source| !old.sources.contains(source)).map(|(id, _)| *id));
+        other.extend(new.sinks.iter().filter(|sink| !old.sinks.contains(sink)).map(|(id, _)| *id));
+        if new.listen.as_ref().map(|(_, endpoint)| endpoint) != old.listen.as_ref().map(|(_, endpoint)| endpoint) {
+            other.push(LISTEN_ID);
+        }
+        for id in other {
+            self.opened(id);
+        }
+        self.plan = plan;
     }
 
     fn may_try(&self, id: Id) -> bool {
@@ -609,7 +682,9 @@ impl Control {
             .map(|(id, kind)| (*id, kind))
             .collect();
         self.sinks.retain(|id, running| {
-            running.handle.is_alive() && wanted_sinks.get(id).is_some_and(|kind| **kind == running.kind)
+            running.handle.is_alive()
+                && wanted_sinks.get(id).is_some_and(|kind| **kind == running.kind)
+                && self.plan.sinks.get(id).is_some_and(|shared| Arc::ptr_eq(shared, &running.handle.shared))
         });
         for (&id, &kind) in &wanted_sinks {
             if self.sinks.contains_key(&id) || !self.may_try(id) {
@@ -675,7 +750,11 @@ impl Control {
                 }
             }
         }
-        self.captures.retain(|key, handle| handle.is_alive() && wanted_captures.contains(key));
+        self.captures.retain(|key, handle| {
+            handle.is_alive()
+                && wanted_captures.contains(key)
+                && self.plan.sources.get(&key.source).is_some_and(|shared| Arc::ptr_eq(shared, &handle.shared))
+        });
         for key in &wanted_captures {
             if self.captures.contains_key(key) || !self.may_try(key.source) {
                 continue;
@@ -696,11 +775,14 @@ impl Control {
         }
 
         // ---- Feeds: one per (capture stream, cable). ----
-        let mut wanted_feeds: HashMap<(CaptureKey, Id), Id> = HashMap::new();
+        let mut wanted_feeds: HashMap<(CaptureKey, Id), (Id, Parts)> = HashMap::new();
         for key in self.captures.keys() {
             for (link, source, sink) in &links {
-                if *source == key.source && self.sinks.contains_key(sink) {
-                    wanted_feeds.insert((key.clone(), *link), *sink);
+                if *source == key.source
+                    && self.sinks.contains_key(sink)
+                    && let Some(parts) = self.plan.parts(*source, Some(*link), structure.branch_of_link(*link), Some(*sink))
+                {
+                    wanted_feeds.insert((key.clone(), *link), (*sink, parts));
                 }
             }
         }
@@ -713,7 +795,7 @@ impl Control {
             .iter()
             .filter(|(key, feed)| {
                 rebuild_all
-                    || wanted_feeds.get(*key) != Some(&feed.sink)
+                    || wanted_feeds.get(*key).is_none_or(|(sink, parts)| *sink != feed.sink || *parts != feed.parts)
                     // A stream that died and came back is a new stream: what
                     // was plugged into the old one went with it.
                     || self.captures.get(&key.0).is_none_or(|capture| capture.serial != feed.capture_serial)
@@ -731,16 +813,11 @@ impl Control {
                 }
             }
         }
-        for (key, sink_id) in wanted_feeds {
+        for (key, (sink_id, parts)) in wanted_feeds {
             if self.feeds.contains_key(&key) {
                 continue;
             }
             let (Some(capture), Some(sink)) = (self.captures.get(&key.0), self.sinks.get(&sink_id)) else {
-                continue;
-            };
-            let (Some(source_shared), Some(link_shared)) =
-                (self.plan.sources.get(&key.0.source), self.plan.links.get(&key.1))
-            else {
                 continue;
             };
             let id = self.next_feed;
@@ -754,21 +831,21 @@ impl Control {
                 capture.rate,
                 sink.handle.rate,
                 latency_ms,
-                source_shared.clone(),
-                link_shared.clone(),
+                parts.source.clone(),
+                parts.link.clone().unwrap_or_default(),
             );
-            let tx = match self.plan.structure.branch_of_link(key.1).and_then(|branch| self.plan.branches.get(&branch)) {
+            let tx = match &parts.branch {
                 Some(branch) => tx.on_branch(branch.clone()),
                 None => tx,
             };
-            let tx = match self.plan.sinks.get(&sink_id) {
+            let tx = match &parts.sink {
                 Some(shared) => tx.into_sink(shared.clone()),
                 None => tx,
             };
             // Reader first, so the writer never sees an abandoned ring.
             sink.handle.send(RenderCmd::AddFeed(Box::new(rx)));
             capture.send(CaptureCmd::AddFeed(tx));
-            self.feeds.insert(key, Feed { id, sink: sink_id, capture_serial: capture.serial, sink_serial: sink.serial });
+            self.feeds.insert(key, Feed { id, sink: sink_id, capture_serial: capture.serial, sink_serial: sink.serial, parts });
         }
 
         // ---- Listening: connect it. ----
@@ -832,9 +909,9 @@ impl Control {
     /// Close the listening output and everything that feeds it.
     fn stop_listening(&mut self) {
         let Some(listening) = self.listening.take() else { return };
-        for (key, (feed, _)) in &listening.feeds {
+        for (key, feed) in &listening.feeds {
             if let Some(capture) = self.captures.get(key) {
-                capture.send(CaptureCmd::RemoveFeed(*feed));
+                capture.send(CaptureCmd::RemoveFeed(feed.id));
             }
         }
         if let (Some(_), ListenTarget::Sink(sink)) = (listening.tap, listening.target)
@@ -948,19 +1025,21 @@ impl Control {
         let latency_ms = listening.latency_ms;
         match plan {
             ListenPlan::Line { source, link, branch } => {
-                listening.feeds.retain(|key, (_, serial)| self.captures.get(key).is_some_and(|capture| capture.serial == *serial));
-                let Some(source_shared) = self.plan.sources.get(source).cloned() else { return false };
-                let link_shared = match link {
-                    Some(link) => match self.plan.links.get(link) {
-                        Some(shared) => shared.clone(),
-                        None => return false,
-                    },
-                    None => Arc::default(),
-                };
-                let branch_shared = branch.and_then(|branch| self.plan.branches.get(&branch).cloned());
-                if branch.is_some() && branch_shared.is_none() {
-                    return false;
-                }
+                let parts = self.plan.parts(*source, *link, *branch, None);
+                // The line listened to may have been moved to another
+                // source or another block meanwhile.
+                listening.feeds.retain(|key, feed| {
+                    let capture = self.captures.get(key).filter(|capture| capture.serial == feed.capture_serial);
+                    let stays = capture.is_some() && key.source == *source && parts.as_ref() == Some(&feed.parts);
+                    if !stays {
+                        if let Some(capture) = capture {
+                            capture.send(CaptureCmd::RemoveFeed(feed.id));
+                        }
+                        listening.output.send(RenderCmd::RemoveFeed(feed.id));
+                    }
+                    stays
+                });
+                let Some(parts) = parts else { return false };
                 for (key, capture) in &self.captures {
                     if key.source != *source || listening.feeds.contains_key(key) {
                         continue;
@@ -972,17 +1051,17 @@ impl Control {
                         capture.rate,
                         listening.output.rate,
                         latency_ms,
-                        source_shared.clone(),
-                        link_shared.clone(),
+                        parts.source.clone(),
+                        parts.link.clone().unwrap_or_default(),
                         Listen::Line,
                     );
-                    let tx = match &branch_shared {
+                    let tx = match &parts.branch {
                         Some(branch) => tx.on_branch(branch.clone()),
                         None => tx,
                     };
                     listening.output.send(RenderCmd::AddFeed(Box::new(rx)));
                     capture.send(CaptureCmd::AddFeed(tx));
-                    listening.feeds.insert(key.clone(), (id, capture.serial));
+                    listening.feeds.insert(key.clone(), ListenFeed { id, capture_serial: capture.serial, parts: parts.clone() });
                 }
                 !listening.feeds.is_empty()
             }
@@ -1014,5 +1093,298 @@ impl Control {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fx::{ChainSpec, Effect, EqSpec, Slot};
+    use crate::inlet::{self, Inlet};
+    use crate::model::{BranchSpec, LinkSpec, ListenSpec, SinkSpec, SourceSpec};
+    use crate::pipe::FeedRx;
+
+    const RATE: u32 = 48_000;
+    const TICK_FRAMES: usize = RATE as usize / 100;
+    const MIC: Id = 1;
+    const OTHER_MIC: Id = 2;
+    const OUT: Id = 20;
+    const OTHER_OUT: Id = 21;
+    const LINE: Id = 40;
+    /// Blocks and how loud each leaves the sound.
+    const QUIET: Id = 11;
+    const QUIETER: Id = 12;
+
+    /// An output that plays nowhere: what its thread would do, by hand.
+    struct Speakers {
+        taken: Receiver<RenderCmd>,
+        feeds: Vec<FeedRx>,
+    }
+
+    impl Speakers {
+        fn play(&mut self) -> f32 {
+            for command in self.taken.try_iter() {
+                match command {
+                    RenderCmd::AddFeed(feed) => self.feeds.push(*feed),
+                    RenderCmd::RemoveFeed(id) => self.feeds.retain(|feed| feed.id != id),
+                    RenderCmd::SetTap(_) => {}
+                }
+            }
+            self.feeds.retain(|feed| !feed.is_finished());
+            let (mut mix, mut scratch) = (vec![0.0; TICK_FRAMES * 2], vec![0.0; TICK_FRAMES * 2]);
+            for feed in &mut self.feeds {
+                feed.mix_into(&mut mix, &mut scratch);
+            }
+            mix[mix.len() - 1]
+        }
+    }
+
+    /// The engine with its control thread done by hand, two microphones that
+    /// are inlets, and outputs without devices. Everything else is the real
+    /// thing, the capture threads too.
+    struct Bench {
+        engine: Engine,
+        control: Control,
+        inbox: Receiver<Message>,
+        mics: [Arc<Inlet>; 2],
+        graph: GraphSpec,
+        outs: HashMap<Id, Speakers>,
+        ear: Option<Speakers>,
+    }
+
+    fn block(id: Id, db: f32) -> BranchSpec {
+        let effect = Effect::Eq(EqSpec { enabled: true, preamp_db: db, ..EqSpec::default() });
+        BranchSpec { id, fx: ChainSpec::from_slots(vec![Slot { id: 1, enabled: true, effect, key_id: 0, key: None, key_mode: Default::default() }]) }
+    }
+
+    fn sink(id: Id) -> SinkSpec {
+        let kind = SinkKind::Device { endpoint: format!("no device {id}") };
+        SinkSpec { id, kind, gain: 1.0, muted: false, fx: ChainSpec::default(), sleeps_with: None, prompt: false }
+    }
+
+    impl Bench {
+        /// `name` is the test's own: inlets are known by their names.
+        fn new(name: &str) -> Self {
+            let shared = Arc::new(Shared {
+                registry: Mutex::new(Registry::default()),
+                status: Mutex::new(HashMap::new()),
+                listen_status: Mutex::new(ListenStatus::Off),
+                notify: Box::new(|_| {}),
+            });
+            let (sender, inbox) = unbounded();
+            let names = [format!("test: {name} 1"), format!("test: {name} 2")];
+            let mics = [0, 1].map(|n| inlet::open(&names[n], RATE).unwrap());
+            let mic = |id: Id, name: &String, branches| SourceSpec {
+                id,
+                kind: SourceKind::Inlet { name: name.clone() },
+                gain: 1.0,
+                muted: false,
+                channels: Default::default(),
+                pair: 0,
+                fx: ChainSpec::default(),
+                branches,
+            };
+            let graph = GraphSpec {
+                sources: vec![mic(MIC, &names[0], vec![block(QUIET, -6.0), block(QUIETER, -20.0)]), mic(OTHER_MIC, &names[1], Vec::new())],
+                sinks: vec![sink(OUT), sink(OTHER_OUT)],
+                links: vec![LinkSpec { id: LINE, source: MIC, sink: OUT, gain: 1.0, muted: false, fx: ChainSpec::default(), branch: Some(QUIETER) }],
+                ..GraphSpec::default()
+            };
+            Self {
+                engine: Engine { shared: shared.clone(), control: sender.clone(), thread: None },
+                control: Control::new(shared, sender),
+                inbox,
+                mics,
+                graph,
+                outs: HashMap::new(),
+                ear: None,
+            }
+        }
+
+        /// What the control thread does with everything asked so far.
+        fn settle(&mut self) {
+            for message in self.inbox.try_iter() {
+                if let Message::Apply(plan) = message {
+                    self.control.take(*plan);
+                }
+            }
+            // An output is only opened anew if it does not stand already.
+            for sink in &self.graph.sinks {
+                let shared = self.control.plan.sinks[&sink.id].clone();
+                if self.control.sinks.get(&sink.id).is_none_or(|running| !Arc::ptr_eq(&running.handle.shared, &shared)) {
+                    let (handle, taken) = RenderHandle::without_device(RATE, shared);
+                    self.control.next_serial += 1;
+                    self.control.sinks.insert(sink.id, RunningSink { kind: sink.kind.clone(), handle, serial: self.control.next_serial });
+                    self.outs.insert(sink.id, Speakers { taken, feeds: Vec::new() });
+                }
+            }
+            if let Some(listen) = &self.graph.listen
+                && self.control.listening.is_none()
+            {
+                let (output, taken) = RenderHandle::without_device(RATE, self.control.plan.listen.clone());
+                let (target, endpoint) = (listen.target, listen.endpoint.clone().unwrap());
+                let latency_ms = self.graph.latency_ms;
+                self.control.listening = Some(Listening { target, endpoint, latency_ms, output, feeds: HashMap::new(), tap: None });
+                self.ear = Some(Speakers { taken, feeds: Vec::new() });
+            }
+            self.control.reconcile();
+        }
+
+        fn apply(&mut self) {
+            self.engine.apply(&self.graph);
+            self.settle();
+        }
+
+        /// A third of a second of sound, the microphones at 0.8 and 0.4: how
+        /// loud each output and the ear are at the end of it.
+        fn heard(&mut self) -> (f32, f32, f32) {
+            let mut levels = (0.0, 0.0, 0.0);
+            for _ in 0..34 {
+                for (mic, level) in self.mics.iter().zip([0.8, 0.4]) {
+                    mic.push(&[level; TICK_FRAMES * 2]);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                let [first, second] = [OUT, OTHER_OUT].map(|id| self.outs.get_mut(&id).map_or(0.0, Speakers::play));
+                levels = (first, second, self.ear.as_mut().map_or(0.0, Speakers::play));
+            }
+            levels
+        }
+
+        fn listen(&mut self, target: ListenTarget) {
+            self.graph.listen = Some(ListenSpec { target, endpoint: Some("no ear".into()), gain: 1.0 });
+        }
+    }
+
+    fn close(heard: f32, wanted: f32) -> bool {
+        (heard - wanted).abs() < 0.02
+    }
+    const THROUGH_QUIET: f32 = 0.8 * 0.501;
+    const THROUGH_QUIETER: f32 = 0.8 * 0.1;
+
+    /// Found by the owner on 27 Dec 2026: the picture showed the cable at
+    /// the other block, and the sound went on through the first.
+    #[test]
+    fn a_cable_moved_to_another_block_of_the_same_source_carries_that_block() {
+        let mut bench = Bench::new("moved between blocks");
+        bench.listen(ListenTarget::Link(LINE));
+        bench.apply();
+        let (out, _, ear) = bench.heard();
+        assert!(close(out, THROUGH_QUIETER) && close(ear, THROUGH_QUIETER), "at first {out}, by ear {ear}");
+
+        for (branch, wanted) in [(Some(QUIET), THROUGH_QUIET), (None, 0.8), (Some(QUIETER), THROUGH_QUIETER)] {
+            bench.graph.links[0].branch = branch;
+            bench.apply();
+            let (out, _, ear) = bench.heard();
+            assert!(close(out, wanted), "moved to {branch:?}, the output has {out}, not {wanted}");
+            assert!(close(ear, wanted), "moved to {branch:?}, the ear has {ear}, not {wanted}");
+        }
+    }
+
+    #[test]
+    fn a_cable_moved_to_another_source_or_output_is_heard_there_only() {
+        let mut bench = Bench::new("moved elsewhere");
+        // The first microphone goes on being used by a line of its own.
+        let own = LinkSpec { id: LINE + 1, sink: OTHER_OUT, branch: None, ..bench.graph.links[0].clone() };
+        bench.graph.links.push(own);
+        bench.listen(ListenTarget::Link(LINE));
+        bench.apply();
+        bench.heard();
+
+        (bench.graph.links[0].source, bench.graph.links[0].branch) = (OTHER_MIC, None);
+        bench.apply();
+        let (out, other, ear) = bench.heard();
+        assert!(close(out, 0.4) && close(other, 0.8), "the outputs have {out} and {other}");
+        assert!(close(ear, 0.4), "the ear has {ear}: the source the line was moved from is still in it");
+
+        bench.graph.links[0].sink = OTHER_OUT;
+        bench.apply();
+        let (out, other, ear) = bench.heard();
+        assert!(close(out, 0.0) && close(other, 1.2) && close(ear, 0.4), "{out}, {other}, by ear {ear}");
+    }
+
+    #[test]
+    fn a_block_listened_to_is_heard_from_the_source_it_is_moved_to() {
+        let mut bench = Bench::new("a block moved");
+        bench.listen(ListenTarget::Branch(QUIET));
+        bench.apply();
+        assert!(close(bench.heard().2, THROUGH_QUIET));
+        let moved = bench.graph.sources[0].branches.remove(0);
+        bench.graph.sources[1].branches.push(moved);
+        bench.apply();
+        let (out, _, ear) = bench.heard();
+        assert!(close(ear, THROUGH_QUIET / 2.0), "the ear has {ear}");
+        assert!(close(out, THROUGH_QUIETER), "the line of the other block has {out}");
+    }
+
+    /// Taken away and brought back (undo, a profile and back) while the
+    /// control thread was busy opening a device: it sees only the last
+    /// state, which looks the same and is made of new parts.
+    #[test]
+    fn what_was_taken_away_and_brought_back_at_once_still_obeys() {
+        let mut bench = Bench::new("away and back");
+        bench.apply();
+        bench.heard();
+        let whole = bench.graph.clone();
+        bench.engine.apply(&GraphSpec::default());
+        bench.engine.apply(&whole);
+        bench.settle();
+        assert!(close(bench.heard().0, THROUGH_QUIETER));
+
+        // Each knob on the way still turns.
+        bench.graph.sources[0].branches[1] = block(QUIETER, -6.0);
+        bench.apply();
+        let block_turned = bench.heard().0;
+        assert!(close(block_turned, THROUGH_QUIET), "the block's effects are not taken up: {block_turned}");
+        bench.graph.sources[0].gain = 0.5;
+        bench.apply();
+        let source_turned = bench.heard().0;
+        assert!(close(source_turned, THROUGH_QUIET / 2.0), "the source's volume is not taken up: {source_turned}");
+        bench.graph.sources[0].fx = block(0, -6.0).fx;
+        bench.apply();
+        let source_changed = bench.heard().0;
+        assert!(close(source_changed, THROUGH_QUIET / 4.0), "the source's effects are not taken up: {source_changed}");
+        bench.graph.links[0].muted = true;
+        bench.apply();
+        let line_muted = bench.heard().0;
+        assert!(close(line_muted, 0.0), "the line does not obey its mute: {line_muted}");
+    }
+
+    #[test]
+    fn another_device_does_not_wait_for_the_one_that_failed() {
+        let mut bench = Bench::new("another device");
+        bench.apply();
+        bench.control.record_failure(OUT, OpenError::Missing);
+        bench.control.record_failure(OTHER_OUT, OpenError::Missing);
+        bench.graph.sinks[0].kind = SinkKind::Device { endpoint: "another".into() };
+        bench.engine.apply(&bench.graph);
+        for message in bench.inbox.try_iter() {
+            if let Message::Apply(plan) = message {
+                bench.control.take(*plan);
+            }
+        }
+        assert!(bench.control.may_try(OUT), "the new device waits out the old one's failure");
+        assert!(!bench.control.may_try(OTHER_OUT), "a device nobody changed is tried without a pause");
+    }
+
+    /// A change that is none of a line's business does not break it off.
+    #[test]
+    fn a_line_nobody_touched_keeps_its_feed() {
+        let mut bench = Bench::new("untouched");
+        bench.listen(ListenTarget::Link(LINE));
+        bench.apply();
+        let feed = |bench: &Bench| {
+            let ear: Vec<u64> = bench.control.listening.iter().flat_map(|listening| listening.feeds.values().map(|feed| feed.id)).collect();
+            let line = bench.control.feeds.iter().find(|((_, link), _)| *link == LINE).map(|(_, feed)| feed.id);
+            (line, ear)
+        };
+        let before = feed(&bench);
+        assert!(before.0.is_some() && before.1.len() == 1);
+        let other = LinkSpec { id: LINE + 1, sink: OTHER_OUT, branch: Some(QUIET), ..bench.graph.links[0].clone() };
+        bench.graph.links.push(other);
+        bench.graph.sources[0].branches.push(block(13, 0.0));
+        bench.apply();
+        bench.graph.links[1].branch = Some(QUIETER);
+        bench.apply();
+        assert_eq!(feed(&bench), before);
     }
 }

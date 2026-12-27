@@ -445,6 +445,10 @@ unsafe fn run(shared: Arc<Shared>) {
         }
         LISTENER.with(|slot| *slot.borrow_mut() = Some(listener));
         shared.helper.store(hwnd.0 as isize, Ordering::Release);
+        let helper = hwnd.0 as isize;
+        shared.core.lock().tell_keys_to(move || {
+            let _ = PostMessageW(Some(HWND(helper as *mut _)), MSG_REBIND, WPARAM(0), LPARAM(0));
+        });
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {

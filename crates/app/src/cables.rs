@@ -300,12 +300,17 @@ impl Cables {
     }
 
     /// Make the plugged-in cables match the configuration, and the
-    /// programs' own outputs `own` (see `own_output`).
+    /// programs' own outputs `own` (see `own_output`). Their effects are set
+    /// apart from this (`set_fx`): which of them run depends on held keys.
     pub fn sync(&self, cables: &[config::Cable], own: &[crate::own_output::OwnCable]) {
-        for cable in cables {
-            self.set_fx(cable.id, &cable.fx);
+        // The chain of a cable taken away is emptied and kept: the cable is
+        // still plugged in, and one made anew under its number before the
+        // worker gets to it is that very cable, which goes on with this chain.
+        for (id, chain) in self.chains.lock().iter() {
+            if !cables.iter().any(|cable| cable.id == *id) && !own.iter().any(|cable| cable.id == *id) {
+                chain.set(&ChainSpec::default());
+            }
         }
-        self.chains.lock().retain(|id, _| cables.iter().any(|cable| cable.id == *id) || own.iter().any(|cable| cable.id == *id));
         let wanted = cables
             .iter()
             .filter(|cable| cable.enabled)
