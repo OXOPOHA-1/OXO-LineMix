@@ -714,6 +714,9 @@ impl Core {
                 sink.sleeps_with = present.cables.get(endpoint).copied();
             }
         }
+        let none = HashMap::new();
+        let carrying = hold_voices_folded(&mut graph, self.present.as_ref().map_or(&none, |present| &present.cables));
+        self.cables.carry_voices(&carrying);
         let to_line = self.follow_boards(&graph);
         self.engine.apply(&graph);
         for ((owner, slot), playing) in to_line {
@@ -2200,6 +2203,27 @@ pub fn use_fallbacks(config: &Config, graph: &mut GraphSpec, present: &Present) 
     used
 }
 
+/// Mark the outputs into LineMix cables (`cables`: the cable of each
+/// endpoint) that a microphone is connected to, and give those cables.
+/// Programs that take a voice (messengers, calls) record it into one
+/// channel, and some come out louder for it. A cable with programs' sound
+/// alone is left as it is: it is taken in stereo, and music is not to be
+/// held down for nothing.
+pub fn hold_voices_folded(graph: &mut GraphSpec, cables: &HashMap<String, u32>) -> std::collections::HashSet<u32> {
+    let microphones: std::collections::HashSet<Id> =
+        graph.sources.iter().filter(|s| matches!(s.kind, SourceKind::Device { .. })).map(|s| s.id).collect();
+    let mut carrying = std::collections::HashSet::new();
+    for sink in &mut graph.sinks {
+        let SinkKind::Device { endpoint } = &sink.kind;
+        let Some(cable) = cables.get(endpoint) else { continue };
+        if graph.links.iter().any(|l| l.sink == sink.id && microphones.contains(&l.source)) {
+            sink.folded = true;
+            carrying.insert(*cable);
+        }
+    }
+    carrying
+}
+
 /// `chain` as it is to sound right now: an effect whose key works while
 /// held is on (or off) only while that key is down.
 pub fn held_effects(chain: &ChainSpec, keys: &Hotkeys) -> ChainSpec {
@@ -2262,6 +2286,7 @@ pub fn graph_spec(config: &Config, keys: &Hotkeys, listen: Option<ListenTarget>)
                 fx: held_effects(&s.fx, keys),
                 sleeps_with: None,
                 prompt: false,
+                folded: false,
             })
             .collect(),
         links: config
@@ -2612,6 +2637,36 @@ mod tests {
         assert_eq!(WRITING.load(std::sync::atomic::Ordering::Acquire), 0);
         assert!(started.elapsed() < Duration::from_secs(30));
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_cable_that_carries_a_voice_leaves_room_for_one_channel_and_nothing_else_does() {
+        // A microphone by its block into cable 1, and straight into the
+        // speakers; a program alone into cable 2, both into cable 3.
+        let text = r#"{
+            "sources": [{"id": 1, "kind": {"type": "device", "endpoint": "mic"}, "name": "Mic"},
+                        {"id": 2, "kind": {"type": "app", "exe_path": "player.exe"}, "name": "Player"}],
+            "blocks": [{"id": 3, "name": "Voice", "source": 1}],
+            "sinks": [{"id": 11, "kind": {"type": "device", "endpoint": "cable-1"}, "name": "Main"},
+                      {"id": 12, "kind": {"type": "device", "endpoint": "cable-2"}, "name": "Music"},
+                      {"id": 13, "kind": {"type": "device", "endpoint": "cable-3"}, "name": "Both"},
+                      {"id": 14, "kind": {"type": "device", "endpoint": "speakers"}, "name": "Speakers"}],
+            "links": [{"id": 21, "source": 3, "sink": 11}, {"id": 22, "source": 2, "sink": 12},
+                      {"id": 23, "source": 2, "sink": 13}, {"id": 24, "source": 1, "sink": 13}, {"id": 25, "source": 1, "sink": 14}]
+        }"#;
+        let mut config: Config = serde_json::from_str(text).unwrap();
+        let cables = HashMap::from([("cable-1".to_owned(), 1), ("cable-2".to_owned(), 2), ("cable-3".to_owned(), 3)]);
+        let folded = |config: &Config| {
+            let mut graph = graph_spec(config, &Hotkeys::default(), None);
+            let carrying = hold_voices_folded(&mut graph, &cables);
+            let mut cables: Vec<u32> = carrying.into_iter().collect();
+            cables.sort_unstable();
+            (graph.sinks.iter().filter(|s| s.folded).map(|s| s.id).collect::<Vec<_>>(), cables)
+        };
+        assert_eq!(folded(&config), (vec![11, 13], vec![1, 3]));
+        // The voice's cord moved off: its cable is as any other again.
+        config.links.retain(|l| l.id != 21);
+        assert_eq!(folded(&config), (vec![13], vec![3]));
     }
 
     #[test]

@@ -240,6 +240,7 @@ impl Engine {
             shared.volume.set(effective_gain(sink.gain, false));
             shared.demand.set(sink.sleeps_with.is_some(), recorded);
             shared.prompt.store(sink.prompt, std::sync::atomic::Ordering::Relaxed);
+            shared.folded.store(sink.folded, std::sync::atomic::Ordering::Relaxed);
         }
         for link in &graph.links {
             let shared = registry.links.entry(link.id).or_default();
@@ -1159,7 +1160,7 @@ mod tests {
 
     fn sink(id: Id) -> SinkSpec {
         let kind = SinkKind::Device { endpoint: format!("no device {id}") };
-        SinkSpec { id, kind, gain: 1.0, muted: false, fx: ChainSpec::default(), sleeps_with: None, prompt: false }
+        SinkSpec { id, kind, gain: 1.0, muted: false, fx: ChainSpec::default(), sleeps_with: None, prompt: false, folded: false }
     }
 
     impl Bench {

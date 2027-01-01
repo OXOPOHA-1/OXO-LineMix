@@ -231,6 +231,15 @@ pub fn peak(samples: &[f32]) -> f32 {
 /// what comes between samples on the way to the speaker does not clip either.
 pub const GUARD_CEILING: f32 = 0.966;
 
+/// What each side counts for in the one channel a program makes of a stereo
+/// recording. OpenAL Soft, which Telegram records with, adds the two sides
+/// up and takes sqrt(1/2) of the sum (`ChannelConverter::convert` in its
+/// `core/converter.cpp`): a voice, the same on both sides, gains 3 dB there
+/// and what went past full scale was cut off, though it had left here held
+/// below it. No louder than this can a program make it that keeps the
+/// power; one that takes the average stays below.
+const FOLD: f32 = std::f32::consts::FRAC_1_SQRT_2;
+
 /// How far ahead the guard looks, s: the gain glides down over this time
 /// before a peak instead of cutting it. Weighed on speech through a chain of
 /// effects at +2, +6 and +11 dB of overload (`examples/guard_lab.rs`) and in a
@@ -310,6 +319,9 @@ impl Average {
 #[derive(Clone, Debug)]
 pub struct Guard {
     ahead: usize,
+    /// Hold the two sides folded into one below the ceiling too (see
+    /// [`Guard::hold_folded`]).
+    folded: bool,
     /// The delayed sound, interleaved, `ahead` frames round.
     delayed: Vec<f32>,
     delayed_at: usize,
@@ -355,6 +367,7 @@ impl Guard {
         let window_frames = stretch_frames * (GUARD_STRETCHES - 1);
         Self {
             ahead,
+            folded: false,
             delayed: vec![0.0; ahead * CHANNELS],
             delayed_at: 0,
             ahead_now: 0.0,
@@ -382,6 +395,22 @@ impl Guard {
         self.ahead
     }
 
+    /// Whether the sound is to stay below the ceiling as well once a
+    /// program has folded its two sides into one (see [`FOLD`]): for a
+    /// cable that carries a voice, which programs record into one channel.
+    /// What is quieter than that comes out untouched all the same. May
+    /// change while sound runs.
+    pub fn hold_folded(&mut self, folded: bool) {
+        self.folded = folded;
+    }
+
+    /// How loud a frame is to whoever takes it.
+    #[inline]
+    fn top_of(&self, left: f32, right: f32) -> f32 {
+        let sides = left.abs().max(right.abs());
+        if self.folded { sides.max((left + right).abs() * FOLD) } else { sides }
+    }
+
     /// Forget all sound held, as when an output starts again.
     pub fn clear(&mut self) {
         self.delayed.fill(0.0);
@@ -400,8 +429,8 @@ impl Guard {
     pub fn run(&mut self, stereo: &mut [f32]) -> f32 {
         let mut loudest = 0.0f32;
         for frame in stereo.chunks_exact_mut(CHANNELS) {
-            let peak = frame[0].abs().max(frame[1].abs());
-            loudest = loudest.max(peak);
+            loudest = loudest.max(frame[0].abs().max(frame[1].abs()));
+            let peak = self.top_of(frame[0], frame[1]);
             let need = if peak > GUARD_CEILING { 1.0 - GUARD_CEILING / peak } else { 0.0 };
             self.ahead_now = self.ahead_now.max(need);
             self.ahead_left -= 1;
@@ -427,7 +456,7 @@ impl Guard {
                 let mut gain = 1.0 - glided as f32;
                 // Far past full scale (+60 dB and more) the depth, so near 1,
                 // keeps too few digits to land on the ceiling by itself.
-                let top = left.abs().max(right.abs());
+                let top = self.top_of(left, right);
                 if top * gain > GUARD_CEILING {
                     gain = GUARD_CEILING / top;
                 }
@@ -837,6 +866,38 @@ mod tests {
             guarded(&mut guard, &vec![0.0; 4 * rate as usize * CHANNELS], 480);
             let out = guarded(&mut guard, &[quiet.clone(), tail].concat(), 333);
             assert_eq!(out[delay * CHANNELS..], quiet[..], "{rate} Hz, after an overload");
+        }
+    }
+
+    #[test]
+    fn a_voice_folded_into_one_channel_is_not_cut_off_there() {
+        let folded = |stereo: &[f32]| stereo.chunks_exact(CHANNELS).fold(0.0f32, |m, f| m.max(((f[0] + f[1]) * FOLD).abs()));
+        for rate in RATES {
+            // A voice 10 dB past full scale, the same on both sides, comes
+            // out of the plain guard fit for two ears and 2.7 dB past full
+            // scale for a program that makes one channel of them.
+            let loud = voiced(rate, 110.0, 1.0, 3.2);
+            assert!(folded(&guarded(&mut Guard::new(rate), &loud, 480)) > 1.3, "{rate} Hz");
+            let mut guard = Guard::new(rate);
+            guard.hold_folded(true);
+            let delay = guard.delay_frames();
+            let out = guarded(&mut guard, &loud, 480);
+            assert!(folded(&out) <= GUARD_CEILING * (1.0 + 1e-6), "{rate} Hz: {}", folded(&out));
+            assert!(folded(&out) > GUARD_CEILING * 0.99, "{rate} Hz: held further down than needed, {}", folded(&out));
+            // What fits passes bit for bit: a voice below it, and a sound at
+            // the ceiling on one side, or the other way up on the other.
+            let mut fits = voiced(rate, 110.0, 0.3, GUARD_CEILING * FOLD * 0.999);
+            fits.extend([GUARD_CEILING, 0.0, 0.0, -GUARD_CEILING, GUARD_CEILING, -GUARD_CEILING]);
+            fits.extend(vec![0.0; delay * CHANNELS]);
+            let mut guard = Guard::new(rate);
+            guard.hold_folded(true);
+            let out = guarded(&mut guard, &fits, 333);
+            assert_eq!(out[delay * CHANNELS..], fits[..fits.len() - delay * CHANNELS], "{rate} Hz");
+            // Asked for while sound runs, it holds from the next frame out.
+            let mut guard = Guard::new(rate);
+            guarded(&mut guard, &loud, 480);
+            guard.hold_folded(true);
+            assert!(folded(&guarded(&mut guard, &loud, 480)) <= GUARD_CEILING * (1.0 + 1e-6), "{rate} Hz, switched while it runs");
         }
     }
 

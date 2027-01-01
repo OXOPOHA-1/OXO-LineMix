@@ -110,6 +110,8 @@ fn run(spec: &ChainSpec, stereo: &[f32], rate: u32, toggle_every: Option<usize>,
         audio.iter().map(|v| v.clamp(-1.0, 1.0)).collect()
     } else {
         let mut guard = Guard::new(rate);
+        // FOLDED: as into a cable that carries a voice.
+        guard.hold_folded(std::env::var_os("FOLDED").is_some());
         let mut held = audio.clone();
         for chunk in held.chunks_mut(block) {
             guard.run(chunk);

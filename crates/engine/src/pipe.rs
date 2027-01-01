@@ -276,6 +276,8 @@ pub struct SinkShared {
     pub rewind: Mutex<Option<Arc<crate::rewind::Rewind>>>,
     /// Played as soon as it can be (see `SinkSpec::prompt`).
     pub prompt: AtomicBool,
+    /// Recorded into one channel by programs (see `SinkSpec::folded`).
+    pub folded: AtomicBool,
 }
 
 impl SinkShared {
@@ -289,6 +291,7 @@ impl SinkShared {
             demand: Demand::default(),
             rewind: Mutex::new(None),
             prompt: AtomicBool::new(false),
+            folded: AtomicBool::new(false),
         }
     }
 }

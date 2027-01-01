@@ -395,6 +395,7 @@ unsafe fn fill(
         // The meter shows the sound as it was made, past full scale too, so
         // that an overload is seen; the device gets it held below, a
         // millisecond later (see `Guard`).
+        state.guard.hold_folded(shared.folded.load(Ordering::Relaxed));
         let loudest = state.guard.run(mix);
         if crate::tap::on() {
             crate::tap::record("9-output", mix, stream.format.rate);

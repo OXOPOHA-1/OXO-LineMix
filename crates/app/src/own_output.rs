@@ -224,6 +224,7 @@ pub fn apply(graph: &mut GraphSpec, standing: &HashMap<Id, Standing>, heard_on: 
             sleeps_with: None,
             // Somebody is listening to the program as it plays.
             prompt: true,
+            folded: false,
         });
     }
     for (source, kind, device) in heard {

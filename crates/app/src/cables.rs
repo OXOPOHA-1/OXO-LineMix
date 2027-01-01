@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
@@ -55,12 +56,19 @@ struct Status {
 /// is plugged in, so changing an effect is heard at once.
 type Chains = Arc<Mutex<HashMap<u32, Arc<ChainShared>>>>;
 
+/// By cable id, whether it carries a microphone (see
+/// `core::hold_voices_folded`): what its effects make is then held low
+/// enough for programs that record it into one channel. Shared with the
+/// cable as its chain is.
+type Voices = Arc<Mutex<HashMap<u32, Arc<AtomicBool>>>>;
+
 /// A cable's effect chain, running inside the cable.
 struct CableFx {
     shared: Arc<ChainShared>,
     state: ChainState,
     /// Holds what the effects make below full scale, a millisecond late.
     guard: Guard,
+    voice: Arc<AtomicBool>,
     overload: OverloadNote,
     /// Whether the guard is in the cable's way. With no effect on, the
     /// cable passes its sound as it comes, on time; the guard's
@@ -77,7 +85,7 @@ struct CableFx {
 }
 
 impl CableFx {
-    fn new(shared: Arc<ChainShared>, rate: u32, place: String) -> Self {
+    fn new(shared: Arc<ChainShared>, voice: Arc<AtomicBool>, rate: u32, place: String) -> Self {
         let mut state = ChainState::new(rate);
         state.prepare(&shared);
         // The cable's sound does not wait for an effect added later.
@@ -86,6 +94,7 @@ impl CableFx {
             shared,
             state,
             guard: Guard::new(rate),
+            voice,
             overload: OverloadNote::new(place),
             guarding: false,
             blend_left: 0,
@@ -125,6 +134,7 @@ impl Insert for CableFx {
             self.before.clear();
             self.before.extend_from_slice(stereo);
         }
+        self.guard.hold_folded(self.voice.load(Ordering::Relaxed));
         let loudest = self.guard.run(stereo);
         self.overload.report(loudest);
         if blending && stereo.len() == self.before.len() {
@@ -151,6 +161,7 @@ pub struct Cables {
     requests: Sender<Request>,
     status: Arc<Mutex<Status>>,
     chains: Chains,
+    voices: Voices,
 }
 
 /// What a cable of the configuration is plugged in as.
@@ -187,6 +198,7 @@ impl Cables {
         let (requests, inbox) = unbounded::<Request>();
         let status = Arc::new(Mutex::new(Status::default()));
         let chains = Chains::default();
+        let voices = Voices::default();
         linemix_cable::on_playback(Arc::new({
             let requests = requests.clone();
             move |id, on| {
@@ -198,6 +210,7 @@ impl Cables {
         let _ = std::thread::Builder::new().name("linemix-cables".into()).spawn({
             let status = status.clone();
             let chains = chains.clone();
+            let voices = voices.clone();
             move || {
                 let mut worker = Worker {
                     host: None,
@@ -205,6 +218,7 @@ impl Cables {
                     status,
                     signals,
                     chains,
+                    voices,
                     recording,
                     roles: Roles::default(),
                     players_said: HashMap::new(),
@@ -254,7 +268,18 @@ impl Cables {
                 // every cable.
             }
         });
-        Self { requests, status, chains }
+        Self { requests, status, chains, voices }
+    }
+
+    /// The cables a microphone is connected to, by number.
+    pub fn carry_voices(&self, carrying: &HashSet<u32>) {
+        let mut voices = self.voices.lock();
+        for id in carrying {
+            voices.entry(*id).or_default();
+        }
+        for (id, voice) in voices.iter() {
+            voice.store(carrying.contains(id), Ordering::Relaxed);
+        }
     }
 
     /// The shared state of the effects inside cable `id`.
@@ -344,6 +369,7 @@ struct Worker {
     status: Arc<Mutex<Status>>,
     signals: Arc<Signals>,
     chains: Chains,
+    voices: Voices,
     recording: Arc<dyn Fn(u32, bool) + Send + Sync>,
     roles: Roles,
     /// What the log last said of who plays into each cable, and when: said
@@ -694,8 +720,9 @@ impl Worker {
             let busid = host.add(spec);
             // The cable runs its effect chain on whatever passes through.
             let shared = self.chains.lock().entry(id).or_default().clone();
+            let voice = self.voices.lock().entry(id).or_default().clone();
             let place = format!("cable {name}");
-            let factory: InsertFactory = Arc::new(move |rate| Box::new(CableFx::new(shared.clone(), rate, place.clone())));
+            let factory: InsertFactory = Arc::new(move |rate| Box::new(CableFx::new(shared.clone(), voice.clone(), rate, place.clone())));
             host.set_insert(id, Some(factory));
             let recording = self.recording.clone();
             let watch: RecordingWatch = Arc::new(move |on| recording(id, on));
@@ -749,13 +776,38 @@ impl Worker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn what_a_cables_own_effects_lift_leaves_room_for_one_channel_when_it_carries_a_voice() {
+        let shared = Arc::new(ChainShared::new());
+        let lifts: ChainSpec = serde_json::from_value(serde_json::json!({
+            "slots": [{ "id": 1, "enabled": true, "effect": { "type": "eq", "enabled": true, "preamp_db": 12.0, "bands": [] } }]
+        }))
+        .unwrap();
+        shared.set(&lifts);
+        let voice: Arc<AtomicBool> = Arc::default();
+        let mut fx = CableFx::new(shared, voice.clone(), 48_000, "cable test".into());
+        let mut top = || {
+            let mut sound: Vec<f32> = (0..48_000)
+                .flat_map(|n| {
+                    let v = 0.5 * (std::f32::consts::TAU * 220.0 * n as f32 / 48_000.0).sin();
+                    [v, v]
+                })
+                .collect();
+            sound.chunks_mut(48 * CHANNELS).for_each(|packet| fx.process(packet));
+            sound[24_000..].chunks_exact(CHANNELS).fold(0.0f32, |m, f| m.max((f[0] + f[1]).abs() * std::f32::consts::FRAC_1_SQRT_2))
+        };
+        assert!(top() > 1.3, "the test is too quiet to tell");
+        voice.store(true, Ordering::Relaxed);
+        assert!(top() <= 0.9661);
+    }
+
     /// A cable's sound through its insert as the cable runs it: packets of
     /// 1 ms, through the insert only while it says it is active.
     #[test]
     fn the_guard_comes_into_a_cable_and_goes_without_a_jump_in_time() {
         let rate = 48_000u32;
         let shared = Arc::new(ChainShared::new());
-        let mut fx = CableFx::new(shared.clone(), rate, "cable test".into());
+        let mut fx = CableFx::new(shared.clone(), Arc::default(), rate, "cable test".into());
         let delay = Guard::new(rate).delay_frames();
         let on: ChainSpec = serde_json::from_value(serde_json::json!({
             "slots": [{ "id": 1, "enabled": true, "effect": { "type": "eq", "enabled": true, "preamp_db": 0.0, "bands": [] } }]
@@ -791,7 +843,7 @@ mod tests {
         let own = 0.5 * std::f32::consts::TAU * 440.0 / rate as f32;
         assert!(largest(&output) < own * 1.05, "a step of {} against the sine's own {own}", largest(&output));
         // Without the blend the millisecond would come and go as a jump.
-        let mut abrupt = CableFx::new(shared.clone(), rate, "cable test".into());
+        let mut abrupt = CableFx::new(shared.clone(), Arc::default(), rate, "cable test".into());
         abrupt.blend_frames = 1;
         assert!(largest(&run(&mut abrupt)) > own * 5.0);
         // In: the sound a millisecond late; out again: on time, bit for bit.

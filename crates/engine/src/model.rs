@@ -121,6 +121,9 @@ pub struct SinkSpec {
     /// lines into it keep the shortest cushion that holds ([`PROMPT_LATENCY_MS`]).
     /// Both grow by themselves where the computer turns out to be late.
     pub prompt: bool,
+    /// Recorded by programs that make one channel of its two: held low
+    /// enough for that too (see [`crate::dsp::Guard::hold_folded`]).
+    pub folded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
